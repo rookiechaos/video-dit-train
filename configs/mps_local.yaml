@@ -1,0 +1,37 @@
+model:
+  in_channels: 4
+  patch_size: 2
+  num_frames: 16
+  spatial_size: 16
+  hidden_dim: 192
+  depth: 2
+  num_heads: 4
+  mlp_ratio: 4.0
+  action_dim: 2
+  action_dropout: 0.1
+  grad_checkpoint: false
+
+data:
+  data_dir: ""               # Leave empty for synthetic physics data; set to ./data/pusht_latents for real cache
+  synthetic_samples: 32
+  num_workers: 0
+
+train:
+  output_dir: "./runs/mps_local"
+  batch_size: 4
+  grad_accum: 2
+  max_steps: 200
+  warmup_steps: 20
+  lr: 3e-4
+  weight_decay: 0.01
+  prefer_fp16: false         # Apple Silicon MPS uses native bfloat16
+  dist_strategy: "none"
+  ema_decay: 0.9999
+  ema_update_every: 1
+  df_ctx_aug_prob: 0.5
+  df_max_ctx_noise: 0.15
+  log_every: 10
+  val_every: 50
+  val_batches: 4
+  save_every: 100
+  seed: 42

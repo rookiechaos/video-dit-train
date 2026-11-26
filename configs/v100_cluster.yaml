@@ -1,0 +1,37 @@
+model:
+  in_channels: 4
+  patch_size: 2
+  num_frames: 32
+  spatial_size: 32
+  hidden_dim: 768
+  depth: 16
+  num_heads: 12
+  mlp_ratio: 4.0
+  action_dim: 7
+  action_dropout: 0.1
+  grad_checkpoint: true
+
+data:
+  data_dir: "./data/bridge_latents"
+  synthetic_samples: 4096
+  num_workers: 4
+
+train:
+  output_dir: "./runs/v100_cluster"
+  batch_size: 8
+  grad_accum: 2
+  max_steps: 20000
+  warmup_steps: 500
+  lr: 1e-4
+  weight_decay: 0.01
+  prefer_fp16: true          # V100 lacks native bf16; enables fp16 + GradScaler/ShardedGradScaler + fp32 RMSNorm
+  dist_strategy: "fsdp"      # Options: "ddp" or "fsdp" (auto-wrapped per CausalVideoDiTBlock)
+  ema_decay: 0.9999
+  ema_update_every: 10
+  df_ctx_aug_prob: 0.5
+  df_max_ctx_noise: 0.15
+  log_every: 25
+  val_every: 500
+  val_batches: 8
+  save_every: 1000
+  seed: 42

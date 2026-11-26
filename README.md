@@ -1,0 +1,184 @@
+# CausalVideoDiT
+
+CausalVideoDiT trains an action-conditioned video Diffusion Transformer in latent space. It combines frame-wise noise levels from Diffusion Forcing with a rectified flow objective, so the model can learn from clips whose frames have different amounts of noise. The same training entry point supports Apple Silicon with MPS and NVIDIA GPUs with CUDA, including DDP and FSDP.
+
+The repository covers offline latent encoding, training, validation, checkpointing, and metrics. Video sampling, latent decoding, and autoregressive rollouts are outside its current scope.
+
+## Quickstart on Apple Silicon
+
+Clone the repository and set up a virtual environment. Python 3.11 or 3.12 is recommended. Use a PyTorch build with MPS support and bfloat16 autocast on your macOS version. [PyTorch installation guide](https://pytorch.org/get-started/locally/)
+
+```bash
+git clone https://github.com/rookiechaos/video-dit-train.git
+cd video-dit-train
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Check that PyTorch can access MPS and start the local training configuration.
+
+```bash
+python -c "import torch; print('MPS available:', torch.backends.mps.is_available())"
+python train.py --config configs/mps_local.yaml
+```
+
+The startup line should show `device=mps` and `dtype=torch.bfloat16` on a supported Mac. The trainer selects CUDA first, then MPS, then CPU. A run that prints `device=cpu` uses the CPU fallback.
+
+The local configuration has an empty `data.data_dir`, so it generates deterministic, action-driven moving blobs. After dependencies are installed, this run needs no dataset or pretrained model downloads. It uses a two-block model, trains for 200 steps, and writes to `runs/mps_local/`. For a shorter check, copy the YAML and lower `train.max_steps`. The trainer validates and saves at the final step regardless of the configured intervals. [Local configuration](configs/mps_local.yaml)
+
+A short run on an Apple M3 Pro covered MPS bfloat16 training, validation, and checkpoint resume with `PYTORCH_ENABLE_MPS_FALLBACK=0`.
+
+## Training on cached video latents
+
+### Encode a PushT dataset
+
+Install the optional preprocessing dependencies. Use a `torchvision` build compatible with the installed PyTorch.
+
+```bash
+python -m pip install datasets diffusers torchvision pillow
+```
+
+The example downloads PushT and a frozen 2D VAE. It resizes RGB frames to 128 × 128, encodes each frame using the scaled VAE posterior mean, and writes 16-frame windows with a stride of four. [PushT dataset](https://huggingface.co/datasets/lerobot/pusht_image) · [VAE model card](https://huggingface.co/stabilityai/sd-vae-ft-mse) · [Preprocessing script](scripts/preprocess.py)
+
+```bash
+python scripts/preprocess.py \
+  --repo_id lerobot/pusht_image \
+  --output_dir data/pusht_latents \
+  --image_size 128 \
+  --window_len 16 \
+  --stride 4 \
+  --max_episodes 200
+```
+
+The script sorts episodes by ID and assigns held-out episodes before creating overlapping windows. It fits per-action min and max values on training episodes and applies the resulting transform to both splits. Each episode must contain enough frames to form a window. Use at least two usable episodes for disjoint splits, because the single-episode case puts the same episode in both splits. Use a fresh output directory when changing the split or window settings, since preprocessing writes clips without clearing previous files.
+
+Copy `configs/mps_local.yaml` to `configs/pusht_local.yaml`. In the copy, set `data.data_dir` to `data/pusht_latents` and `train.output_dir` to `runs/pusht_local`.
+
+```bash
+python train.py --config configs/pusht_local.yaml
+```
+
+### Cache format
+
+The trainer accepts custom datasets with the same directory and tensor layout.
+
+```text
+data/my_latents/
+├── action_stats.pt          # Optional for training, written by the preprocessor
+├── train/
+│   └── clip_000000.pt
+└── val/
+    └── clip_000000.pt
+```
+
+| Key in each clip | Shape | Description |
+| --- | --- | --- |
+| `latent` | `[C, T, H, W]` | VAE latent or an equivalent floating-point representation |
+| `action` | `[T, A]` | One action vector per latent frame, using a consistent normalization |
+| `episode_index` | Scalar | Episode identifier written by the preprocessor. The trainer ignores this field |
+
+Both splits must contain valid clips. The trainer slices longer clips to the first `model.num_frames`. Set `model.in_channels`, `model.spatial_size`, and `model.action_dim` to match your tensors. The latent is square for the provided configs, and the spatial size must be divisible by `model.patch_size`. Choose a training batch size that fits within each rank's training shard, since the loader drops incomplete training batches. [Dataset loader](src/data.py) · [Model configuration](src/model.py)
+
+The preprocessing script expects a Hugging Face dataset with a `train` split, `episode_index`, `frame_index`, `action`, and an image column whose name contains `image`. A dataset stored as encoded video or using a different schema needs an adapter that emits the cache above.
+
+## Training on NVIDIA V100
+
+Install a CUDA-enabled PyTorch build that supports the V100 (`sm_70`) and, for distributed training, NCCL. The cluster config requests FP16 with dynamic loss scaling, uses block activation checkpointing, and selects FSDP under `torchrun`. It expects a local `data/bridge_latents/` cache with four latent channels, at least 32 frames, a 32 × 32 latent grid, and seven action values per frame. The PushT example produces clips for the local config. [Cluster configuration](configs/v100_cluster.yaml)
+
+```bash
+# Single GPU
+python train.py --config configs/v100_cluster.yaml
+
+# Four GPUs on one node
+torchrun --standalone --nnodes=1 --nproc_per_node=4 \
+  train.py --config configs/v100_cluster.yaml
+```
+
+For DDP, set `train.dist_strategy` to `ddp` in the YAML used for the distributed run. The FSDP path wraps each `CausalVideoDiTBlock`, uses a sharded gradient scaler, and reduces gradients in FP32. The CUDA attention context allows the memory-efficient and math SDPA backends.
+
+The included Slurm script submits a single-node job. Adjust its GPU, partition, and environment settings for your cluster and create the log directory before submission.
+
+```bash
+mkdir -p logs
+sbatch scripts/slurm_v100.sh
+```
+
+| Default setting | MPS local | V100 cluster |
+| --- | ---: | ---: |
+| Latent shape per clip | `[4, 16, 16, 16]` | `[4, 32, 32, 32]` |
+| Action dimension | 2 | 7 |
+| DiT blocks / width / attention heads | 2 / 192 / 4 | 16 / 768 / 12 |
+| Per-rank microbatch | 4 | 8 |
+| Gradient accumulation | 2 | 2 |
+| Training steps | 200 | 20,000 |
+
+The effective batch size is `train.batch_size × train.grad_accum × world_size`. Use separate output directories for experiments you plan to compare.
+
+## Model and objective
+
+1. **Frame tokenization.** A 2D convolution divides each latent frame into patches. Learned spatial and temporal position embeddings identify each patch's location and frame.
+2. **Factorized attention.** Each block applies full spatial attention within a frame, then temporal attention at each spatial patch location. The temporal mask lets a frame attend to itself and earlier frames.
+3. **Action conditioning.** A per-frame action embedding is added to the noise-time embedding. AdaLN-Zero projections use this sum to modulate and gate the attention and MLP residual paths. During training, action dropout can replace a clip's complete action sequence with a learned null action.
+4. **Velocity prediction.** A linear head restores the latent grid and produces one velocity tensor with the same shape as the model input. [Model source](src/model.py)
+
+For a clean latent clip $x_0$ and Gaussian noise $\varepsilon$, the trainer samples a noise level $t$ independently per frame from a sigmoid-transformed standard normal. With probability `train.df_ctx_aug_prob` per clip, it replaces the noise levels of a random nonempty prefix with samples uniform up to `train.df_max_ctx_noise`.
+
+```math
+\begin{aligned}
+x_t &= (1-t)x_0 + t\varepsilon, \\
+v_{\mathrm{target}} &= \varepsilon - x_0, \\
+\mathcal{L} &= \operatorname{MSE}(v_\theta(x_t,t,a), v_{\mathrm{target}}).
+\end{aligned}
+```
+
+The trainer evaluates the MSE in FP32 and uses AdamW with gradient clipping, linear warmup, and cosine learning-rate decay. It maintains an exponential moving average (EMA) of model weights. [Training source](train.py)
+
+## Validation, checkpoints, and metrics
+
+Validation uses fixed noise seeds per rank. Single-device and DDP runs evaluate the trainable and EMA weights on the same noise draws. FSDP stores EMA weights on rank 0's CPU and currently writes the ordinary validation result into `val_ema_loss`. Treat that field as a separate EMA measurement only when EMA evaluation runs. Under distributed training, validation loss is reduced across ranks and `train_loss` is rank 0's training loss.
+
+The trainer saves `ckpt_<step>.pt` under `train.output_dir` at `train.save_every` and at the final step. Checkpoints include model and EMA weights, optimizer and learning-rate scheduler states, the scaler state, the step, and the run configuration.
+
+```bash
+python train.py --config configs/mps_local.yaml \
+  --resume runs/mps_local/ckpt_000100.pt
+```
+
+The resume command uses the YAML supplied with `--config`. Keep the model and optimizer settings compatible with the checkpoint and set `train.max_steps` to a value above the saved step. The trainer restarts its data iterator and random streams on resume, so the continuation need not match an uninterrupted run bit for bit. [Checkpoint implementation](src/checkpoint.py)
+
+Rank 0 appends loss, gradient norm, learning rate, step time, and tokens per second to `metrics.jsonl` at their configured intervals. The memory metrics measure allocated tensor memory in MiB.
+
+| Key | Backend | Measurement |
+| --- | --- | --- |
+| `peak_mem_mb` | CUDA | Peak allocated tensor memory on the logging rank |
+| `current_mem_mb` | MPS | Current allocated tensor memory at the logging step |
+
+The dashboard summarizes MPS memory as the largest logged sample. Older MPS logs stored samples under `peak_mem_mb` without device metadata. Those values appear under **Reported Peak Memory** when a legacy file is plotted.
+
+```bash
+python -m pip install matplotlib
+python scripts/plot_metrics.py \
+  --runs "Apple Silicon=runs/mps_local" \
+  --output_dir runs/plots
+```
+
+The plotter writes `convergence_and_vspeed.png` and `summary.md`. Pass multiple `label=path` arguments to compare runs. [Plotting script](scripts/plot_metrics.py)
+
+## Repository layout
+
+| Path | Responsibility |
+| --- | --- |
+| [`train.py`](train.py) | Training entry point, flow matching objective, optimizer loop, and validation |
+| [`configs/`](configs/) | Local MPS and CUDA cluster examples |
+| [`src/model.py`](src/model.py) | Causal video DiT and its conditioning layers |
+| [`src/data.py`](src/data.py) | Cached or synthetic clips and data loaders |
+| [`src/runtime.py`](src/runtime.py) | Device selection, autocast precision, and distributed wrappers |
+| [`src/checkpoint.py`](src/checkpoint.py), [`src/ema.py`](src/ema.py), [`src/logger.py`](src/logger.py) | Checkpoint state, EMA weights, and JSONL metrics |
+| [`scripts/`](scripts/) | Offline preprocessing, metric plots, and a Slurm launch template |
+
+## References
+
+- William Peebles and Saining Xie, [Scalable Diffusion Models with Transformers](https://arxiv.org/abs/2212.09748)
+- Boyuan Chen et al., [Diffusion Forcing](https://arxiv.org/abs/2407.01392)
+- Xingchao Liu, Chengyue Gong, and Qiang Liu, [Flow Straight and Fast](https://arxiv.org/abs/2209.03003)

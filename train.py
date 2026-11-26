@@ -1,0 +1,308 @@
+import argparse
+import contextlib
+from dataclasses import fields
+import math
+import time
+from pathlib import Path
+import yaml
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from src.checkpoint import load_checkpoint, save_checkpoint
+from src.data import build_dataloader
+from src.ema import EMAModel
+from src.logger import MetricLogger
+from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
+from src.runtime import (
+    cleanup_runtime,
+    get_memory_metrics,
+    setup_runtime,
+    sync_device,
+    wrap_model,
+)
+
+
+def build_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer, warmup_steps: int, max_steps: int, min_lr_ratio: float = 0.1
+):
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(max(1, warmup_steps))
+        progress = float(step - warmup_steps) / float(max(1, max_steps - warmup_steps))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def sample_df_timesteps(
+    batch_size: int,
+    num_frames: int,
+    device: torch.device,
+    ctx_aug_prob: float,
+    max_ctx_noise: float,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    gen_dev = torch.device("cpu") if generator is not None else device
+    z = torch.randn((batch_size, num_frames), device=gen_dev, generator=generator)
+    t = torch.sigmoid(z)
+
+    if num_frames > 1 and ctx_aug_prob > 0.0:
+        aug_mask = torch.rand((batch_size,), device=gen_dev, generator=generator) < ctx_aug_prob
+        for b in torch.nonzero(aug_mask, as_tuple=True)[0]:
+            k = int(torch.randint(1, num_frames, (1,), device=gen_dev, generator=generator).item())
+            t[b, :k] = torch.rand((k,), device=gen_dev, generator=generator) * max_ctx_noise
+
+    return t.to(device)
+
+
+def compute_loss(
+    model: torch.nn.Module,
+    x0: torch.Tensor,
+    actions: torch.Tensor,
+    dtype: torch.dtype,
+    ctx_aug_prob: float,
+    max_ctx_noise: float,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    B, _, T, _, _ = x0.shape
+    if generator is not None:
+        x1 = torch.randn(x0.shape, device="cpu", dtype=x0.dtype, generator=generator).to(x0.device)
+    else:
+        x1 = torch.randn_like(x0)
+
+    t = sample_df_timesteps(B, T, x0.device, ctx_aug_prob, max_ctx_noise, generator=generator)
+    t_view = t.view(B, 1, T, 1, 1)
+
+    xt = (1.0 - t_view) * x0 + t_view * x1
+    v_target = x1 - x0
+
+    with torch.amp.autocast(device_type=x0.device.type, dtype=dtype):
+        v_pred = model(xt, t, actions)
+
+    return F.mse_loss(v_pred.float(), v_target.float())
+
+
+@torch.no_grad()
+def evaluate_val_loss(
+    model: torch.nn.Module,
+    ema: EMAModel,
+    val_loader,
+    rt,
+    ctx_aug_prob: float,
+    max_ctx_noise: float,
+    max_batches: int = 8,
+) -> tuple[float, float]:
+    model.eval()
+    gen = torch.Generator(device="cpu").manual_seed(2026 + rt.rank)
+
+    total_loss = 0.0
+    total_ema_loss = 0.0
+    num_batches = 0
+
+    for i, batch in enumerate(val_loader):
+        if i >= max_batches:
+            break
+        x0 = batch["latent"].to(rt.device, non_blocking=True)
+        actions = batch["action"].to(rt.device, non_blocking=True)
+
+        gen_state = gen.get_state()
+        loss = compute_loss(model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen)
+        total_loss += loss.item()
+
+        if ema.ema_model is not None and rt.dist_strategy != "fsdp":
+            gen.set_state(gen_state)
+            ema_loss = compute_loss(
+                ema.ema_model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen
+            )
+            total_ema_loss += ema_loss.item()
+
+        num_batches += 1
+
+    avg_loss = total_loss / max(1, num_batches)
+    avg_ema_loss = total_ema_loss / max(1, num_batches) if total_ema_loss > 0 else avg_loss
+
+    if rt.is_dist:
+        stats = torch.tensor([avg_loss, avg_ema_loss], device=rt.device, dtype=torch.float64)
+        dist.all_reduce(stats, op=dist.ReduceOp.AVG)
+        avg_loss, avg_ema_loss = float(stats[0].item()), float(stats[1].item())
+
+    model.train()
+    return avg_loss, avg_ema_loss
+
+
+def infinite_batches(loader, sampler):
+    epoch = 0
+    while True:
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        epoch += 1
+        for batch in loader:
+            yield batch
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, required=True)
+    parser.add_argument("--resume", type=str, default=None)
+    args = parser.parse_args()
+
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    t_cfg = cfg["train"]
+    rt = setup_runtime(
+        prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
+        dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
+        seed=int(t_cfg.get("seed", 42)),
+    )
+
+    valid_model_keys = {f.name for f in fields(DiTConfig)}
+    m_cfg = DiTConfig(**{k: v for k, v in cfg["model"].items() if k in valid_model_keys})
+
+    train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train")
+    val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val")
+    batch_iter = infinite_batches(train_loader, train_sampler)
+
+    raw_model = CausalVideoDiT(m_cfg)
+    if rt.is_main:
+        params_m = sum(p.numel() for p in raw_model.parameters()) / 1e6
+        print(
+            f"[Init] device={rt.device} | dtype={rt.dtype} | strategy={rt.dist_strategy} "
+            f"(world={rt.world_size}) | params={params_m:.2f}M"
+        )
+
+    ema_update_every = int(t_cfg.get("ema_update_every", 10 if rt.dist_strategy == "fsdp" else 1))
+    ema = EMAModel(
+        unwrapped_model=raw_model,
+        rt=rt,
+        decay=float(t_cfg.get("ema_decay", 0.9999)),
+        warmup_steps=int(t_cfg.get("warmup_steps", 100)),
+        update_every=ema_update_every,
+    )
+
+    model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(t_cfg["lr"]),
+        betas=(0.9, 0.95),
+        weight_decay=float(t_cfg.get("weight_decay", 0.01)),
+    )
+    scheduler = build_warmup_cosine_scheduler(
+        optimizer,
+        warmup_steps=int(t_cfg.get("warmup_steps", 100)),
+        max_steps=int(t_cfg["max_steps"]),
+    )
+
+    start_step = 0
+    if args.resume:
+        start_step = load_checkpoint(args.resume, model, ema, optimizer, scheduler, rt)
+        if rt.is_main:
+            print(f"[Resume] Restored model, EMA & optimizer at step {start_step}")
+
+    max_steps = int(t_cfg["max_steps"])
+    grad_accum = int(t_cfg.get("grad_accum", 1))
+    log_every = int(t_cfg.get("log_every", 10))
+    val_every = int(t_cfg.get("val_every", 50))
+    val_batches = int(t_cfg.get("val_batches", 8))
+    save_every = int(t_cfg.get("save_every", 500))
+    ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
+    max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
+
+    out_dir = Path(t_cfg["output_dir"])
+    logger = MetricLogger(out_dir, rt)
+
+    tokens_per_sample = m_cfg.num_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
+    global_batch_tokens = int(t_cfg["batch_size"]) * grad_accum * rt.world_size * tokens_per_sample
+
+    model.train()
+    for step in range(start_step + 1, max_steps + 1):
+        sync_device(rt)
+        t0 = time.perf_counter()
+        optimizer.zero_grad(set_to_none=True)
+        step_loss = 0.0
+
+        for micro_idx in range(grad_accum):
+            batch = next(batch_iter)
+            x0 = batch["latent"].to(rt.device, non_blocking=True)
+            actions = batch["action"].to(rt.device, non_blocking=True)
+
+            is_last_micro = (micro_idx == grad_accum - 1)
+            sync_ctx = contextlib.nullcontext() if (not rt.is_dist or is_last_micro) else model.no_sync()
+
+            with sync_ctx:
+                loss = compute_loss(model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise) / grad_accum
+                rt.scaler.scale(loss).backward()
+                step_loss += loss.item()
+
+        rt.scaler.unscale_(optimizer)
+        if rt.dist_strategy == "fsdp":
+            grad_norm = model.clip_grad_norm_(max_norm=1.0)
+        else:
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+        scale_before = rt.scaler.get_scale()
+        rt.scaler.step(optimizer)
+        rt.scaler.update()
+
+        did_step = (rt.scaler.get_scale() >= scale_before)
+        if did_step:
+            scheduler.step()
+            ema.update(model, step, rt)
+
+        sync_device(rt)
+        dt = time.perf_counter() - t0
+
+        gnorm_val = float(grad_norm)
+        if not math.isfinite(gnorm_val):
+            gnorm_val = -1.0
+
+        metrics = {}
+        if step % log_every == 0 or step == start_step + 1:
+            tok_s = global_batch_tokens / max(dt, 1e-6)
+            lr_now = scheduler.get_last_lr()[0]
+            metrics.update({
+                "train_loss": round(step_loss, 6),
+                "grad_norm": round(gnorm_val, 4),
+                "lr": lr_now,
+                "step_time_ms": round(dt * 1000.0, 2),
+                "tokens_per_sec": round(tok_s, 1),
+                **get_memory_metrics(rt),
+            })
+
+        if step % val_every == 0 or step == max_steps:
+            val_loss, val_ema_loss = evaluate_val_loss(
+                model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches
+            )
+            metrics["val_loss"] = round(val_loss, 6)
+            metrics["val_ema_loss"] = round(val_ema_loss, 6)
+
+        if metrics:
+            logger.log(step, metrics)
+            if rt.is_main:
+                msg = f"step {step:05d}/{max_steps}"
+                if "train_loss" in metrics:
+                    msg += (
+                        f" | loss={metrics['train_loss']:.4f} | gnorm={metrics['grad_norm']:.2f} "
+                        f"| tok/s={metrics['tokens_per_sec']:.0f}"
+                    )
+                    if "peak_mem_mb" in metrics:
+                        msg += f" | peak mem={metrics['peak_mem_mb']:.0f} MiB"
+                    elif "current_mem_mb" in metrics:
+                        msg += f" | current mem={metrics['current_mem_mb']:.0f} MiB"
+                if "val_loss" in metrics:
+                    msg += f" | val={metrics['val_loss']:.4f} (ema={metrics['val_ema_loss']:.4f})"
+                print(msg)
+
+        if step % save_every == 0 or step == max_steps:
+            save_checkpoint(out_dir / f"ckpt_{step:06d}.pt", model, ema, optimizer, scheduler, rt, step, cfg)
+            if rt.is_main:
+                print(f"[Checkpoint] Saved step {step} -> {out_dir / f'ckpt_{step:06d}.pt'}")
+
+    logger.close()
+    cleanup_runtime(rt)
+
+
+if __name__ == "__main__":
+    main()

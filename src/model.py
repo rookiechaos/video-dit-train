@@ -1,0 +1,217 @@
+import math
+from dataclasses import dataclass
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+from src.runtime import sdpa_attention_context
+
+
+@dataclass
+class DiTConfig:
+    in_channels: int = 4
+    patch_size: int = 2
+    num_frames: int = 16
+    spatial_size: int = 16
+    hidden_dim: int = 256
+    depth: int = 4
+    num_heads: int = 4
+    mlp_ratio: float = 4.0
+    action_dim: int = 4
+    action_dropout: float = 0.1
+    grad_checkpoint: bool = False
+
+    def __post_init__(self):
+        self.in_channels = int(self.in_channels)
+        self.patch_size = int(self.patch_size)
+        self.num_frames = int(self.num_frames)
+        self.spatial_size = int(self.spatial_size)
+        self.hidden_dim = int(self.hidden_dim)
+        self.depth = int(self.depth)
+        self.num_heads = int(self.num_heads)
+        self.mlp_ratio = float(self.mlp_ratio)
+        self.action_dim = int(self.action_dim)
+        self.action_dropout = float(self.action_dropout)
+        self.grad_checkpoint = bool(self.grad_checkpoint)
+        assert self.hidden_dim % self.num_heads == 0, "hidden_dim must be divisible by num_heads"
+        assert self.spatial_size % self.patch_size == 0, "spatial_size must be divisible by patch_size"
+
+
+class RMSNorm(nn.Module):
+    """Forces float32 variance reduction to prevent fp16 NaN overflow on V100."""
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x_fp32 = x.float()
+        normed = x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (normed * self.weight.float()).to(orig_dtype)
+
+
+class TimestepEmbedder(nn.Module):
+    """Supports frame-level Diffusion Forcing timesteps t: (B, T) as well as scalar t: (B,)."""
+    def __init__(self, hidden_dim: int, freq_dim: int = 256):
+        super().__init__()
+        self.freq_dim = freq_dim
+        self.mlp = nn.Sequential(
+            nn.Linear(freq_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        if t.ndim == 1:
+            t = t.unsqueeze(1)
+        B, T = t.shape
+        t_flat = t.reshape(B * T)
+
+        half = self.freq_dim // 2
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / half
+        )
+        args = t_flat[:, None].float() * freqs[None, :]
+        emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+        return self.mlp(emb.to(self.mlp[0].weight.dtype)).reshape(B, T, -1)
+
+
+class ActionEmbedder(nn.Module):
+    def __init__(self, action_dim: int, hidden_dim: int, dropout_prob: float = 0.1):
+        super().__init__()
+        self.dropout_prob = dropout_prob
+        self.null_action = nn.Parameter(torch.zeros(1, 1, action_dim))
+        self.net = nn.Sequential(
+            nn.Linear(action_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+    def forward(self, actions: torch.Tensor) -> torch.Tensor:
+        if self.training and self.dropout_prob > 0.0:
+            drop_mask = torch.rand(actions.shape[0], 1, 1, device=actions.device) < self.dropout_prob
+            actions = torch.where(drop_mask, self.null_action.expand_as(actions), actions)
+        return self.net(actions)
+
+
+class Attention(nn.Module):
+    def __init__(self, dim: int, num_heads: int, is_causal: bool = False):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.is_causal = is_causal
+        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.proj = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, N, D = x.shape
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        q, k = self.q_norm(q), self.k_norm(k)
+
+        with sdpa_attention_context(x.device.type):
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=self.is_causal)
+
+        return self.proj(out.transpose(1, 2).reshape(B, N, D))
+
+
+def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return x * (1.0 + scale) + shift
+
+
+class CausalVideoDiTBlock(nn.Module):
+    def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0):
+        super().__init__()
+        self.norm_s = RMSNorm(dim)
+        self.attn_s = Attention(dim, num_heads, is_causal=False)
+
+        self.norm_t = RMSNorm(dim)
+        self.attn_t = Attention(dim, num_heads, is_causal=True)
+
+        self.norm_m = RMSNorm(dim)
+        mlp_hidden = int(dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, mlp_hidden),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(mlp_hidden, dim),
+        )
+
+        self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(dim, 9 * dim))
+        nn.init.zeros_(self.adaLN[1].weight)
+        nn.init.zeros_(self.adaLN[1].bias)
+
+    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        B, T, S, D = x.shape
+        mods = self.adaLN(c).unsqueeze(2).chunk(9, dim=-1)
+        shift_s, scale_s, gate_s, shift_t, scale_t, gate_t, shift_m, scale_m, gate_m = mods
+
+        h = modulate(self.norm_s(x), shift_s, scale_s).reshape(B * T, S, D)
+        x = x + gate_s * self.attn_s(h).reshape(B, T, S, D)
+
+        h = modulate(self.norm_t(x), shift_t, scale_t).permute(0, 2, 1, 3).reshape(B * S, T, D)
+        x = x + gate_t * self.attn_t(h).reshape(B, S, T, D).permute(0, 2, 1, 3)
+
+        h = modulate(self.norm_m(x), shift_m, scale_m)
+        x = x + gate_m * self.mlp(h)
+        return x
+
+
+class CausalVideoDiT(nn.Module):
+    def __init__(self, cfg: DiTConfig):
+        super().__init__()
+        self.cfg = cfg
+        p = cfg.patch_size
+        num_patches = (cfg.spatial_size // p) ** 2
+
+        # Per-frame 2D patch embedding avoids Apple MPS Conv3d + bfloat16 kernel gaps
+        self.patch_embed = nn.Conv2d(
+            cfg.in_channels, cfg.hidden_dim, kernel_size=p, stride=p
+        )
+        self.pos_spatial = nn.Parameter(torch.randn(1, 1, num_patches, cfg.hidden_dim) * 0.02)
+        self.pos_temporal = nn.Parameter(torch.randn(1, cfg.num_frames, 1, cfg.hidden_dim) * 0.02)
+
+        self.t_embedder = TimestepEmbedder(cfg.hidden_dim)
+        self.a_embedder = ActionEmbedder(cfg.action_dim, cfg.hidden_dim, cfg.action_dropout)
+
+        self.blocks = nn.ModuleList([
+            CausalVideoDiTBlock(cfg.hidden_dim, cfg.num_heads, cfg.mlp_ratio)
+            for _ in range(cfg.depth)
+        ])
+
+        self.final_norm = RMSNorm(cfg.hidden_dim)
+        self.final_adaLN = nn.Sequential(nn.SiLU(), nn.Linear(cfg.hidden_dim, 2 * cfg.hidden_dim))
+        nn.init.zeros_(self.final_adaLN[1].weight)
+        nn.init.zeros_(self.final_adaLN[1].bias)
+
+        self.unpatch = nn.Linear(cfg.hidden_dim, p * p * cfg.in_channels)
+        nn.init.zeros_(self.unpatch.weight)
+        nn.init.zeros_(self.unpatch.bias)
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        B, C, T, H, W = x.shape
+        p = self.cfg.patch_size
+        gh, gw = H // p, W // p
+
+        if t.ndim == 1:
+            t = t.unsqueeze(1).expand(B, T)
+
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        tokens = self.patch_embed(x_2d).flatten(2).transpose(1, 2).reshape(B, T, gh * gw, -1)
+        tokens = tokens + self.pos_spatial + self.pos_temporal[:, :T]
+
+        c = self.t_embedder(t) + self.a_embedder(actions)
+
+        for block in self.blocks:
+            if self.cfg.grad_checkpoint and self.training:
+                tokens = checkpoint(block, tokens, c, use_reentrant=False)
+            else:
+                tokens = block(tokens, c)
+
+        shift, scale = self.final_adaLN(c).unsqueeze(2).chunk(2, dim=-1)
+        tokens = modulate(self.final_norm(tokens), shift, scale)
+
+        out = self.unpatch(tokens).reshape(B, T, gh, gw, p, p, C)
+        return out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
