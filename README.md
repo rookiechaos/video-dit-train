@@ -2,7 +2,7 @@
 
 CausalVideoDiT trains an action-conditioned video Diffusion Transformer in latent space. It combines frame-wise noise levels from Diffusion Forcing with a rectified flow objective, so the model can learn from clips whose frames have different amounts of noise. The same training entry point supports Apple Silicon with MPS and NVIDIA GPUs with CUDA, including DDP and FSDP.
 
-The repository covers offline latent encoding, training, validation, checkpointing, and metrics. Video sampling, latent decoding, and autoregressive rollouts are outside its current scope.
+The repository covers offline latent encoding, training, optional teacher-student distillation, validation, checkpointing, and metrics. Video sampling, latent decoding, and autoregressive rollouts are outside its current scope.
 
 ## Quickstart on Apple Silicon
 
@@ -133,6 +133,36 @@ v_{\mathrm{target}} &= \varepsilon - x_0, \\
 ```
 
 The trainer evaluates the MSE in FP32 and uses AdamW with gradient clipping, linear warmup, and cosine learning-rate decay. It maintains an exponential moving average (EMA) of model weights. [Training source](train.py)
+
+## Optional velocity distillation
+
+Distillation trains a student to match the velocity predictions of a frozen teacher from a checkpoint. An empty or omitted `distillation.teacher_checkpoint` disables distillation in either training configuration.
+
+Use the checkpoint from the [local quickstart](#quickstart-on-apple-silicon) as a teacher, or create it with the baseline command below. The default baseline saves `runs/mps_local/ckpt_000200.pt`.
+
+```bash
+python train.py --config configs/mps_local.yaml
+cp configs/mps_local.yaml configs/mps_distill.yaml
+```
+
+In `configs/mps_distill.yaml`, set `model.hidden_dim` to `128`, `model.depth` to `1`, and `train.output_dir` to `runs/mps_distill`. Replace the `distillation` block with the following settings.
+
+```yaml
+distillation:
+  teacher_checkpoint: runs/mps_local/ckpt_000200.pt
+  teacher_weights: ema
+  weight: 0.5
+```
+
+```bash
+python train.py --config configs/mps_distill.yaml
+```
+
+Use a checkpoint written by this repository. The loader reads the teacher architecture from the checkpoint independently of the student's `model` settings. Teacher and student must use the same latent channels, spatial size, and action dimension, with compatible latent scaling and action normalization. The teacher must support at least as many frames as the student. The student may use a different depth, width, attention head count, or patch size.
+
+`teacher_weights` defaults to `ema`. Set it to `model` to use the teacher's regular weights. Each training rank loads a full frozen teacher on its device, including with FSDP. Keep the configured teacher checkpoint accessible on every rank when training or resuming a student. To resume, pass the student's own checkpoint to `--resume` and keep the teacher path in the YAML.
+
+Both models see the same noisy latents, noise levels, and actions. They share the student's per-clip action dropout decisions and use their own learned null actions on dropped clips. With `weight` $w$, the logged training loss is $(1-w)$ times the original flow-matching MSE plus $w$ times the teacher-student velocity MSE, both evaluated in FP32. Use a weight between `0` and `1`. A weight of `0` skips loading the teacher, and a weight of `1` uses the teacher target alone. Validation reports the original flow-matching loss.
 
 ## Validation, checkpoints, and metrics
 

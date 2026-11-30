@@ -35,3 +35,8 @@ train:
   val_batches: 4
   save_every: 100
   seed: 42
+
+distillation:
+  teacher_checkpoint: ""   # Leave empty to disable distillation.
+  teacher_weights: "ema"    # Choose "ema" or "model" from the teacher checkpoint.
+  weight: 0.5               # Fraction of the training loss assigned to the teacher.

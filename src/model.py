@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,6 +20,11 @@ class DiTConfig:
     action_dim: int = 4
     action_dropout: float = 0.1
     grad_checkpoint: bool = False
+
+    @classmethod
+    def from_mapping(cls, config: dict) -> "DiTConfig":
+        valid_keys = {field.name for field in fields(cls)}
+        return cls(**{key: value for key, value in config.items() if key in valid_keys})
 
     def __post_init__(self):
         self.in_channels = int(self.in_channels)
@@ -77,6 +82,10 @@ class TimestepEmbedder(nn.Module):
         return self.mlp(emb.to(self.mlp[0].weight.dtype)).reshape(B, T, -1)
 
 
+def sample_action_drop_mask(actions: torch.Tensor, dropout_prob: float) -> torch.Tensor:
+    return torch.rand(actions.shape[0], 1, 1, device=actions.device) < dropout_prob
+
+
 class ActionEmbedder(nn.Module):
     def __init__(self, action_dim: int, hidden_dim: int, dropout_prob: float = 0.1):
         super().__init__()
@@ -88,9 +97,10 @@ class ActionEmbedder(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
 
-    def forward(self, actions: torch.Tensor) -> torch.Tensor:
-        if self.training and self.dropout_prob > 0.0:
-            drop_mask = torch.rand(actions.shape[0], 1, 1, device=actions.device) < self.dropout_prob
+    def forward(self, actions: torch.Tensor, *, drop_mask: torch.Tensor | None = None) -> torch.Tensor:
+        if drop_mask is None and self.training and self.dropout_prob > 0.0:
+            drop_mask = sample_action_drop_mask(actions, self.dropout_prob)
+        if drop_mask is not None:
             actions = torch.where(drop_mask, self.null_action.expand_as(actions), actions)
         return self.net(actions)
 
@@ -190,7 +200,14 @@ class CausalVideoDiT(nn.Module):
         nn.init.zeros_(self.unpatch.weight)
         nn.init.zeros_(self.unpatch.bias)
 
-    def forward(self, x: torch.Tensor, t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        actions: torch.Tensor,
+        *,
+        action_drop_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         B, C, T, H, W = x.shape
         p = self.cfg.patch_size
         gh, gw = H // p, W // p
@@ -202,7 +219,7 @@ class CausalVideoDiT(nn.Module):
         tokens = self.patch_embed(x_2d).flatten(2).transpose(1, 2).reshape(B, T, gh * gw, -1)
         tokens = tokens + self.pos_spatial + self.pos_temporal[:, :T]
 
-        c = self.t_embedder(t) + self.a_embedder(actions)
+        c = self.t_embedder(t) + self.a_embedder(actions, drop_mask=action_drop_mask)
 
         for block in self.blocks:
             if self.cfg.grad_checkpoint and self.training:

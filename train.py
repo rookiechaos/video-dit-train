@@ -1,6 +1,5 @@
 import argparse
 import contextlib
-from dataclasses import fields
 import math
 import time
 from pathlib import Path
@@ -11,9 +10,10 @@ import torch.nn.functional as F
 
 from src.checkpoint import load_checkpoint, save_checkpoint
 from src.data import build_dataloader
+from src.distillation import VelocityDistillation, load_velocity_distillation
 from src.ema import EMAModel
 from src.logger import MetricLogger
-from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
+from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, sample_action_drop_mask
 from src.runtime import (
     cleanup_runtime,
     get_memory_metrics,
@@ -65,6 +65,8 @@ def compute_loss(
     ctx_aug_prob: float,
     max_ctx_noise: float,
     generator: torch.Generator | None = None,
+    *,
+    distillation: VelocityDistillation | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -76,12 +78,24 @@ def compute_loss(
     t_view = t.view(B, 1, T, 1, 1)
 
     xt = (1.0 - t_view) * x0 + t_view * x1
-    v_target = x1 - x0
-
     with torch.amp.autocast(device_type=x0.device.type, dtype=dtype):
-        v_pred = model(xt, t, actions)
+        if distillation is None:
+            v_pred = model(xt, t, actions)
+        else:
+            drop_mask = sample_action_drop_mask(actions, distillation.action_dropout)
+            with torch.no_grad():
+                v_teacher = distillation.teacher(xt, t, actions, action_drop_mask=drop_mask)
+            v_pred = model(xt, t, actions, action_drop_mask=drop_mask)
 
-    return F.mse_loss(v_pred.float(), v_target.float())
+    v_pred = v_pred.float()
+    if distillation is None:
+        return F.mse_loss(v_pred, (x1 - x0).float())
+
+    teacher_loss = F.mse_loss(v_pred, v_teacher.float())
+    if distillation.weight == 1.0:
+        return teacher_loss
+    flow_loss = F.mse_loss(v_pred, (x1 - x0).float())
+    return (1.0 - distillation.weight) * flow_loss + distillation.weight * teacher_loss
 
 
 @torch.no_grad()
@@ -158,8 +172,8 @@ def main():
         seed=int(t_cfg.get("seed", 42)),
     )
 
-    valid_model_keys = {f.name for f in fields(DiTConfig)}
-    m_cfg = DiTConfig(**{k: v for k, v in cfg["model"].items() if k in valid_model_keys})
+    m_cfg = DiTConfig.from_mapping(cfg["model"])
+    distillation = load_velocity_distillation(cfg.get("distillation"), m_cfg, rt)
 
     train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train")
     val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val")
@@ -172,6 +186,11 @@ def main():
             f"[Init] device={rt.device} | dtype={rt.dtype} | strategy={rt.dist_strategy} "
             f"(world={rt.world_size}) | params={params_m:.2f}M"
         )
+        if distillation is not None:
+            print(
+                f"[Distillation] teacher={distillation.checkpoint} | "
+                f"weights={distillation.weights_key} | weight={distillation.weight:g}"
+            )
 
     ema_update_every = int(t_cfg.get("ema_update_every", 10 if rt.dist_strategy == "fsdp" else 1))
     ema = EMAModel(
@@ -232,7 +251,9 @@ def main():
             sync_ctx = contextlib.nullcontext() if (not rt.is_dist or is_last_micro) else model.no_sync()
 
             with sync_ctx:
-                loss = compute_loss(model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise) / grad_accum
+                loss = compute_loss(
+                    model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, distillation=distillation
+                ) / grad_accum
                 rt.scaler.scale(loss).backward()
                 step_loss += loss.item()
 
@@ -296,9 +317,12 @@ def main():
                 print(msg)
 
         if step % save_every == 0 or step == max_steps:
-            save_checkpoint(out_dir / f"ckpt_{step:06d}.pt", model, ema, optimizer, scheduler, rt, step, cfg)
+            checkpoint_path = out_dir / f"ckpt_{step:06d}.pt"
+            if distillation is not None and checkpoint_path.resolve() == distillation.checkpoint.resolve():
+                raise ValueError("Student checkpoint would overwrite the teacher. Choose a different train.output_dir.")
+            save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg)
             if rt.is_main:
-                print(f"[Checkpoint] Saved step {step} -> {out_dir / f'ckpt_{step:06d}.pt'}")
+                print(f"[Checkpoint] Saved step {step} -> {checkpoint_path}")
 
     logger.close()
     cleanup_runtime(rt)
