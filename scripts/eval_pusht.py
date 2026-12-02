@@ -1,0 +1,252 @@
+import argparse
+from functools import partial
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import torch
+
+from src.benchmark import QualityBenchmark, _case_noise, _frame_mse, _rollout_latents, build_quality_benchmark
+from src.benchmark_results import write_json
+from src.data import CachedEpisodeDataset
+from src.model import CausalVideoDiT, DiTConfig
+from src.runtime import cleanup_runtime, setup_runtime
+from src.sampling import forecast_latents
+
+
+SELECTION_METRIC = "benchmark_rollout_generated_mse"
+VIDEO_PANELS = ("reference", "forecast", "last_frame")
+
+
+def _run_benchmark(
+    checkpoint: Path,
+    data_dir: Path,
+    output: Path,
+    *,
+    split: str,
+    weights: str,
+    protocol_from: Path | None = None,
+    rollout_horizon: int | None = None,
+) -> dict:
+    command = [
+        sys.executable, str(Path(__file__).with_name("eval_benchmark.py")),
+        "--checkpoint", str(checkpoint), "--data-dir", str(data_dir), "--split", split,
+        "--weights", weights, "--sequence-parallel", "none", "--output", str(output),
+    ]
+    if protocol_from is not None:
+        command.extend(("--protocol-from", str(protocol_from)))
+    if rollout_horizon is not None:
+        command.extend(("--rollout-horizon", str(rollout_horizon)))
+    subprocess.run(command, check=True)
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def _score(report: dict) -> float:
+    score = report["metrics"].get(SELECTION_METRIC)
+    if score is None or not math.isfinite(score):
+        raise ValueError(f"{report['checkpoint']} needs a finite {SELECTION_METRIC} on {report['split']}.")
+    return score
+
+
+def _add_persistence_metrics(report: dict, benchmark: QualityBenchmark) -> None:
+    frame_errors = []
+    context_frames = benchmark.context_frames
+    for case, index in zip(report["cases"], benchmark.clip_indices, strict=True):
+        if case["case_id"] != benchmark.dataset.case_id(index):
+            raise ValueError("Test report and cache cases are out of order.")
+        latent = benchmark.dataset[index]["latent"].unsqueeze(0)
+        target = latent[:, :, context_frames:]
+        error = _frame_mse(latent[:, :, context_frames - 1:context_frames], target).squeeze(0)
+        if not torch.isfinite(error).all():
+            raise ValueError(f"Nonfinite last-frame baseline for {case['case_id']}.")
+        frame_errors.append(error)
+        case["rollout_persistence_mse"] = error.mean().item()
+        case["rollout_persistence_mse_by_frame"] = error.tolist()
+
+    per_frame = torch.stack(frame_errors).mean(dim=0)
+    report["metrics"]["benchmark_rollout_persistence_mse"] = per_frame.mean().item()
+    report["metrics"].update({
+        f"benchmark_rollout_persistence_mse_h{frame}": error
+        for frame, error in enumerate(per_frame.tolist(), start=1)
+    })
+
+
+def _write_video(vae, panels: tuple[torch.Tensor, ...], path: Path, *, scale: float, fps: float, batch_size: int) -> None:
+    import imageio.v2 as imageio
+
+    # Each panel is [channels, frames, height, width]. Decode frame batches in lockstep.
+    with imageio.get_writer(path, fps=fps, codec="libx264", macro_block_size=1) as writer:
+        for start in range(0, panels[0].shape[1], batch_size):
+            clips = [panel[:, start:start + batch_size].transpose(0, 1) for panel in panels]
+            latents = torch.cat(clips).contiguous() / scale
+            rgb = vae.decode(latents).sample
+            rgb = ((rgb * 0.5 + 0.5).clamp(0, 1) * 255).round().to(torch.uint8).permute(0, 2, 3, 1)
+            frames = torch.cat(rgb.chunk(len(VIDEO_PANELS)), dim=2).cpu().numpy()
+            for frame in frames:
+                writer.append_data(frame)
+
+
+@torch.inference_mode()
+def _export_videos(
+    state: dict,
+    benchmark: QualityBenchmark,
+    manifest: dict,
+    output_dir: Path,
+    *,
+    weights: str,
+    num_videos: int,
+    decode_batch_size: int,
+) -> list[dict]:
+    from diffusers import AutoencoderKL
+
+    vae_cfg = manifest["vae"]
+    fps = manifest["dataset"].get("fps")
+    fps = 10.0 if fps is None else float(fps)
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("The cache manifest must record a positive FPS.")
+
+    rt = setup_runtime(prefer_fp16=bool(state["config"]["train"].get("prefer_fp16", False)))
+    try:
+        model = CausalVideoDiT(DiTConfig.from_mapping(state["config"]["model"]))
+        model.load_state_dict(state[weights])
+        model = model.eval().to(rt.device)
+        vae = AutoencoderKL.from_pretrained(
+            vae_cfg["repo_id"], revision=vae_cfg["revision"], use_safetensors=True,
+        ).eval().to(rt.device)
+        output_dir.mkdir()
+        context_frames = benchmark.context_frames
+        prediction_frames = benchmark.prediction_frames
+        input_frames = context_frames + prediction_frames
+        forecast = partial(
+            forecast_latents, model, sampling_steps=benchmark.sampling_steps, dtype=rt.dtype,
+            guidance_scale=benchmark.guidance_scale if benchmark.guidance_mode == "cfg" else None,
+        )
+        videos = []
+        for start in range(0, min(num_videos, len(benchmark.case_ids)), benchmark.batch_size):
+            stop = min(start + benchmark.batch_size, len(benchmark.case_ids))
+            cases = [benchmark.dataset[index] for index in benchmark.clip_indices[start:stop]]
+            latent = torch.stack([case["latent"] for case in cases]).to(rt.device)
+            actions = torch.stack([case["action"] for case in cases]).to(rt.device)
+            context = latent[:, :, :context_frames]
+            noise = torch.stack([
+                _case_noise(seed, latent[:, :, context_frames:].shape[1:], prediction_frames)
+                for seed in benchmark.noise_seeds[start:stop]
+            ]).to(rt.device)
+            first = forecast(context, actions[:, :input_frames], noise[:, :, :prediction_frames])
+            generated = _rollout_latents(forecast, latent, actions, noise, first, context_frames, generated=True)
+            forecast_video = torch.cat((context, generated), dim=2)
+            persistence = torch.cat((context, context[:, :, -1:].expand_as(generated)), dim=2)
+            for index in range(start, min(stop, num_videos)):
+                case_id = benchmark.case_ids[index]
+                filename = f"{index:03d}_{Path(case_id).stem}.mp4"
+                member = index - start
+                _write_video(
+                    vae, (latent[member], forecast_video[member], persistence[member]), output_dir / filename,
+                    scale=vae_cfg["scaling_factor"], fps=fps, batch_size=decode_batch_size,
+                )
+                videos.append({"case_id": case_id, "file": f"videos/{filename}", "panels": VIDEO_PANELS, "fps": fps})
+        return videos
+    finally:
+        cleanup_runtime(rt)
+
+
+def _run(args: argparse.Namespace) -> None:
+    output_dir = args.output_dir.resolve()
+    if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
+        raise ValueError("Use a new or empty output directory for evaluation.")
+    data_dir = args.data_dir.resolve()
+    manifest_bytes = (data_dir / "cache_manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
+    vae_cfg = manifest["vae"]
+    revision = vae_cfg.get("revision")
+    scale = vae_cfg.get("scaling_factor")
+    if not vae_cfg.get("repo_id") or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("The cache manifest must pin the VAE to a full commit SHA.")
+    if isinstance(scale, bool) or not isinstance(scale, (float, int)) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("The cache manifest must record a positive finite VAE scaling factor.")
+    checkpoints = sorted({path.resolve() for path in args.checkpoint})
+    if any(not path.is_file() for path in checkpoints):
+        raise ValueError("Each checkpoint must be an existing file.")
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{output_dir.name}.", dir=output_dir.parent) as work:
+        stage = Path(work) / "reports"
+        validation = stage / "validation"
+        validation.mkdir(parents=True)
+        candidates = []
+        reference, val_protocol = None, None
+        for index, checkpoint in enumerate(checkpoints):
+            output = validation / f"{index:03d}_{checkpoint.stem}.json"
+            val = _run_benchmark(checkpoint, data_dir, output, split="val", weights=args.weights, protocol_from=reference)
+            if reference is None:
+                reference, val_protocol = output, val["protocol"]
+            elif val["protocol"] != val_protocol:
+                raise ValueError("All validation candidates must use the same generation and data protocol.")
+            candidates.append({
+                "checkpoint": str(checkpoint), "step": val["step"],
+                "value": _score(val), "report": str(output.relative_to(stage)),
+            })
+
+        selected = min(candidates, key=lambda item: (item["value"], item["step"], item["checkpoint"]))
+        checkpoint = Path(selected["checkpoint"])
+        test_path = stage / "test.json"
+        test = _run_benchmark(
+            checkpoint, data_dir, test_path, split="test", weights=args.weights, rollout_horizon=args.rollout_horizon,
+        )
+        _score(test)
+        protocol = test["protocol"]
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        model_cfg = DiTConfig.from_mapping(state["config"]["model"])
+        dataset = CachedEpisodeDataset(str(data_dir), "test", protocol["context_frames"] + protocol["rollout_horizon"], model_cfg)
+        benchmark = build_quality_benchmark({"enabled": True}, dataset, model_cfg, protocol["batch_size"], protocol=protocol)
+        assert benchmark is not None
+        _add_persistence_metrics(test, benchmark)
+        videos = _export_videos(
+            state, benchmark, manifest, stage / "videos", weights=args.weights,
+            num_videos=args.num_videos, decode_batch_size=args.decode_batch_size,
+        ) if args.num_videos else []
+        write_json(test_path, test)
+        write_json(stage / "selection.json", {
+            "schema_version": 1,
+            "weights": args.weights,
+            "validation_metric": SELECTION_METRIC,
+            "selected": selected,
+            "candidates": candidates,
+            "test_report": "test.json",
+            "cache_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "videos": videos,
+        })
+        stage.replace(output_dir)
+    print(f"Selected {checkpoint} at step {selected['step']}. Reports are in {output_dir}.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Select a PushT checkpoint on validation and report held-out rollout quality")
+    parser.add_argument("--checkpoint", type=Path, nargs="+", required=True, help="Candidate training checkpoints")
+    parser.add_argument("--data-dir", type=Path, required=True, help="Pinned PushT latent cache with complete held-out episodes")
+    parser.add_argument("--output-dir", type=Path, required=True, help="New or empty report directory")
+    parser.add_argument("--weights", choices=("ema", "model"), default="ema")
+    parser.add_argument("--rollout-horizon", type=int, help="Override the test rollout length in frames")
+    parser.add_argument("--num-videos", type=int, default=3, help="Decode this many test cases. Use 0 to skip video export.")
+    parser.add_argument("--decode-batch-size", type=int, default=8, help="Number of frames per panel in each VAE decode batch")
+    args = parser.parse_args()
+    if args.num_videos < 0 or args.decode_batch_size < 1 or (args.rollout_horizon is not None and args.rollout_horizon < 1):
+        parser.error("Video count must be nonnegative, and decode batch size and test rollout horizon must be positive.")
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        parser.error("PushT baseline evaluation requires one process.")
+    try:
+        _run(args)
+    except (OSError, KeyError, ValueError, RuntimeError, ImportError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

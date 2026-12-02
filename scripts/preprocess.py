@@ -1,5 +1,6 @@
 import argparse
 from collections import defaultdict
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -30,10 +31,33 @@ def to_rgb_pil(img_obj) -> Image.Image:
     return Image.fromarray(arr).convert("RGB")
 
 
+def infer_fps(episodes: list[list[dict]]) -> float | None:
+    """Return the source frame rate when episode timestamps identify a common interval."""
+    intervals = []
+    for rows in episodes:
+        try:
+            timestamps = np.asarray([row.get("timestamp") for row in rows], dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if timestamps.size != len(rows) or not np.isfinite(timestamps).all():
+            return None
+        intervals.extend(np.diff(timestamps.reshape(-1)))
+    if not intervals or not np.isfinite(intervals).all():
+        return None
+    interval = float(np.median(intervals))
+    if interval <= 0 or not np.allclose(intervals, interval, rtol=1e-2, atol=1e-6):
+        return None
+    return round(1 / interval, 3)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description="Encode a LeRobot dataset with independent episode-level splits")
     parser.add_argument("--repo_id", type=str, default="lerobot/pusht_image")
+    parser.add_argument("--dataset_revision", help="Dataset commit hash for reproducible preprocessing.")
+    parser.add_argument("--vae_id", default="stabilityai/sd-vae-ft-mse", help="Diffusers AutoencoderKL repository or path.")
+    parser.add_argument("--vae_revision", help="VAE commit hash for reproducible preprocessing.")
+    parser.add_argument("--vae_safetensors", action="store_true", help="Require a VAE safetensors checkpoint.")
     parser.add_argument("--output_dir", type=str, default="./data/pusht_latents")
     parser.add_argument("--image_size", type=int, default=128)
     parser.add_argument("--window_len", type=int, default=16)
@@ -59,8 +83,8 @@ def main():
 
     rt = setup_runtime(prefer_fp16=False)
 
-    print(f"[1/4] Loading {args.repo_id}...")
-    ds = load_dataset(args.repo_id, split="train")
+    print(f"[1/4] Loading {args.repo_id} (revision {args.dataset_revision or 'default'})...")
+    ds = load_dataset(args.repo_id, split="train", revision=args.dataset_revision)
 
     episodes = defaultdict(list)
     for row in ds:
@@ -87,17 +111,31 @@ def main():
         splits["test"] = ep_ids[val_end:]
 
     print("[2/4] Episode split: " + " | ".join(f"{len(ids)} {name} episodes" for name, ids in splits.items()))
+    frame_indices = {}
+    for ep_idx in ep_ids:
+        rows = episodes[ep_idx]
+        rows.sort(key=lambda row: int(row["frame_index"]))
+        indices = [int(row["frame_index"]) for row in rows]
+        if indices != list(range(indices[0], indices[0] + len(rows))):
+            raise ValueError(f"Episode {ep_idx} has missing or duplicate frames.")
+        frame_indices[ep_idx] = torch.tensor(indices, dtype=torch.long)
 
     train_actions = torch.tensor(
         [row["action"] for ep in splits["train"] for row in episodes[ep]], dtype=torch.float32
     )
+    if train_actions.ndim != 2 or train_actions.shape[1] < 1 or not torch.isfinite(train_actions).all():
+        raise ValueError("Training actions must be finite vectors with a common positive dimension.")
     act_min = train_actions.min(dim=0).values
     act_max = train_actions.max(dim=0).values
     act_scale = (act_max - act_min).clamp(min=1e-6)
 
-    print("[3/4] Loading frozen 2D VAE (stabilityai/sd-vae-ft-mse)...")
-    vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse").to(rt.device).eval()
-    scaling = getattr(vae.config, "scaling_factor", 0.18215)
+    print(f"[3/4] Loading frozen VAE {args.vae_id} (revision {args.vae_revision or 'default'})...")
+    vae = AutoencoderKL.from_pretrained(
+        args.vae_id, revision=args.vae_revision, use_safetensors=True if args.vae_safetensors else None,
+    ).to(rt.device).eval()
+    scaling = float(getattr(vae.config, "scaling_factor", 0.18215))
+    if not np.isfinite(scaling) or scaling <= 0:
+        raise ValueError("The VAE scaling factor must be finite and positive.")
 
     img_tf = transforms.Compose([
         transforms.Resize((args.image_size, args.image_size), antialias=True),
@@ -110,20 +148,24 @@ def main():
         raise KeyError(f"No image column found in dataset. Available keys: {list(sample_row.keys())}")
     img_key = img_keys[0]
 
-    def encode_split(split_dir: Path, target_eps: list[int], episode_dir: Path | None = None) -> int:
+    latent_clip_shape = None
+
+    def encode_split(split_dir: Path, target_eps: list[int], episode_dir: Path | None = None) -> dict:
+        nonlocal latent_clip_shape
         split_dir.mkdir()
         if episode_dir is not None:
             episode_dir.mkdir(parents=True)
         clip_idx = 0
+        episode_records = []
         for ep_idx in target_eps:
-            rows = sorted(episodes[ep_idx], key=lambda r: int(r["frame_index"]))
-            if episode_dir is not None:
-                frame_indices = [int(row["frame_index"]) for row in rows]
-                if frame_indices != list(range(frame_indices[0], frame_indices[0] + len(rows))):
-                    raise ValueError(f"Episode {ep_idx} has missing or duplicate frames and cannot be used for rollout.")
-
+            rows = episodes[ep_idx]
+            indices = frame_indices[ep_idx]
             ep_actions = torch.tensor([r["action"] for r in rows], dtype=torch.float32)
+            if ep_actions.shape != (len(rows), act_min.numel()) or not torch.isfinite(ep_actions).all():
+                raise ValueError(f"Episode {ep_idx} actions must be finite and match the training action dimension.")
             ep_actions = 2.0 * (ep_actions - act_min) / act_scale - 1.0
+            if not torch.isfinite(ep_actions).all():
+                raise ValueError(f"Episode {ep_idx} has non-finite normalized actions.")
 
             ep_latents = []
             for i in range(0, len(rows), args.batch_size):
@@ -131,6 +173,13 @@ def main():
                 lat = vae.encode(imgs.to(rt.device)).latent_dist.mean * scaling
                 ep_latents.append(lat.cpu().to(torch.float16))
             ep_latents = torch.cat(ep_latents, dim=0)
+            frames, channels, height, width = ep_latents.shape
+            if frames != len(rows) or not torch.isfinite(ep_latents).all():
+                raise ValueError(f"Episode {ep_idx} produced invalid or misaligned latents.")
+            shape = [channels, args.window_len, height, width]
+            if latent_clip_shape is not None and shape != latent_clip_shape:
+                raise ValueError(f"Episode {ep_idx} latent shape differs from previous episodes.")
+            latent_clip_shape = shape
 
             if episode_dir is not None:
                 torch.save(
@@ -138,11 +187,12 @@ def main():
                         "latent": ep_latents.permute(1, 0, 2, 3).contiguous(),
                         "action": ep_actions.contiguous(),
                         "episode_index": ep_idx,
-                        "frame_index": torch.tensor(frame_indices, dtype=torch.long),
+                        "frame_index": indices,
                     },
                     episode_dir / f"episode_{ep_idx:06d}.pt",
                 )
 
+            first_clip = clip_idx
             for s in range(0, len(rows) - args.window_len + 1, args.stride):
                 e = s + args.window_len
                 torch.save(
@@ -150,11 +200,24 @@ def main():
                         "latent": ep_latents[s:e].permute(1, 0, 2, 3).contiguous(),
                         "action": ep_actions[s:e].contiguous(),
                         "episode_index": ep_idx,
+                        "frame_index": indices[s:e].clone(),
                     },
                     split_dir / f"clip_{clip_idx:06d}.pt",
                 )
                 clip_idx += 1
-        return clip_idx
+            episode_records.append({
+                "episode_index": ep_idx,
+                "frames": frames,
+                "clip_count": clip_idx - first_clip,
+                "first_frame_index": int(indices[0]),
+                "last_frame_index": int(indices[-1]),
+            })
+        return {
+            "clip_count": clip_idx,
+            "episode_count": len(target_eps),
+            "episodes": episode_records,
+            "full_episodes": episode_dir is not None,
+        }
 
     print("[4/4] Encoding and slicing episodes...")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -163,12 +226,60 @@ def main():
         cache_dir = Path(staging) / "cache"
         cache_dir.mkdir()
         torch.save({"min": act_min, "max": act_max, "scale": act_scale}, cache_dir / "action_stats.pt")
-        clip_counts = {}
+        split_records = {}
         for name, ids in splits.items():
             episode_dir = cache_dir / "episodes" / name if args.save_episodes and name != "train" else None
-            clip_counts[name] = encode_split(cache_dir / name, ids, episode_dir)
+            split_records[name] = encode_split(cache_dir / name, ids, episode_dir)
+        manifest = {
+            "schema_version": 1,
+            "dataset": {
+                "repo_id": args.repo_id,
+                "revision": args.dataset_revision,
+                "split": "train",
+                "fingerprint": getattr(ds, "_fingerprint", None),
+                "image_column": img_key,
+                "action_column": "action",
+                "frame_index_column": "frame_index",
+                "fps": infer_fps([episodes[ep_idx] for ep_idx in ep_ids]),
+            },
+            "vae": {
+                "repo_id": args.vae_id,
+                "revision": args.vae_revision,
+                "scaling_factor": scaling,
+                "use_safetensors": args.vae_safetensors,
+            },
+            "preprocessing": {
+                "image_size": args.image_size,
+                "window_len": args.window_len,
+                "stride": args.stride,
+                "max_episodes": args.max_episodes,
+                "val_ratio": args.val_ratio,
+                "test_ratio": args.test_ratio,
+                "save_episodes": args.save_episodes,
+                "batch_size": args.batch_size,
+                "frame_action_alignment": "same_source_row_sorted_by_frame_index",
+                "latent_clip_shape": latent_clip_shape,
+                "latent_dtype": "float16",
+                "action_dim": act_min.numel(),
+                "action_dtype": "float32",
+                "device": rt.device.type,
+                "torch_version": str(torch.__version__),
+            },
+            "action_normalization": {
+                "fit_split": "train",
+                "method": "2 * (action - min) / scale - 1",
+                "min": act_min.tolist(),
+                "max": act_max.tolist(),
+                "scale": act_scale.tolist(),
+                "clipped": False,
+            },
+            "splits": split_records,
+        }
+        (cache_dir / "cache_manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
+        )
         cache_dir.rename(out_dir)
-    counts = " | ".join(f"{count} {name} clips" for name, count in clip_counts.items())
+    counts = " | ".join(f"{record['clip_count']} {name} clips" for name, record in split_records.items())
     print(f"[Done] Saved {counts} to {out_dir}")
 
 

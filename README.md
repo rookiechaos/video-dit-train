@@ -4,7 +4,7 @@ Train and evaluate an action-conditioned video Diffusion Transformer in latent s
 
 The evaluation tools forecast held-out latent frames, test action conditioning, and measure drift across rollout windows. A saved benchmark protocol lets you replay a checkpoint or compare different samplers on the same cases and noise.
 
-[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention)
+[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [Single-GPU PushT baseline](#single-gpu-pusht-baseline) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention)
 
 ## Quickstart on Apple Silicon
 
@@ -22,6 +22,41 @@ python train.py --config configs/mps_local.yaml
 ```
 
 The trainer selects CUDA, MPS, or CPU in that order. On MPS, the startup line shows `device=mps` and `dtype=torch.bfloat16`. The local config generates deterministic moving-blob trajectories, so this run needs no dataset or pretrained weights. It trains for 200 steps and saves the final checkpoint at `runs/mps_local/ckpt_000200.pt`. For a shorter smoke test, copy the YAML, use a separate `train.output_dir`, and reduce `train.max_steps`. Validation and checkpoint saving run at the final step. [Local configuration](configs/mps_local.yaml)
+
+## Single-GPU PushT baseline
+
+The PushT preset uses dense FP16 flow matching with a 16-frame clip, 16 × 16 latents, two-dimensional actions, and an effective batch of eight. It runs for 2,000 steps and benchmarks a 64-frame rollout on fixed validation episodes. Use a Python 3.11 environment on the CUDA node. The following CUDA 12.6 wheels include Volta support for V100. [PushT configuration](configs/pusht_cuda.yaml) · [PyTorch wheel support](https://dev-discuss.pytorch.org/t/notice-cuda-12-6-wheels-will-no-longer-be-published-from-pytorch-2-15-drops-maxwell-pascal-volta/3432)
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.14.0 torchvision==0.29.0 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install -r requirements-pusht.txt
+python -m pip check
+```
+
+Run the following stages from the repository root. Preparation downloads the pinned PushT and VAE revisions, splits 206 episodes by ID before creating overlapping clips, and keeps full validation and test episodes. The cache checker verifies the split membership, frame indices, shapes, tensor values, and long-rollout coverage. Training repeats the check, probes CUDA attention and its gradients, and records the package versions, repository revision, YAML, and cache fingerprint in `runs/pusht_cuda/run_manifest.json`. [Pinned dataset](https://huggingface.co/datasets/lerobot/pusht_image/tree/1b84c4882e2ab57ccfa3135e4becec6448a32f22) · [Pinned VAE](https://huggingface.co/stabilityai/sd-vae-ft-mse/tree/31f26fdeee1355a5c34592e401dd41e45d25a493) · [Baseline launcher](scripts/pusht_baseline.py)
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/pusht_baseline.py prepare
+python scripts/pusht_baseline.py check
+CUDA_VISIBLE_DEVICES=0 python scripts/pusht_baseline.py train
+```
+
+For a short first run, copy the preset and set a fresh `train.output_dir`, a smaller `train.max_steps` and `train.warmup_steps`, and shorter save and evaluation intervals. Pass the copied YAML with `--config`. To continue, pass `--resume <checkpoint>` to the launcher’s `train` stage and set `train.max_steps` above the saved step. The cache fingerprint must match. Resuming restores training state and restarts the data iterator and random streams.
+
+Use the benchmark's training report for checkpoint replay, then select among saved EMA candidates on validation and evaluate the selected checkpoint on the test split.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/eval_benchmark.py \
+  --checkpoint runs/pusht_cuda/ckpt_002000.pt --check
+
+CUDA_VISIBLE_DEVICES=0 python scripts/eval_pusht.py \
+  --checkpoint runs/pusht_cuda/ckpt_*.pt \
+  --data-dir data/pusht_baseline --output-dir runs/pusht_cuda_eval
+```
+
+The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. [PushT evaluator](scripts/eval_pusht.py)
 
 ## Prepare video latents
 
