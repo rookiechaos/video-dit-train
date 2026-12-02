@@ -86,7 +86,8 @@ def smooth_ema(values: np.ndarray, alpha: float = 0.85) -> np.ndarray:
 
 def compute_summary_stats(label: str, series: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict:
     tr_steps, tr_vals = series["train_loss"]
-    va_steps, va_ema_vals = series["val_ema_loss"]
+    val_steps, val_vals = series["val_loss"]
+    ema_steps, ema_vals = series["val_ema_loss"]
     _, tok_vals = series["tokens_per_sec"]
     _, peak_mem_vals = series["peak_mem_mb"]
     _, current_mem_vals = series["current_mem_mb"]
@@ -97,17 +98,14 @@ def compute_summary_stats(label: str, series: dict[str, tuple[np.ndarray, np.nda
     peak_mem = float(np.max(peak_mem_vals, initial=0.0))
     max_sampled_mem = float(np.max(current_mem_vals, initial=0.0))
 
-    max_step = 0
-    if len(tr_steps) > 0:
-        max_step = max(max_step, int(tr_steps[-1]))
-    if len(va_steps) > 0:
-        max_step = max(max_step, int(va_steps[-1]))
+    max_step = max((int(steps[-1]) for steps in (tr_steps, val_steps, ema_steps) if len(steps) > 0), default=0)
 
     return {
         "label": label,
         "max_step": max_step,
         "final_train_loss": float(tr_vals[-1]) if len(tr_vals) > 0 else float("nan"),
-        "best_val_ema_loss": float(np.min(va_ema_vals)) if len(va_ema_vals) > 0 else float("nan"),
+        "best_val_loss": float(np.min(val_vals)) if len(val_vals) > 0 else float("nan"),
+        "best_val_ema_loss": float(np.min(ema_vals)) if len(ema_vals) > 0 else float("nan"),
         "tok_mean": tok_mean,
         "tok_std": tok_std,
         "peak_mem_mb": peak_mem,
@@ -117,19 +115,21 @@ def compute_summary_stats(label: str, series: dict[str, tuple[np.ndarray, np.nda
 
 def save_markdown_summary(stats_list: list[dict], out_path: Path) -> str:
     header = (
-        "| Experiment | Steps | Final Train Loss | Best Val EMA Loss | "
+        "| Experiment | Steps | Final Train Loss | Best Val Loss | Best Val EMA Loss | "
         "Throughput (tok/s) | Reported Peak Memory (MiB) | Max Sampled Memory (MiB) |\n"
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     )
     rows = [header]
     for s in stats_list:
         tr_str = f"{s['final_train_loss']:.4f}" if math.isfinite(s["final_train_loss"]) else "N/A"
-        va_str = f"{s['best_val_ema_loss']:.4f}" if math.isfinite(s["best_val_ema_loss"]) else "N/A"
+        val_str = f"{s['best_val_loss']:.4f}" if math.isfinite(s["best_val_loss"]) else "N/A"
+        ema_str = f"{s['best_val_ema_loss']:.4f}" if math.isfinite(s["best_val_ema_loss"]) else "N/A"
         tok_str = f"{s['tok_mean']:.1f} ± {s['tok_std']:.1f}" if s["tok_mean"] > 0 else "N/A"
         peak_str = f"{s['peak_mem_mb']:.1f}" if s["peak_mem_mb"] > 0 else "N/A"
         sampled_str = f"{s['max_sampled_mem_mb']:.1f}" if s["max_sampled_mem_mb"] > 0 else "N/A"
         rows.append(
-            f"| {s['label']} | {s['max_step']} | {tr_str} | {va_str} | {tok_str} | {peak_str} | {sampled_str} |"
+            f"| {s['label']} | {s['max_step']} | {tr_str} | {val_str} | {ema_str} | "
+            f"{tok_str} | {peak_str} | {sampled_str} |"
         )
 
     table_md = "\n".join(rows)
@@ -172,9 +172,9 @@ def plot_dashboard(
         ax_train.plot(steps, vals, color=c, alpha=0.22, linewidth=1.0)
         ax_train.plot(steps, smooth_ema(vals, smooth_alpha), color=c, linewidth=2.0, label=label)
 
-    ax_train.set_title("Training Flow Matching Loss")
+    ax_train.set_title("Training Objective")
     ax_train.set_xlabel("Global Step")
-    ax_train.set_ylabel("MSE Loss (fp32)")
+    ax_train.set_ylabel("Loss (FP32)")
     if has_train:
         ax_train.legend(frameon=False)
     else:
@@ -190,8 +190,11 @@ def plot_dashboard(
         c = colors[idx]
         if len(steps_ema) > 0:
             ax_val.plot(steps_ema, vals_ema, marker="o", markersize=4, color=c, linewidth=2.0, label=f"{label} (EMA)")
-        if len(steps_raw) > 0 and (len(steps_raw) != len(steps_ema) or not np.allclose(vals_raw, vals_ema)):
-            ax_val.plot(steps_raw, vals_raw, linestyle="--", alpha=0.55, color=c, linewidth=1.2)
+        if len(steps_raw) > 0:
+            ax_val.plot(
+                steps_raw, vals_raw, linestyle="--", marker="x", markersize=4,
+                color=c, linewidth=1.2, label=f"{label} (Model)",
+            )
 
     ax_val.set_title("Validation Loss (Deterministic Fixed-Noise)")
     ax_val.set_xlabel("Global Step")

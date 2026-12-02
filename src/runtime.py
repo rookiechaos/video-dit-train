@@ -58,12 +58,18 @@ def setup_runtime(prefer_fp16: bool = False, dist_strategy: str = "ddp", seed: i
     else:
         device_type = "cpu"
 
-    is_dist = ("RANK" in os.environ) and (device_type == "cuda")
+    launched = "RANK" in os.environ
+    world_size = int(os.environ.get("WORLD_SIZE", "1")) if launched else 1
+    if world_size > 1 and device_type != "cuda":
+        raise ValueError("Multi-process torchrun requires CUDA.")
+    if world_size > 1 and dist_strategy not in ("ddp", "fsdp"):
+        raise ValueError("Multi-process torchrun requires train.dist_strategy to be 'ddp' or 'fsdp'.")
+
+    is_dist = launched and device_type == "cuda" and dist_strategy != "none"
     if is_dist:
         dist.init_process_group(backend="nccl")
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ["WORLD_SIZE"])
         torch.cuda.set_device(local_rank)
         device = torch.device("cuda", local_rank)
     else:

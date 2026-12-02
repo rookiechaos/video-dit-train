@@ -83,7 +83,10 @@ class TimestepEmbedder(nn.Module):
 
 
 def sample_action_drop_mask(actions: torch.Tensor, dropout_prob: float) -> torch.Tensor:
-    return torch.rand(actions.shape[0], 1, 1, device=actions.device) < dropout_prob
+    mask_shape = (actions.shape[0], 1, 1)
+    if dropout_prob <= 0.0:
+        return torch.zeros(mask_shape, dtype=torch.bool, device=actions.device)
+    return torch.rand(mask_shape, device=actions.device) < dropout_prob
 
 
 class ActionEmbedder(nn.Module):
@@ -98,7 +101,8 @@ class ActionEmbedder(nn.Module):
         )
 
     def forward(self, actions: torch.Tensor, *, drop_mask: torch.Tensor | None = None) -> torch.Tensor:
-        if drop_mask is None and self.training and self.dropout_prob > 0.0:
+        if drop_mask is None and self.training:
+            # An all-false mask keeps null_action in the DDP gradient graph.
             drop_mask = sample_action_drop_mask(actions, self.dropout_prob)
         if drop_mask is not None:
             actions = torch.where(drop_mask, self.null_action.expand_as(actions), actions)

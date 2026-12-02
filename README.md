@@ -51,7 +51,7 @@ python scripts/preprocess.py \
   --max_episodes 200
 ```
 
-The script sorts episodes by ID and assigns held-out episodes before creating overlapping windows. It fits per-action min and max values on training episodes and applies the resulting transform to both splits. Each episode must contain enough frames to form a window. Use at least two usable episodes for disjoint splits, because the single-episode case puts the same episode in both splits. Use a fresh output directory when changing the split or window settings, since preprocessing writes clips without clearing previous files.
+The script sorts usable episodes by ID and assigns held-out episodes before creating overlapping windows. It requires at least two episodes long enough to form a window. It fits per-action min and max values on training episodes and applies the resulting transform to both splits. Choose a new or empty output directory for each preprocessing run. The script rejects a nonempty directory so clips from an earlier split cannot carry over.
 
 Copy `configs/mps_local.yaml` to `configs/pusht_local.yaml`. In the copy, set `data.data_dir` to `data/pusht_latents` and `train.output_dir` to `runs/pusht_local`.
 
@@ -78,7 +78,7 @@ data/my_latents/
 | `action` | `[T, A]` | One action vector per latent frame, using a consistent normalization |
 | `episode_index` | Scalar | Episode identifier written by the preprocessor. The trainer ignores this field |
 
-Both splits must contain valid clips. The trainer slices longer clips to the first `model.num_frames`. Set `model.in_channels`, `model.spatial_size`, and `model.action_dim` to match your tensors. The latent is square for the provided configs, and the spatial size must be divisible by `model.patch_size`. Choose a training batch size that fits within each rank's training shard, since the loader drops incomplete training batches. [Dataset loader](src/data.py) · [Model configuration](src/model.py)
+Create separate `train/` and `val/` subdirectories with clips from disjoint episodes. Both splits must contain valid clips. The trainer slices longer clips to the first `model.num_frames`. Set `model.in_channels`, `model.spatial_size`, and `model.action_dim` to match your tensors. The latent is square for the provided configs, and the spatial size must be divisible by `model.patch_size`. The training loader drops incomplete batches and raises an error at startup if each rank's training shard cannot provide a full batch. [Dataset loader](src/data.py) · [Model configuration](src/model.py)
 
 The preprocessing script expects a Hugging Face dataset with a `train` split, `episode_index`, `frame_index`, `action`, and an image column whose name contains `image`. A dataset stored as encoded video or using a different schema needs an adapter that emits the cache above.
 
@@ -95,7 +95,7 @@ torchrun --standalone --nnodes=1 --nproc_per_node=4 \
   train.py --config configs/v100_cluster.yaml
 ```
 
-For DDP, set `train.dist_strategy` to `ddp` in the YAML used for the distributed run. The FSDP path wraps each `CausalVideoDiTBlock`, uses a sharded gradient scaler, and reduces gradients in FP32. The CUDA attention context allows the memory-efficient and math SDPA backends.
+Multi-process `torchrun` requires CUDA and a distributed strategy. Set `train.dist_strategy` to `ddp` for DDP or `fsdp` for FSDP. The FSDP path wraps each `CausalVideoDiTBlock`, uses a sharded gradient scaler, and reduces gradients in FP32. The CUDA attention context allows the memory-efficient and math SDPA backends.
 
 The included Slurm script submits a single-node job. Adjust its GPU, partition, and environment settings for your cluster and create the log directory before submission.
 
@@ -132,7 +132,7 @@ v_{\mathrm{target}} &= \varepsilon - x_0, \\
 \end{aligned}
 ```
 
-The trainer evaluates the MSE in FP32 and uses AdamW with gradient clipping, linear warmup, and cosine learning-rate decay. It maintains an exponential moving average (EMA) of model weights. [Training source](train.py)
+The trainer evaluates the MSE in FP32 and uses AdamW with gradient clipping, linear warmup, and cosine learning-rate decay. It maintains an exponential moving average (EMA) of model weights. A nonfinite gradient norm skips the optimizer step and the corresponding learning-rate and EMA updates. [Training source](train.py)
 
 ## Optional velocity distillation
 
@@ -160,13 +160,13 @@ python train.py --config configs/mps_distill.yaml
 
 Use a checkpoint written by this repository. The loader reads the teacher architecture from the checkpoint independently of the student's `model` settings. Teacher and student must use the same latent channels, spatial size, and action dimension, with compatible latent scaling and action normalization. The teacher must support at least as many frames as the student. The student may use a different depth, width, attention head count, or patch size.
 
-`teacher_weights` defaults to `ema`. Set it to `model` to use the teacher's regular weights. Each training rank loads a full frozen teacher on its device, including with FSDP. Keep the configured teacher checkpoint accessible on every rank when training or resuming a student. To resume, pass the student's own checkpoint to `--resume` and keep the teacher path in the YAML.
+`teacher_weights` defaults to `ema`. Set it to `model` to use the teacher's regular weights. Set the student's `train.output_dir` to a directory separate from the one containing the teacher checkpoint. Each training rank loads a full frozen teacher on its device, including with FSDP. Keep the configured teacher checkpoint accessible on every rank when training or resuming a student. To resume, pass the student's own checkpoint to `--resume` and keep the teacher path in the YAML.
 
 Both models see the same noisy latents, noise levels, and actions. They share the student's per-clip action dropout decisions and use their own learned null actions on dropped clips. With `weight` $w$, the logged training loss is $(1-w)$ times the original flow-matching MSE plus $w$ times the teacher-student velocity MSE, both evaluated in FP32. Use a weight between `0` and `1`. A weight of `0` skips loading the teacher, and a weight of `1` uses the teacher target alone. Validation reports the original flow-matching loss.
 
 ## Validation, checkpoints, and metrics
 
-Validation uses fixed noise seeds per rank. Single-device and DDP runs evaluate the trainable and EMA weights on the same noise draws. FSDP stores EMA weights on rank 0's CPU and currently writes the ordinary validation result into `val_ema_loss`. Treat that field as a separate EMA measurement only when EMA evaluation runs. Under distributed training, validation loss is reduced across ranks and `train_loss` is rank 0's training loss.
+Validation uses fixed noise seeds per rank and averages the flow-matching loss over evaluated clips. Set `train.val_batches` to a positive limit on the number of batches each rank evaluates. Distributed validation combines the loss totals and valid clip counts across ranks, excluding samples added by sampler padding. Single-device and DDP runs evaluate the trainable and EMA weights on the same noise draws. FSDP stores EMA weights on rank 0's CPU and evaluates the trainable weights. The trainer writes `val_ema_loss` when it evaluates the EMA weights. With distributed training, `train_loss` is rank 0's training loss.
 
 The trainer saves `ckpt_<step>.pt` under `train.output_dir` at `train.save_every` and at the final step. Checkpoints include model and EMA weights, optimizer and learning-rate scheduler states, the scaler state, the step, and the run configuration.
 
@@ -175,7 +175,7 @@ python train.py --config configs/mps_local.yaml \
   --resume runs/mps_local/ckpt_000100.pt
 ```
 
-The resume command uses the YAML supplied with `--config`. Keep the model and optimizer settings compatible with the checkpoint and set `train.max_steps` to a value above the saved step. The trainer restarts its data iterator and random streams on resume, so the continuation need not match an uninterrupted run bit for bit. [Checkpoint implementation](src/checkpoint.py)
+The resume command uses the YAML supplied with `--config`. Keep the model and optimizer settings compatible with the checkpoint and set `train.max_steps` to a value above the saved step. When the checkpoint has an empty scaler state, the target run uses its default scaling settings. The trainer restarts its data iterator and random streams on resume, so the continuation need not match an uninterrupted run bit for bit. [Checkpoint implementation](src/checkpoint.py)
 
 Rank 0 appends loss, gradient norm, learning rate, step time, and tokens per second to `metrics.jsonl` at their configured intervals. The memory metrics measure allocated tensor memory in MiB.
 
@@ -193,7 +193,7 @@ python scripts/plot_metrics.py \
   --output_dir runs/plots
 ```
 
-The plotter writes `convergence_and_vspeed.png` and `summary.md`. Pass multiple `label=path` arguments to compare runs. [Plotting script](scripts/plot_metrics.py)
+The plotter writes `convergence_and_vspeed.png` and `summary.md`. It shows the logged training objective and reports best validation loss for model and EMA weights, with `N/A` for missing metrics. Older FSDP logs may contain the ordinary model loss under `val_ema_loss`. Those logs lack the metadata needed to identify these copies automatically. Pass multiple `label=path` arguments to compare runs. [Plotting script](scripts/plot_metrics.py)
 
 ## Repository layout
 

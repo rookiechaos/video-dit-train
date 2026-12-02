@@ -2,6 +2,7 @@ import argparse
 from collections import defaultdict
 from pathlib import Path
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -42,10 +43,17 @@ def main():
     parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
 
+    if not 0 < args.val_ratio < 1:
+        parser.error("--val_ratio must be strictly between 0 and 1.")
+    for name in ("image_size", "window_len", "stride", "max_episodes", "batch_size"):
+        if getattr(args, name) <= 0:
+            parser.error(f"--{name} must be positive.")
+
+    out_dir = Path(args.output_dir).resolve()
+    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+        parser.error(f"Output directory {out_dir} must be new or empty.")
+
     rt = setup_runtime(prefer_fp16=False)
-    out_dir = Path(args.output_dir)
-    (out_dir / "train").mkdir(parents=True, exist_ok=True)
-    (out_dir / "val").mkdir(parents=True, exist_ok=True)
 
     print(f"[1/4] Loading {args.repo_id}...")
     ds = load_dataset(args.repo_id, split="train")
@@ -56,17 +64,16 @@ def main():
         if ep_idx < args.max_episodes:
             episodes[ep_idx].append(row)
 
-    ep_ids = sorted(episodes.keys())
-    if not ep_ids:
-        raise RuntimeError(f"No valid episodes found in {args.repo_id}.")
-
+    ep_ids = sorted(ep_idx for ep_idx, rows in episodes.items() if len(rows) >= args.window_len)
     if len(ep_ids) < 2:
-        train_ep_ids = ep_ids
-        val_ep_ids = ep_ids
-    else:
-        num_val = max(1, int(len(ep_ids) * args.val_ratio))
-        train_ep_ids = ep_ids[:-num_val]
-        val_ep_ids = ep_ids[-num_val:]
+        raise ValueError(
+            f"Need at least two episodes with {args.window_len} frames for separate train and val splits. "
+            f"Found {len(ep_ids)} in {args.repo_id}."
+        )
+
+    num_val = max(1, int(len(ep_ids) * args.val_ratio))
+    train_ep_ids = ep_ids[:-num_val]
+    val_ep_ids = ep_ids[-num_val:]
 
     print(f"[2/4] Episode split: {len(train_ep_ids)} train episodes | {len(val_ep_ids)} val episodes")
 
@@ -76,7 +83,6 @@ def main():
     act_min = train_actions.min(dim=0).values
     act_max = train_actions.max(dim=0).values
     act_scale = (act_max - act_min).clamp(min=1e-6)
-    torch.save({"min": act_min, "max": act_max, "scale": act_scale}, out_dir / "action_stats.pt")
 
     print("[3/4] Loading frozen 2D VAE (stabilityai/sd-vae-ft-mse)...")
     vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse").to(rt.device).eval()
@@ -93,13 +99,11 @@ def main():
         raise KeyError(f"No image column found in dataset. Available keys: {list(sample_row.keys())}")
     img_key = img_keys[0]
 
-    def encode_split(split_name: str, target_eps: list[int]) -> int:
+    def encode_split(split_dir: Path, target_eps: list[int]) -> int:
+        split_dir.mkdir()
         clip_idx = 0
-        split_dir = out_dir / split_name
         for ep_idx in target_eps:
             rows = sorted(episodes[ep_idx], key=lambda r: int(r["frame_index"]))
-            if len(rows) < args.window_len:
-                continue
 
             ep_actions = torch.tensor([r["action"] for r in rows], dtype=torch.float32)
             ep_actions = 2.0 * (ep_actions - act_min) / act_scale - 1.0
@@ -125,12 +129,15 @@ def main():
         return clip_idx
 
     print("[4/4] Encoding and slicing train/val splits...")
-    n_train_clips = encode_split("train", train_ep_ids)
-    n_val_clips = encode_split("val", val_ep_ids)
-    if n_train_clips == 0:
-        raise RuntimeError(
-            f"Zero training clips generated (all episodes shorter than window_len={args.window_len})."
-        )
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Publish both splits together so interrupted runs leave no partial output cache.
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}-", dir=out_dir.parent) as staging:
+        cache_dir = Path(staging) / "cache"
+        cache_dir.mkdir()
+        torch.save({"min": act_min, "max": act_max, "scale": act_scale}, cache_dir / "action_stats.pt")
+        n_train_clips = encode_split(cache_dir / "train", train_ep_ids)
+        n_val_clips = encode_split(cache_dir / "val", val_ep_ids)
+        cache_dir.rename(out_dir)
     print(f"[Done] Saved {n_train_clips} train clips and {n_val_clips} val clips to {out_dir}")
 
 

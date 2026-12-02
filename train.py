@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import math
 import time
+from itertools import islice
 from pathlib import Path
 import yaml
 import torch
@@ -67,6 +68,7 @@ def compute_loss(
     generator: torch.Generator | None = None,
     *,
     distillation: VelocityDistillation | None = None,
+    reduction: str = "mean",
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -89,12 +91,12 @@ def compute_loss(
 
     v_pred = v_pred.float()
     if distillation is None:
-        return F.mse_loss(v_pred, (x1 - x0).float())
+        return F.mse_loss(v_pred, (x1 - x0).float(), reduction=reduction)
 
-    teacher_loss = F.mse_loss(v_pred, v_teacher.float())
+    teacher_loss = F.mse_loss(v_pred, v_teacher.float(), reduction=reduction)
     if distillation.weight == 1.0:
         return teacher_loss
-    flow_loss = F.mse_loss(v_pred, (x1 - x0).float())
+    flow_loss = F.mse_loss(v_pred, (x1 - x0).float(), reduction=reduction)
     return (1.0 - distillation.weight) * flow_loss + distillation.weight * teacher_loss
 
 
@@ -107,43 +109,51 @@ def evaluate_val_loss(
     ctx_aug_prob: float,
     max_ctx_noise: float,
     max_batches: int = 8,
-) -> tuple[float, float]:
+) -> tuple[float, float | None]:
+    if max_batches < 1:
+        raise ValueError("train.val_batches must be at least 1.")
+    was_training = model.training
     model.eval()
     gen = torch.Generator(device="cpu").manual_seed(2026 + rt.rank)
+    evaluate_ema = ema.ema_model is not None and rt.dist_strategy != "fsdp"
 
     total_loss = 0.0
     total_ema_loss = 0.0
-    num_batches = 0
+    num_samples = 0
+    # The unshuffled DistributedSampler appends duplicates to equalize forward counts.
+    local_sample_count = len(range(rt.rank, len(val_loader.dataset), rt.world_size)) if rt.is_dist else None
 
-    for i, batch in enumerate(val_loader):
-        if i >= max_batches:
-            break
+    for batch in islice(val_loader, max_batches):
         x0 = batch["latent"].to(rt.device, non_blocking=True)
         actions = batch["action"].to(rt.device, non_blocking=True)
+        valid_samples = x0.shape[0]
+        if local_sample_count is not None:
+            valid_samples = min(valid_samples, local_sample_count - num_samples)
 
         gen_state = gen.get_state()
-        loss = compute_loss(model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen)
-        total_loss += loss.item()
+        loss = compute_loss(
+            model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen, reduction="none"
+        )
+        total_loss += loss[:valid_samples].flatten(1).mean(1).sum().item()
 
-        if ema.ema_model is not None and rt.dist_strategy != "fsdp":
+        if evaluate_ema:
             gen.set_state(gen_state)
             ema_loss = compute_loss(
-                ema.ema_model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen
+                ema.ema_model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen, reduction="none"
             )
-            total_ema_loss += ema_loss.item()
+            total_ema_loss += ema_loss[:valid_samples].flatten(1).mean(1).sum().item()
 
-        num_batches += 1
-
-    avg_loss = total_loss / max(1, num_batches)
-    avg_ema_loss = total_ema_loss / max(1, num_batches) if total_ema_loss > 0 else avg_loss
+        num_samples += valid_samples
 
     if rt.is_dist:
-        stats = torch.tensor([avg_loss, avg_ema_loss], device=rt.device, dtype=torch.float64)
-        dist.all_reduce(stats, op=dist.ReduceOp.AVG)
-        avg_loss, avg_ema_loss = float(stats[0].item()), float(stats[1].item())
+        stats = torch.tensor([total_loss, total_ema_loss, num_samples], device=rt.device, dtype=torch.float64)
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        total_loss, total_ema_loss, num_samples = stats.tolist()
 
-    model.train()
-    return avg_loss, avg_ema_loss
+    model.train(was_training)
+    if num_samples == 0:
+        raise ValueError("Validation selected no samples.")
+    return total_loss / num_samples, total_ema_loss / num_samples if evaluate_ema else None
 
 
 def infinite_batches(loader, sampler):
@@ -174,6 +184,9 @@ def main():
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
     distillation = load_velocity_distillation(cfg.get("distillation"), m_cfg, rt)
+    out_dir = Path(t_cfg["output_dir"])
+    if distillation is not None and out_dir.resolve() == distillation.checkpoint.parent:
+        raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
 
     train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train")
     val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val")
@@ -225,11 +238,12 @@ def main():
     log_every = int(t_cfg.get("log_every", 10))
     val_every = int(t_cfg.get("val_every", 50))
     val_batches = int(t_cfg.get("val_batches", 8))
+    if val_batches < 1:
+        raise ValueError("train.val_batches must be at least 1.")
     save_every = int(t_cfg.get("save_every", 500))
     ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
-    out_dir = Path(t_cfg["output_dir"])
     logger = MetricLogger(out_dir, rt)
 
     tokens_per_sample = m_cfg.num_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
@@ -263,21 +277,19 @@ def main():
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
+        gnorm_val = float(grad_norm)
+        finite_grad = math.isfinite(gnorm_val)
         scale_before = rt.scaler.get_scale()
-        rt.scaler.step(optimizer)
+        if finite_grad:
+            rt.scaler.step(optimizer)
         rt.scaler.update()
 
-        did_step = (rt.scaler.get_scale() >= scale_before)
-        if did_step:
+        if finite_grad and rt.scaler.get_scale() >= scale_before:
             scheduler.step()
             ema.update(model, step, rt)
 
         sync_device(rt)
         dt = time.perf_counter() - t0
-
-        gnorm_val = float(grad_norm)
-        if not math.isfinite(gnorm_val):
-            gnorm_val = -1.0
 
         metrics = {}
         if step % log_every == 0 or step == start_step + 1:
@@ -285,7 +297,7 @@ def main():
             lr_now = scheduler.get_last_lr()[0]
             metrics.update({
                 "train_loss": round(step_loss, 6),
-                "grad_norm": round(gnorm_val, 4),
+                "grad_norm": round(gnorm_val, 4) if finite_grad else -1.0,
                 "lr": lr_now,
                 "step_time_ms": round(dt * 1000.0, 2),
                 "tokens_per_sec": round(tok_s, 1),
@@ -297,7 +309,8 @@ def main():
                 model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches
             )
             metrics["val_loss"] = round(val_loss, 6)
-            metrics["val_ema_loss"] = round(val_ema_loss, 6)
+            if val_ema_loss is not None:
+                metrics["val_ema_loss"] = round(val_ema_loss, 6)
 
         if metrics:
             logger.log(step, metrics)
@@ -313,12 +326,14 @@ def main():
                     elif "current_mem_mb" in metrics:
                         msg += f" | current mem={metrics['current_mem_mb']:.0f} MiB"
                 if "val_loss" in metrics:
-                    msg += f" | val={metrics['val_loss']:.4f} (ema={metrics['val_ema_loss']:.4f})"
+                    msg += f" | val={metrics['val_loss']:.4f}"
+                if "val_ema_loss" in metrics:
+                    msg += f" (ema={metrics['val_ema_loss']:.4f})"
                 print(msg)
 
         if step % save_every == 0 or step == max_steps:
             checkpoint_path = out_dir / f"ckpt_{step:06d}.pt"
-            if distillation is not None and checkpoint_path.resolve() == distillation.checkpoint.resolve():
+            if distillation is not None and checkpoint_path.resolve() == distillation.checkpoint:
                 raise ValueError("Student checkpoint would overwrite the teacher. Choose a different train.output_dir.")
             save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg)
             if rt.is_main:

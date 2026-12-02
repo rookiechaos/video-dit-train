@@ -15,12 +15,12 @@ class CachedVideoActionDataset(Dataset):
 
         if data_dir:
             split_dir = Path(data_dir) / split
-            search_dir = split_dir if split_dir.exists() else Path(data_dir)
-            self.files = sorted(search_dir.glob("clip_*.pt"))
+            self.files = sorted(path for path in split_dir.glob("clip_*.pt") if path.is_file())
             if not self.files:
                 raise FileNotFoundError(
-                    f"No clip_*.pt files found in {search_dir}. "
-                    f"Run scripts/preprocess.py first or set data_dir: \"\" for synthetic smoke testing."
+                    f"No clip_*.pt files found in {split_dir}. "
+                    "Cached data requires separate nonempty train and val directories. "
+                    'Run scripts/preprocess.py first or set data_dir: "" for synthetic smoke testing.'
                 )
 
         self.num_samples = len(self.files) if self.files else num_samples
@@ -71,9 +71,16 @@ def build_dataloader(
         m_cfg=m_cfg,
     )
     sampler = DistributedSampler(ds, shuffle=is_train) if rt.is_dist else None
+    batch_size = cfg["train"]["batch_size"]
+    samples_per_rank = len(sampler) if sampler is not None else len(ds)
+    if is_train and samples_per_rank < batch_size:
+        raise ValueError(
+            f"Training split has {samples_per_rank} samples per rank, fewer than batch_size={batch_size}. "
+            "Reduce train.batch_size or add training samples."
+        )
     loader = DataLoader(
         ds,
-        batch_size=cfg["train"]["batch_size"],
+        batch_size=batch_size,
         shuffle=(is_train and sampler is None),
         sampler=sampler,
         num_workers=cfg["data"].get("num_workers", 0),

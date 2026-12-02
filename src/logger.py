@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 from src.runtime import RuntimeContext
 
@@ -14,7 +15,9 @@ class MetricLogger:
     def log(self, step: int, metrics: dict) -> None:
         if not self.enabled or self.file is None:
             return
-        record = {"step": step, **metrics}
+        record = {"step": step}
+        for key, value in metrics.items():
+            record[key] = None if isinstance(value, float) and not math.isfinite(value) else value
         self.file.write(json.dumps(record) + "\n")
         self.file.flush()
 

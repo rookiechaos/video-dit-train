@@ -74,5 +74,7 @@ def load_checkpoint(
     if "ema" in ckpt:
         ema.load_state_dict(ckpt["ema"])
     scheduler.load_state_dict(ckpt["scheduler"])
-    rt.scaler.load_state_dict(ckpt["scaler"])
+    scaler_state = ckpt.get("scaler")
+    if scaler_state:
+        rt.scaler.load_state_dict(scaler_state)
     return int(ckpt["step"])
