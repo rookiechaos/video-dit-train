@@ -1,5 +1,6 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from functools import partial
 import math
 from time import perf_counter
@@ -8,11 +9,12 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset
 
-from src.data import benchmark_data_identity
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
+from src.counterfactual import COUNTERFACTUAL_METRICS, counterfactual_action_metrics
+from src.data import CachedVideoActionDataset, benchmark_data_identity
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import DiTConfig
-from src.noise import euler_timesteps
 from src.runtime import RuntimeContext, sync_device
+from src.sampling import forecast_latents as _forecast_latents
 
 
 Forecast = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
@@ -23,32 +25,6 @@ def _cpu_generator(seed: int) -> torch.Generator:
     return torch.Generator(device="cpu").manual_seed(seed % (1 << 64))
 
 
-def _forecast_latents(
-    model: torch.nn.Module,
-    context: torch.Tensor,
-    actions: torch.Tensor,
-    noise: torch.Tensor,
-    sampling_steps: int,
-    dtype: torch.dtype,
-    *,
-    guidance_scale: float | None = None,
-) -> torch.Tensor:
-    context_frames = context.shape[2]
-    latent = torch.cat((context, noise), dim=2)
-    timesteps = latent.new_zeros((latent.shape[0], latent.shape[2]))
-    future = latent[:, :, context_frames:]
-    step_size = 1.0 / sampling_steps
-    predict_velocity = model if guidance_scale is None else partial(cfg_velocity, model, scale=guidance_scale)
-
-    # The flow target points from clean latents to noise, so generation steps backward.
-    with torch.amp.autocast(device_type=latent.device.type, dtype=dtype, enabled=dtype != torch.float32):
-        for timestep in euler_timesteps(sampling_steps):
-            timesteps[:, context_frames:] = timestep
-            velocity = predict_velocity(latent, timesteps, actions)
-            future.sub_(velocity[:, :, context_frames:].float(), alpha=step_size)
-    return future
-
-
 def _rollout_latents(
     forecast: Forecast,
     latents: torch.Tensor,
@@ -56,23 +32,27 @@ def _rollout_latents(
     noise: torch.Tensor,
     first_block: torch.Tensor,
     context_frames: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    generated: bool,
+) -> torch.Tensor:
     block_size = first_block.shape[2]
-    true_history = [first_block]
-    generated_history = [first_block]
-    generated_context = torch.cat((latents[:, :, :context_frames], first_block), dim=2)[:, :, -context_frames:]
+    blocks = [first_block]
+    context = latents[:, :, :context_frames]
+    if generated:
+        context = torch.cat((context, first_block), dim=2)[:, :, -context_frames:]
 
     for start in range(block_size, noise.shape[2], block_size):
         context_end = start + context_frames
         block_noise = noise[:, :, start : start + block_size]
         window_actions = actions[:, start : context_end + block_noise.shape[2]]
-        true_block = forecast(latents[:, :, start:context_end], window_actions, block_noise)
-        generated_block = forecast(generated_context, window_actions, block_noise)
-        true_history.append(true_block)
-        generated_history.append(generated_block)
-        generated_context = torch.cat((generated_context, generated_block), dim=2)[:, :, -context_frames:]
+        if not generated:
+            context = latents[:, :, start:context_end]
+        block = forecast(context, window_actions, block_noise)
+        blocks.append(block)
+        if generated:
+            context = torch.cat((context, block), dim=2)[:, :, -context_frames:]
 
-    return torch.cat(true_history, dim=2), torch.cat(generated_history, dim=2)
+    return torch.cat(blocks, dim=2)
 
 
 def _case_noise(seed: int, shape: torch.Size, block_size: int) -> torch.Tensor:
@@ -101,6 +81,18 @@ class _ForecastTimer:
     elapsed_seconds: float = 0.0
     batches: int = 0
     cases: int = 0
+    rollout_batches: int = 0
+    phase_seconds: dict[str, float] = field(default_factory=dict)
+
+    @contextmanager
+    def phase(self, name: str):
+        sync_device(self.runtime)
+        start = perf_counter()
+        yield
+        sync_device(self.runtime)
+        self.phase_seconds[name] = self.phase_seconds.get(name, 0.0) + (perf_counter() - start)
+        if name == "rollout":
+            self.rollout_batches += 1
 
     def measure(
         self, forecast: Forecast, context: torch.Tensor, actions: torch.Tensor, noise: torch.Tensor,
@@ -114,17 +106,24 @@ class _ForecastTimer:
         self.cases += context.shape[0]
         return prediction
 
-    def report(self, sampling_steps: int, forwards_per_step: int) -> dict[str, float | int | str]:
+    def report(self, sampling_steps: int, forwards_per_step: int, kv_cache: bool) -> dict[str, float | int | str]:
         elapsed_ms = self.elapsed_seconds * 1000
-        return {
+        timing = {
             "scope": "rank_0_forecast_batches",
             "forecast_batches": self.batches,
             "forecast_case_evaluations": self.cases,
             "total_forecast_ms": elapsed_ms,
             "mean_forecast_batch_ms": elapsed_ms / self.batches,
+            "mean_prefill_batch_ms": self.phase_seconds.get("prefill", 0.0) * 1000 / self.batches,
+            "mean_denoise_batch_ms": self.phase_seconds["denoise"] * 1000 / self.batches,
             "model_forwards_per_euler_step": forwards_per_step,
             "model_forwards": self.batches * sampling_steps * forwards_per_step,
+            "history_prefills": self.batches * forwards_per_step if kv_cache else 0,
         }
+        if self.rollout_batches:
+            timing["generated_rollout_batches"] = self.rollout_batches
+            timing["mean_generated_rollout_batch_ms"] = self.phase_seconds["rollout"] * 1000 / self.rollout_batches
+        return timing
 
 
 @dataclass(frozen=True)
@@ -151,6 +150,7 @@ class QualityBenchmark:
     guidance_scale: float = 1.0
     protocol_version: int = 2
     data_identity: dict | None = None
+    counterfactual: bool = False
 
     @property
     def protocol(self) -> dict:
@@ -169,6 +169,8 @@ class QualityBenchmark:
             record.update(guidance_mode=self.guidance_mode, guidance_scale=self.guidance_scale)
         if self.protocol_version >= 3:
             record["data_identity"] = self.data_identity
+        if self.counterfactual:
+            record["counterfactual"] = True
         return record
 
     def evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> dict[str, float | int]:
@@ -176,27 +178,31 @@ class QualityBenchmark:
 
     @torch.no_grad()
     def evaluate_cases(
-        self, model: torch.nn.Module, rt: RuntimeContext, *, measure_time: bool = False,
+        self, model: torch.nn.Module, rt: RuntimeContext, *, measure_time: bool = False, kv_cache: bool = False,
     ) -> BenchmarkResult:
+        if kv_cache and (rt.sequence_parallel_size > 1 or rt.dist_strategy == "fsdp"):
+            raise ValueError("History K/V caching requires dense attention without FSDP.")
         scale = self.guidance_scale if self.guidance_mode == "cfg" else None
-        forecast = partial(
-            _forecast_latents, model, sampling_steps=self.sampling_steps, dtype=rt.dtype, guidance_scale=scale,
-        )
+        sampler_model = model.module if kv_cache and isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
         timer = _ForecastTimer(rt) if measure_time and rt.is_main else None
+        forecast = partial(
+            _forecast_latents, sampler_model, sampling_steps=self.sampling_steps, dtype=rt.dtype,
+            guidance_scale=scale, kv_cache=kv_cache, measure_phase=timer.phase if timer is not None else nullcontext,
+        )
         if timer is not None:
             forecast = partial(timer.measure, forecast)
         was_training = model.training
         model.eval()
         try:
-            result = self._evaluate(forecast, rt)
+            result = self._evaluate(forecast, rt, timer=timer)
         finally:
             model.train(was_training)
         if timer is None:
             return result
         forwards_per_step = 1 if scale in (None, 0.0, 1.0) else 2
-        return BenchmarkResult(result.metrics, result.cases, timer.report(self.sampling_steps, forwards_per_step))
+        return BenchmarkResult(result.metrics, result.cases, timer.report(self.sampling_steps, forwards_per_step, kv_cache))
 
-    def _evaluate(self, forecast: Forecast, rt: RuntimeContext) -> BenchmarkResult:
+    def _evaluate(self, forecast: Forecast, rt: RuntimeContext, *, timer: _ForecastTimer | None = None) -> BenchmarkResult:
         num_clips = len(self.clip_indices)
         data_rank, data_size = rt.data_rank, rt.data_world_size
         local_count = len(range(data_rank, num_clips, data_size))
@@ -207,6 +213,8 @@ class QualityBenchmark:
         block_end = context_end + self.prediction_frames
         clip_end = context_end + max(self.prediction_frames, self.rollout_horizon)
         width = 1 + 2 * self.prediction_frames + 2 * self.rollout_horizon
+        if self.counterfactual:
+            width += len(COUNTERFACTUAL_METRICS)
         case_stats = torch.zeros((num_clips, width), device=rt.device, dtype=torch.float32)
 
         for start in range(0, len(positions), self.batch_size):
@@ -232,14 +240,27 @@ class QualityBenchmark:
 
             initial_noise = noise[:, :, :self.prediction_frames]
             block_actions = actions[:, :block_end]
-            prediction = forecast(context, block_actions, initial_noise)
+            rollout_timing = timer.phase("rollout") if timer is not None and self.rollout_horizon else nullcontext()
+            with rollout_timing:
+                prediction = forecast(context, block_actions, initial_noise)
+                if self.rollout_horizon:
+                    generated_history = _rollout_latents(
+                        forecast, latents, actions, noise, prediction, self.context_frames, generated=True,
+                    )
             control = forecast(context, control_actions, initial_noise)
             rollout_errors = []
             if self.rollout_horizon:
-                true_history, generated_history = _rollout_latents(
-                    forecast, latents, actions, noise, prediction, self.context_frames
+                true_history = _rollout_latents(
+                    forecast, latents, actions, noise, prediction, self.context_frames, generated=False,
                 )
                 rollout_errors = [_frame_mse(generated_history, target), _frame_mse(true_history, target)]
+            counterfactual_scores = []
+            if self.counterfactual:
+                history_actions = torch.stack([clip["action"][:context_end] for clip in clips])
+                counterfactual_scores.append(counterfactual_action_metrics(
+                    forecast, context, history_actions, initial_noise,
+                    [self.clip_indices[index] for index in indices],
+                ))
 
             valid = min(len(indices), max(0, local_count - start))
             if valid == 0 or rt.sequence_rank != 0:
@@ -247,7 +268,7 @@ class QualityBenchmark:
             initial_target = target[:, :, :self.prediction_frames]
             changed = (block_actions[:, context_end:] != control_future_actions).flatten(1).any(1, keepdim=True)
             rows = torch.cat((changed, _frame_mse(prediction, initial_target), _frame_mse(control, initial_target),
-                              *rollout_errors), dim=1)
+                              *rollout_errors, *counterfactual_scores), dim=1)
             first_row = data_rank + start * data_size
             case_stats[first_row : first_row + valid * data_size : data_size] = rows[:valid]
 
@@ -260,6 +281,7 @@ class QualityBenchmark:
         prediction_end = 1 + self.prediction_frames
         control_end = prediction_end + self.prediction_frames
         generated_end = control_end + self.rollout_horizon
+        rollout_end = generated_end + self.rollout_horizon
         averages = [sum(column) / num_clips for column in zip(*rows)]
         frame_errors = averages[1:prediction_end]
         latent_mse = sum(frame_errors) / self.prediction_frames
@@ -272,13 +294,18 @@ class QualityBenchmark:
             "benchmark_changed_action_pairs": sum(int(row[0]) for row in rows),
             **{f"benchmark_latent_mse_h{h}": value for h, value in enumerate(frame_errors, start=1)},
         }
-        rollout_fields = (("generated", control_end, generated_end), ("real", generated_end, None))
+        rollout_fields = (("generated", control_end, generated_end), ("real", generated_end, rollout_end))
         if self.rollout_horizon:
             for history, start, end in rollout_fields:
                 errors = averages[start:end]
                 metrics[f"benchmark_rollout_{history}_mse"] = sum(errors) / self.rollout_horizon
                 for frame, error in enumerate(errors, start=1):
                     metrics[f"benchmark_rollout_{history}_mse_h{frame}"] = error
+        if self.counterfactual:
+            metrics.update({
+                f"benchmark_counterfactual_{name}": value
+                for name, value in zip(COUNTERFACTUAL_METRICS, averages[rollout_end:])
+            })
 
         cases = []
         for index, row in enumerate(rows):
@@ -302,6 +329,11 @@ class QualityBenchmark:
                     errors = row[start:end]
                     case[f"rollout_{history}_mse"] = _json_number(sum(errors) / self.rollout_horizon)
                     case[f"rollout_{history}_mse_by_frame"] = list(map(_json_number, errors))
+            if self.counterfactual:
+                case.update({
+                    f"counterfactual_{name}": _json_number(value)
+                    for name, value in zip(COUNTERFACTUAL_METRICS, row[rollout_end:])
+                })
             cases.append(case)
         return BenchmarkResult(metrics, cases)
 
@@ -385,6 +417,16 @@ def build_quality_benchmark(
     if rollout_horizon and rollout_horizon < prediction_frames:
         raise ValueError("benchmark.rollout_horizon must be zero or at least benchmark.prediction_frames.")
     seed = _read_int(options, "seed", 2026, minimum=0)
+    counterfactual = options.get("counterfactual", False)
+    if not isinstance(counterfactual, bool):
+        raise ValueError("benchmark.counterfactual must be a boolean.")
+    if counterfactual:
+        if version < 3 and not upgrade_protocol:
+            raise ValueError("Counterfactual evaluation requires benchmark protocol version 3.")
+        if not isinstance(dataset, CachedVideoActionDataset) or not dataset.is_synthetic:
+            raise ValueError("benchmark.counterfactual currently requires synthetic blob data.")
+        if prediction_frames < 2 or model_cfg.spatial_size < 2:
+            raise ValueError("Counterfactual evaluation requires at least two forecast frames and a spatial size of two.")
 
     if protocol is not None:
         case_ids = protocol["case_ids"]
@@ -434,4 +476,5 @@ def build_quality_benchmark(
         guidance_scale=guidance_scale,
         protocol_version=version,
         data_identity=data_identity,
+        counterfactual=counterfactual,
     )

@@ -72,6 +72,9 @@ def main() -> None:
     parser.add_argument("--guidance-mode", choices=("conditional", "cfg", "distilled"))
     parser.add_argument("--guidance-scale", type=float, help="Override the CFG scale for a teacher checkpoint")
     parser.add_argument("--sampling-steps", type=int, help="Override the number of Euler steps per forecast block")
+    parser.add_argument("--rollout-horizon", type=int, help="Set the rollout length for a new held-out test protocol")
+    parser.add_argument("--counterfactual", action=argparse.BooleanOptionalAction, help="Score synthetic action branches with separate ground truth")
+    parser.add_argument("--kv-cache", action="store_true", help="Cache clean history during each dense Euler window")
     parser.add_argument("--sequence-parallel", choices=("none", "ring", "ulysses"), help="Override the checkpoint's temporal attention backend")
     parser.add_argument("--sequence-parallel-size", type=int, help="Override the checkpoint's sequence group size")
     parser.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
@@ -94,6 +97,13 @@ def main() -> None:
             parser.error("--check uses the saved sampling steps. Omit --sampling-steps.")
     if args.check and args.protocol_from is not None:
         parser.error("--check uses the checkpoint's protocol. Omit --protocol-from.")
+    if args.counterfactual is not None and (args.check or args.protocol_from is not None):
+        parser.error("The selected replay protocol fixes counterfactual evaluation. Omit the counterfactual override.")
+    if args.rollout_horizon is not None:
+        if args.rollout_horizon < 0:
+            parser.error("--rollout-horizon must be nonnegative.")
+        if args.split != "test" or args.protocol_from is not None:
+            parser.error("--rollout-horizon requires a new test protocol. Use --split test without --protocol-from.")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("Replay tolerances must be finite and nonnegative.")
 
@@ -126,10 +136,13 @@ def main() -> None:
             benchmark_cfg.update({field: saved_protocol[field] for field in fields if field in saved_protocol})
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
             benchmark_cfg["guidance_scale"] = saved_protocol.get("guidance_scale", 1.0)
+            benchmark_cfg["counterfactual"] = saved_protocol.get("counterfactual", False)
             if args.split == "test":
                 benchmark_cfg["num_samples"] = len(saved_protocol["case_ids"])
         elif (student_steps := distilled_sampling_steps(cfg)) is not None:
             benchmark_cfg["sampling_steps"] = student_steps
+        if args.rollout_horizon is not None:
+            benchmark_cfg["rollout_horizon"] = args.rollout_horizon
         protocol = saved_protocol if args.split == "val" else None
         if args.protocol_from is not None:
             reference = json.loads(args.protocol_from.read_text(encoding="utf-8"))
@@ -157,6 +170,10 @@ def main() -> None:
             benchmark_cfg["sampling_steps"] = args.sampling_steps
             if protocol is not None:
                 protocol = {**protocol, "sampling_steps": args.sampling_steps}
+        if args.counterfactual is not None:
+            benchmark_cfg["counterfactual"] = args.counterfactual
+            if protocol is not None:
+                protocol = {**protocol, "counterfactual": args.counterfactual}
         options = protocol if protocol is not None else benchmark_cfg
 
         dataset = build_benchmark_dataset(
@@ -185,8 +202,8 @@ def main() -> None:
             raw_model.set_sequence_parallel(rt)
             model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
             if args.timing:
-                benchmark.evaluate_cases(model, rt)
-            result = benchmark.evaluate_cases(model, rt, measure_time=args.timing)
+                benchmark.evaluate_cases(model, rt, kv_cache=args.kv_cache)
+            result = benchmark.evaluate_cases(model, rt, measure_time=args.timing, kv_cache=args.kv_cache)
         finally:
             cleanup_runtime(rt)
 
@@ -195,6 +212,8 @@ def main() -> None:
         report = benchmark_record(
             checkpoint_path, state["step"], benchmark, result, rt, weights=args.weights, split=args.split
         )
+        if args.kv_cache:
+            report["runtime"]["kv_cache"] = True
         if result.timing is not None:
             report["timing"] = result.timing
         if args.check:

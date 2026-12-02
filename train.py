@@ -17,6 +17,7 @@ from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import VelocityDistillation, euler_distillation_target, load_velocity_distillation
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
+from src.history_training import GeneratedContext, build_generated_history
 from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, sample_action_drop_mask
 from src.noise import build_sampler_aligned_noise
@@ -98,6 +99,7 @@ def compute_loss(
     distillation: VelocityDistillation | None = None,
     reduction: str = "mean",
     prepared_noise: tuple[torch.Tensor, torch.Tensor] | None = None,
+    generated_context: GeneratedContext | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -113,9 +115,11 @@ def compute_loss(
     t_view = t.view(B, 1, T, 1, 1)
 
     xt = (1.0 - t_view) * x0 + t_view * x1
+    # Augment student conditioning while keeping training targets and teacher inputs unchanged.
+    student_xt = generated_context.replace(xt) if generated_context is not None else xt
     with torch.amp.autocast(device_type=x0.device.type, dtype=dtype, enabled=dtype != torch.float32):
         if distillation is None:
-            v_pred = model(xt, t, actions)
+            v_pred = model(student_xt, t, actions)
         else:
             cfg_distillation = distillation.mode == "cfg"
             euler_distillation = distillation.mode == "euler"
@@ -132,7 +136,7 @@ def compute_loss(
                     )
                 else:
                     v_teacher = distillation.teacher(xt, t, actions, action_drop_mask=drop_mask)
-            v_pred = model(xt, t, actions, action_drop_mask=drop_mask)
+            v_pred = model(student_xt, t, actions, action_drop_mask=drop_mask)
 
     v_pred = v_pred.float()
     if distillation is None:
@@ -319,6 +323,8 @@ def main():
     replay_protocol = None
     if isinstance(benchmark_config, dict) and benchmark_config.get("enabled") is True:
         replay_protocol = resumed_benchmark.get("protocol")
+        if replay_protocol is not None and "counterfactual" in benchmark_config:
+            replay_protocol = {**replay_protocol, "counterfactual": benchmark_config["counterfactual"]}
         if baked_guidance is not None or student_sampling_steps is not None:
             mode = "distilled" if baked_guidance is not None else "conditional"
             scale = baked_guidance if baked_guidance is not None else 1.0
@@ -369,6 +375,15 @@ def main():
             f"context={sampler_noise.context_frames} | prediction={sampler_noise.prediction_frames} | "
             f"sampling_steps={sampler_noise.sampling_steps}"
         )
+    generated_history = build_generated_history(
+        t_cfg, sampler_noise, sampler_options, ema.ema_model, rt, seed,
+        single_pass=baked_guidance is not None or student_sampling_steps is not None,
+    )
+    if generated_history is not None and rt.is_main:
+        print(
+            f"[Generated history] probability={generated_history.probability:g} | "
+            f"frames={generated_history.generated_frames} | sampling_steps={generated_history.sampling_steps}"
+        )
     best_benchmark = None
     if benchmark_protocol is not None and benchmark_protocol == resumed_benchmark.get("protocol") and resumed_benchmark.get("best"):
         previous_best = resumed_benchmark["best"]
@@ -404,6 +419,7 @@ def main():
         step_loss = 0.0
         log_train_step = step % log_every == 0 or step == start_step + 1
         aligned_clips = None
+        generated_clips = 0
         if sampler_noise is not None and log_train_step and rt.is_main:
             aligned_clips = torch.zeros((), dtype=torch.long, device=rt.device)
 
@@ -417,6 +433,7 @@ def main():
             x0 = x0.to(rt.device, non_blocking=True)
             actions = actions.to(rt.device, non_blocking=True)
             prepared_noise = None
+            generated_context = None
             if sampler_noise is not None:
                 if student_sampling_steps is None:
                     timesteps = sample_df_timesteps(
@@ -428,6 +445,10 @@ def main():
                 if aligned_clips is not None:
                     frame_mask = prepared_noise[1]
                     aligned_clips += (~frame_mask[:, 0]).sum()
+                if generated_history is not None:
+                    generated_context = generated_history.generate(x0, actions, prepared_noise[1])
+                    if generated_context is not None:
+                        generated_clips += generated_context.indices.numel()
 
             is_last_micro = (micro_idx == grad_accum - 1)
             sync_ctx = contextlib.nullcontext() if (not rt.is_dist or is_last_micro) else model.no_sync()
@@ -435,7 +456,7 @@ def main():
             with sync_ctx:
                 loss = compute_loss(
                     model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
-                    distillation=distillation, prepared_noise=prepared_noise,
+                    distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
                 ) / grad_accum
                 rt.scaler.scale(loss).backward()
                 step_loss += loss.item()
@@ -474,6 +495,8 @@ def main():
             })
             if aligned_clips is not None:
                 metrics["sampler_aligned_clip_fraction"] = round(aligned_clips.item() / local_batch_clips, 6)
+            if generated_history is not None:
+                metrics["generated_history_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
 
         if step % val_every == 0 or step == max_steps:
             val_loss, val_ema_loss = evaluate_val_loss(
@@ -503,6 +526,8 @@ def main():
                         msg += f" | current mem={metrics['current_mem_mb']:.0f} MiB"
                     if "sampler_aligned_clip_fraction" in metrics:
                         msg += f" | aligned={metrics['sampler_aligned_clip_fraction']:.0%}"
+                    if "generated_history_clip_fraction" in metrics:
+                        msg += f" | generated_history={metrics['generated_history_clip_fraction']:.0%}"
                 if "val_loss" in metrics:
                     msg += f" | val={metrics['val_loss']:.4f}"
                 if "val_ema_loss" in metrics:

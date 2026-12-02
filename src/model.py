@@ -123,12 +123,14 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim)
         self.proj = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, x: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
+    def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, N, D = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
-        q, k = self.q_norm(q), self.k_norm(k)
+        return self.q_norm(q), self.k_norm(k), v
 
+    def forward(self, x: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
+        q, k, v = self._project_qkv(x)
         if sequence_parallel is None:
             with sdpa_attention_context(x.device.type):
                 out = F.scaled_dot_product_attention(q, k, v, is_causal=self.is_causal)
@@ -137,7 +139,22 @@ class Attention(nn.Module):
         else:
             out = ulysses_attention(q, k, v, sequence_parallel.sequence_group)
 
-        return self.proj(out.transpose(1, 2).reshape(B, N, D))
+        return self.proj(out.transpose(1, 2).flatten(2))
+
+    def forward_with_kv(
+        self,
+        x: torch.Tensor,
+        history_kv: tuple[torch.Tensor, torch.Tensor] | None,
+        temporal_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        q, k, v = self._project_qkv(x)
+        local_kv = (k, v)
+        if history_kv is not None:
+            k = torch.cat((history_kv[0], k), dim=-2)
+            v = torch.cat((history_kv[1], v), dim=-2)
+        with sdpa_attention_context(x.device.type):
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=temporal_mask, is_causal=temporal_mask is None)
+        return self.proj(out.transpose(1, 2).flatten(2)), local_kv
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -165,7 +182,16 @@ class CausalVideoDiTBlock(nn.Module):
         nn.init.zeros_(self.adaLN[1].weight)
         nn.init.zeros_(self.adaLN[1].bias)
 
-    def forward(self, x: torch.Tensor, c: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        c: torch.Tensor,
+        sequence_parallel: RuntimeContext | None = None,
+        *,
+        capture_history: bool = False,
+        history_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        temporal_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         B, T, S, D = x.shape
         mods = self.adaLN(c).unsqueeze(2).chunk(9, dim=-1)
         shift_s, scale_s, gate_s, shift_t, scale_t, gate_t, shift_m, scale_m, gate_m = mods
@@ -174,11 +200,26 @@ class CausalVideoDiTBlock(nn.Module):
         x = x + gate_s * self.attn_s(h).reshape(B, T, S, D)
 
         h = modulate(self.norm_t(x), shift_t, scale_t).permute(0, 2, 1, 3).reshape(B * S, T, D)
-        x = x + gate_t * self.attn_t(h, sequence_parallel).reshape(B, S, T, D).permute(0, 2, 1, 3)
+        if capture_history or history_kv is not None:
+            temporal_out, local_kv = self.attn_t.forward_with_kv(h, history_kv, temporal_mask)
+        else:
+            temporal_out = self.attn_t(h, sequence_parallel)
+        x = x + gate_t * temporal_out.reshape(B, S, T, D).permute(0, 2, 1, 3)
 
         h = modulate(self.norm_m(x), shift_m, scale_m)
         x = x + gate_m * self.mlp(h)
+        if capture_history:
+            return x, local_kv
         return x
+
+
+@dataclass(frozen=True)
+class TemporalKVCache:
+    """Temporal key/value tensors for one clean history prefix and action branch."""
+
+    frames: int
+    layers: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    action_drop_mask: torch.Tensor | None
 
 
 class CausalVideoDiT(nn.Module):
@@ -218,6 +259,79 @@ class CausalVideoDiT(nn.Module):
             raise ValueError("Ulysses requires model.num_heads to be divisible by train.sequence_parallel_size.")
         self.sequence_parallel = rt if rt.sequence_parallel_size > 1 else None
 
+    def _embed_frames(
+        self, x: torch.Tensor, t: torch.Tensor, actions: torch.Tensor, positions: torch.Tensor,
+        action_drop_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, C, T, H, W = x.shape
+        p = self.cfg.patch_size
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        tokens = self.patch_embed(x_2d).flatten(2).transpose(1, 2).reshape(B, T, (H // p) * (W // p), -1)
+        tokens = tokens + self.pos_spatial + positions
+        c = self.t_embedder(t) + self.a_embedder(actions, drop_mask=action_drop_mask)
+        return tokens, c
+
+    def _decode_frames(self, tokens: torch.Tensor, c: torch.Tensor, shape: torch.Size) -> torch.Tensor:
+        B, C, T, H, W = shape
+        p = self.cfg.patch_size
+        shift, scale = self.final_adaLN(c).unsqueeze(2).chunk(2, dim=-1)
+        tokens = modulate(self.final_norm(tokens), shift, scale)
+        out = self.unpatch(tokens).reshape(B, T, H // p, W // p, p, p, C)
+        return out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
+
+    def _check_history_cache_mode(self) -> None:
+        if self.training or self.sequence_parallel is not None:
+            raise ValueError("History K/V caching requires a dense model in evaluation mode.")
+
+    @torch.no_grad()
+    def prefill_history(
+        self,
+        context: torch.Tensor,
+        context_actions: torch.Tensor,
+        *,
+        action_drop_mask: torch.Tensor | None = None,
+    ) -> TemporalKVCache:
+        """Run the clean history prefix once and retain each layer's temporal keys and values."""
+        self._check_history_cache_mode()
+        B, _, frames, _, _ = context.shape
+        if not 0 < frames < self.cfg.num_frames or context_actions.shape[:2] != (B, frames):
+            raise ValueError("History prefill requires aligned context and actions with room for future frames.")
+        timesteps = context.new_zeros((B, frames))
+        tokens, c = self._embed_frames(context, timesteps, context_actions, self.pos_temporal[:, :frames], action_drop_mask)
+        layers = []
+        for block in self.blocks:
+            tokens, kv = block(tokens, c, capture_history=True)
+            # Store the projected tensors without retaining the fused Q/K/V buffer.
+            layers.append((kv[0].contiguous(), kv[1].clone(memory_format=torch.contiguous_format)))
+        mask = action_drop_mask.clone() if action_drop_mask is not None else None
+        return TemporalKVCache(frames, tuple(layers), mask)
+
+    @torch.no_grad()
+    def forward_with_history_cache(
+        self,
+        noisy_future: torch.Tensor,
+        future_timesteps: torch.Tensor,
+        future_actions: torch.Tensor,
+        cache: TemporalKVCache,
+    ) -> torch.Tensor:
+        """Predict future velocities using prefilled history at the same temporal positions."""
+        self._check_history_cache_mode()
+        B, _, frames, _, _ = noisy_future.shape
+        end = cache.frames + frames
+        if not frames or end > self.cfg.num_frames or future_actions.shape[:2] != (B, frames):
+            raise ValueError("Cached prediction requires aligned future inputs that fit the model frame capacity.")
+        if future_timesteps.ndim == 1:
+            future_timesteps = future_timesteps.unsqueeze(1).expand(B, frames)
+        tokens, c = self._embed_frames(
+            noisy_future, future_timesteps, future_actions, self.pos_temporal[:, cache.frames:end], cache.action_drop_mask,
+        )
+        # Future query i can see the whole history and future keys up to i.
+        temporal_indices = torch.arange(end, device=noisy_future.device)
+        temporal_mask = temporal_indices <= temporal_indices[cache.frames:, None]
+        for block, history_kv in zip(self.blocks, cache.layers, strict=True):
+            tokens = block(tokens, c, history_kv=history_kv, temporal_mask=temporal_mask)
+        return self._decode_frames(tokens, c, noisy_future.shape)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -226,9 +340,7 @@ class CausalVideoDiT(nn.Module):
         *,
         action_drop_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        B, C, T, H, W = x.shape
-        p = self.cfg.patch_size
-        gh, gw = H // p, W // p
+        B, _, T, _, _ = x.shape
 
         if t.ndim == 1:
             t = t.unsqueeze(1).expand(B, T)
@@ -249,13 +361,7 @@ class CausalVideoDiT(nn.Module):
                 t = F.pad(t, (0, padding))
                 actions = F.pad(actions, (0, 0, 0, padding))
                 positions = F.pad(positions, (0, 0, 0, 0, 0, padding))
-            T = local_length
-
-        x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
-        tokens = self.patch_embed(x_2d).flatten(2).transpose(1, 2).reshape(B, T, gh * gw, -1)
-        tokens = tokens + self.pos_spatial + positions
-
-        c = self.t_embedder(t) + self.a_embedder(actions, drop_mask=action_drop_mask)
+        tokens, c = self._embed_frames(x, t, actions, positions, action_drop_mask)
 
         for block in self.blocks:
             if self.cfg.grad_checkpoint and self.training:
@@ -263,11 +369,7 @@ class CausalVideoDiT(nn.Module):
             else:
                 tokens = block(tokens, c, sequence_parallel)
 
-        shift, scale = self.final_adaLN(c).unsqueeze(2).chunk(2, dim=-1)
-        tokens = modulate(self.final_norm(tokens), shift, scale)
-
-        out = self.unpatch(tokens).reshape(B, T, gh, gw, p, p, C)
-        out = out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
+        out = self._decode_frames(tokens, c, x.shape)
         if sequence_parallel is not None:
             out = gather_frames(out, sequence_parallel.sequence_group)[:, :, :total_frames]
         return out

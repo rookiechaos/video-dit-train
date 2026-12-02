@@ -31,6 +31,8 @@ train:
   df_ctx_aug_prob: 0.5
   df_max_ctx_noise: 0.15
   df_sampler_match_prob: 0.0 # Try 0.2 to align a fraction of clips with the benchmark sampler.
+  # generated_history_prob: 0.15 # Use EMA roll-in for a subset of sampler-aligned clips.
+  # generated_history_frames: 2 # Replace this many trailing clean context frames.
   log_every: 10
   val_every: 50
   val_batches: 4
@@ -54,6 +56,7 @@ benchmark:
   prediction_frames: 8
   sampling_steps: 8
   rollout_horizon: 0        # Set a future-frame count to enable sliding-window rollout.
+  # counterfactual: true    # Score synthetic positive, negative, and zero-action branches.
   seed: 2026
   # guidance_mode: "cfg"    # Evaluate an ordinary teacher with two-pass CFG.
   # guidance_scale: 3.0

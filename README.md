@@ -106,6 +106,24 @@ Set `train.df_sampler_match_prob: 0.2` to expose roughly 20% of training clips t
 
 The history length, prediction length, and Euler grid come from the benchmark configuration or its frozen protocol on resume. `sampler_aligned_clip_fraction` reports the fraction selected on rank 0. Compare `0.0` and `0.2` with the same model, data, seed, training budget, and evaluation protocol. [Noise scheduling](src/noise.py)
 
+### Train with generated history
+
+Resume from a checkpoint with a trained EMA. Set `train.generated_history_prob` to a fraction of all clips at or below `train.df_sampler_match_prob`. For an Euler-distilled student, the aligned fraction is already `1.0`. Merge these settings into a copy of the training YAML for a first ablation.
+
+```yaml
+train:
+  df_sampler_match_prob: 0.3
+  generated_history_prob: 0.15
+benchmark:
+  enabled: true
+  rollout_horizon: 64
+  counterfactual: true
+```
+
+The EMA uses the benchmark Euler grid and guidance settings to generate the last part of the clean context from an earlier observed prefix with the recorded actions. The generated frames enter the student at `t=0` without gradients. The future flow targets, teacher inputs, and validation flow loss retain their original inputs. `train.generated_history_frames` defaults to half the context rounded down and capped at the forecast length. It must leave at least one observed context frame. The EMA must be on the training device, which is supported by single-device training and DDP. [Roll-in implementation](src/history_training.py) · [Self Forcing](https://arxiv.org/abs/2506.08009)
+
+Use the same starting checkpoint, sampler alignment, and optimizer budget in separate output directories. Set `generated_history_prob: 0.0` for the control. Resume preserves an existing development protocol's rollout length. To evaluate any pair of checkpoints at 64 frames, create the first report with `--split test --rollout-horizon 64`, then evaluate the other checkpoint with `--split test --protocol-from` that report. Compare `benchmark_rollout_generated_mse_h16`, `_h32`, and `_h64`, their recorded-history counterparts, and the held-out action metrics. `generated_history_clip_fraction` reports the observed fraction on rank 0. `step_time_ms` includes EMA sampling. For a cached dataset, use full held-out episodes and omit the synthetic counterfactual setting.
+
 ### Distillation modes
 
 | Mode | Student target | Sampling behavior |
@@ -195,6 +213,19 @@ Protocol version 3 records a SHA-256 fingerprint of the selected latent and acti
 
 The report also includes the number of evaluated cases and the number whose paired action sequences actually differed. A fixed benchmark requires at least two eligible clips or full episodes. For cached rollouts, each evaluated episode needs at least `context_frames + rollout_horizon` frames. For synthetic rollouts, the dataset generates the longer trajectories automatically. [Benchmark implementation](src/benchmark.py)
 
+### Score synthetic counterfactual actions
+
+Set `benchmark.counterfactual: true` or pass `--counterfactual` to the offline evaluator when creating a report. Each synthetic case reuses its observed history and initial noise for positive, negative, and zero-action forecast branches. The simulator renders a separate target for each branch from the same state. The forecast block must contain at least two frames because the simulator renders the first frame before applying the branching action. The option is recorded in the protocol for replay and paired comparisons. An explicitly set option also updates the benchmark when resuming training.
+
+| Field | Meaning |
+| --- | --- |
+| `benchmark_counterfactual_direction_accuracy` | Fraction of cases where the predicted paired displacement points in the correct direction |
+| `benchmark_counterfactual_amplitude_mae` | Absolute error in the magnitude of the paired centroid displacement, in normalized scene coordinates |
+| `benchmark_counterfactual_zero_action_drift` | Mean centroid distance from the first predicted frame under zero future actions |
+| `benchmark_counterfactual_latent_mse` | Mean error against each branch's own latent targets after its first frame |
+
+Counterfactual targets are available for the synthetic blob simulator. Cached PushT logs use the recorded-action and mismatched-action metrics. [Counterfactual scoring](src/counterfactual.py)
+
 ### Replay and select checkpoints
 
 Use the checkpoint's original protocol and model weights to verify its saved development report.
@@ -231,6 +262,23 @@ python scripts/eval_benchmark.py --checkpoint runs/mps_cfg_distill/ckpt_000200.p
 ```
 
 To evaluate a standard teacher with explicit two-forward CFG, use `--guidance-mode cfg --guidance-scale 3.0`. Both CFG-distilled and Euler-distilled checkpoints with inherited guidance use a single forward per Euler step. Timing warms up on the same cases and then synchronizes around each forecast batch. It measures the model and Euler updates, with data loading and scoring outside the timed interval. The report records timing separately so deterministic replay does not need to match elapsed time. [Evaluator](scripts/eval_benchmark.py)
+
+### Compare dense history K/V caching
+
+`--kv-cache` runs one temporal K/V prefill for the clean history, then predicts only the future tokens at each Euler step. Each sliding window prefills its own history, keeping the model's window-relative positions. Explicit two-forward CFG prefills the conditioned and null-action histories separately. The cache uses the checkpoint's existing weights and requires evaluation with dense attention on one device or under DDP.
+
+```bash
+python scripts/eval_benchmark.py --checkpoint runs/mps_euler_distill/ckpt_000200.pt \
+  --weights ema --split test --sequence-parallel none --timing \
+  --output runs/mps_euler_distill/dense_test.json
+
+python scripts/eval_benchmark.py --checkpoint runs/mps_euler_distill/ckpt_000200.pt \
+  --weights ema --split test --sequence-parallel none --timing --kv-cache \
+  --protocol-from runs/mps_euler_distill/dense_test.json \
+  --output runs/mps_euler_distill/cached_test.json
+```
+
+Compare the paired case scores with a tolerance appropriate for the chosen precision. Timing reports show `mean_prefill_batch_ms`, `mean_denoise_batch_ms`, and `mean_forecast_batch_ms`. With rollout enabled, `mean_generated_rollout_batch_ms` measures the generated-history path from its first forecast through its final frame, including history updates. `history_prefills` counts prefilled branches separately from the denoising calls. [Shared Euler sampler](src/sampling.py)
 
 ### Measured 8-to-4 comparison
 
@@ -343,6 +391,7 @@ The plotter writes `convergence_and_vspeed.png` and `summary.md`. It summarizes 
 | `src/distillation.py`, `src/guidance.py`, `src/noise.py` | Distillation targets, CFG velocity, and shared Euler noise schedule |
 | `src/data.py`, `scripts/preprocess.py` | Synthetic data, latent-cache loading, and episode encoding |
 | `src/benchmark.py`, `src/benchmark_results.py`, `scripts/eval_benchmark.py` | Replayable evaluation, rollout, timing, and reports |
+| `src/counterfactual.py`, `src/history_training.py`, `src/sampling.py` | Synthetic action branches, EMA history augmentation, and shared Euler forecasting |
 | `src/runtime.py`, `src/checkpoint.py`, `src/ema.py`, `src/logger.py` | Runtime, training state, EMA, and metrics |
 | `scripts/slurm_v100.sh`, `scripts/plot_metrics.py` | Cluster launch template and metric summaries |
 

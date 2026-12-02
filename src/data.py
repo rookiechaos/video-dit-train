@@ -26,6 +26,21 @@ def _synthetic_seed(split: str, idx: int) -> int:
     return idx + _SYNTHETIC_VAL_SEED_START
 
 
+def simulate_blob(actions: torch.Tensor, spatial_size: int, channels: int) -> torch.Tensor:
+    """Render each frame before applying its action, starting from the origin."""
+    grid = torch.linspace(-1, 1, spatial_size)
+    yy, xx = torch.meshgrid(grid, grid, indexing="ij")
+    px, py = torch.zeros(1), torch.zeros(1)
+    frames = []
+    for action in actions:
+        blob = torch.exp(-((xx - px) ** 2 + (yy - py) ** 2) / 0.08)
+        frames.append(blob.unsqueeze(0).repeat(channels, 1, 1))
+        px = (px + 0.12 * action[0]).clamp(-0.75, 0.75)
+        if actions.shape[1] > 1:
+            py = (py + 0.12 * action[1]).clamp(-0.75, 0.75)
+    return torch.stack(frames, dim=1)
+
+
 class CachedVideoActionDataset(Dataset):
     """Loads cached {'latent': (C,T,H,W), 'action': (T,A)} clips; falls back to synthetic physics when data_dir is empty."""
     def __init__(
@@ -57,6 +72,10 @@ class CachedVideoActionDataset(Dataset):
     def __len__(self) -> int:
         return self.num_samples
 
+    @property
+    def is_synthetic(self) -> bool:
+        return not self.files
+
     def case_id(self, idx: int) -> str:
         if self.files:
             return f"{self.split}/{self.files[idx].name}"
@@ -83,19 +102,7 @@ class CachedVideoActionDataset(Dataset):
             continuation = [torch.randn(action_shape, generator=g) for _ in range(T, self.synthetic_frames, T)]
             actions = torch.cat([actions, *continuation])
         actions = actions[:self.synthetic_frames].clamp_(-1.0, 1.0)
-        H = W = self.m_cfg.spatial_size
-        yy, xx = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing="ij")
-
-        px, py = torch.zeros(1), torch.zeros(1)
-        frames = []
-        for t in range(self.synthetic_frames):
-            blob = torch.exp(-((xx - px) ** 2 + (yy - py) ** 2) / 0.08)
-            frames.append(blob.unsqueeze(0).repeat(self.m_cfg.in_channels, 1, 1))
-            px = (px + 0.12 * actions[t, 0]).clamp(-0.75, 0.75)
-            if self.m_cfg.action_dim > 1:
-                py = (py + 0.12 * actions[t, 1]).clamp(-0.75, 0.75)
-
-        return {"latent": torch.stack(frames, dim=1), "action": actions}
+        return {"latent": simulate_blob(actions, self.m_cfg.spatial_size, self.m_cfg.in_channels), "action": actions}
 
 
 class CachedEpisodeDataset(Dataset):
@@ -159,7 +166,7 @@ def benchmark_data_identity(dataset: Dataset, indices: Sequence[int], frames: in
             digest.update(array.astype("<f4", copy=False))
 
     identity = {"sha256": digest.hexdigest()}
-    if isinstance(dataset, CachedVideoActionDataset) and not dataset.files:
+    if isinstance(dataset, CachedVideoActionDataset) and dataset.is_synthetic:
         model_cfg = dataset.m_cfg
         identity["synthetic"] = {
             "generator_version": 1,
