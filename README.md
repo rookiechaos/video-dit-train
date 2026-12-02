@@ -414,6 +414,10 @@ python scripts/plot_metrics.py --runs "Apple Silicon=runs/mps_local" --output_di
 
 The plotter writes `convergence_and_vspeed.png` and `summary.md`. It summarizes MPS memory as the largest logged sample. Legacy FSDP reports can contain a copy of ordinary validation loss under `val_ema_loss`, and legacy MPS logs can contain sampled memory under `peak_mem_mb`. [Plotter](scripts/plot_metrics.py)
 
+## Causal research prototypes
+
+Six opt-in research workflows cover causal cache calibration and eviction, orthogonal flow guidance, twin latent editing, paired physics scoring, judge calibration, and hidden-state integration. Each workflow has a small reproducible fixture and a CLI for model or tracker inputs. [Research commands and input formats](docs/causal_research.md)
+
 ## Repository layout
 
 | Path | Role |
