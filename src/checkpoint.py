@@ -1,4 +1,6 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import torch
 from src.ema import EMAModel
 from src.runtime import RuntimeContext
@@ -13,6 +15,8 @@ def save_checkpoint(
     rt: RuntimeContext,
     step: int,
     cfg: dict,
+    *,
+    benchmark: dict | None = None,
 ) -> None:
     if rt.dist_strategy == "fsdp":
         from torch.distributed.fsdp import (
@@ -31,18 +35,25 @@ def save_checkpoint(
 
     if rt.is_main:
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "step": step,
-                "model": model_state,
-                "ema": ema.state_dict(),
-                "optimizer": optim_state,
-                "scheduler": scheduler.state_dict(),
-                "scaler": rt.scaler.state_dict(),
-                "config": cfg,
-            },
-            path,
-        )
+        state = {
+            "step": step,
+            "model": model_state,
+            "ema": ema.state_dict(),
+            "optimizer": optim_state,
+            "scheduler": scheduler.state_dict(),
+            "scaler": rt.scaler.state_dict(),
+            "config": cfg,
+        }
+        if benchmark is not None:
+            state["benchmark"] = benchmark
+        with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
+            temporary = Path(staging) / path.name
+            torch.save(state, temporary)
+            temporary.replace(path)
+
+
+def read_checkpoint(path: str | Path) -> dict:
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def load_checkpoint(
@@ -53,8 +64,17 @@ def load_checkpoint(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     rt: RuntimeContext,
 ) -> int:
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    return restore_checkpoint(read_checkpoint(path), model, ema, optimizer, scheduler, rt)
 
+
+def restore_checkpoint(
+    ckpt: dict,
+    model: torch.nn.Module,
+    ema: EMAModel,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    rt: RuntimeContext,
+) -> int:
     if rt.dist_strategy == "fsdp":
         from torch.distributed.fsdp import (
             FullStateDictConfig,

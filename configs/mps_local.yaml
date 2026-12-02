@@ -40,3 +40,13 @@ distillation:
   teacher_checkpoint: ""   # Leave empty to disable distillation.
   teacher_weights: "ema"    # Choose "ema" or "model" from the teacher checkpoint.
   weight: 0.5               # Fraction of the training loss assigned to the teacher.
+
+benchmark:
+  enabled: false
+  every: 100               # Each benchmark step also saves a checkpoint.
+  num_samples: 16
+  context_frames: 4
+  prediction_frames: 8
+  sampling_steps: 8
+  rollout_horizon: 0        # Set a future-frame count to enable sliding-window rollout.
+  seed: 2026

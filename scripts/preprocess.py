@@ -32,7 +32,7 @@ def to_rgb_pil(img_obj) -> Image.Image:
 
 @torch.no_grad()
 def main():
-    parser = argparse.ArgumentParser(description="Encode LeRobot dataset with strict episode-level train/val split")
+    parser = argparse.ArgumentParser(description="Encode a LeRobot dataset with independent episode-level splits")
     parser.add_argument("--repo_id", type=str, default="lerobot/pusht_image")
     parser.add_argument("--output_dir", type=str, default="./data/pusht_latents")
     parser.add_argument("--image_size", type=int, default=128)
@@ -40,11 +40,15 @@ def main():
     parser.add_argument("--stride", type=int, default=4)
     parser.add_argument("--max_episodes", type=int, default=200)
     parser.add_argument("--val_ratio", type=float, default=0.1)
+    parser.add_argument("--test_ratio", type=float, default=0, help="Reserve an independent test split when positive.")
+    parser.add_argument("--save_episodes", action="store_true", help="Save complete validation and test episodes.")
     parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
 
     if not 0 < args.val_ratio < 1:
         parser.error("--val_ratio must be strictly between 0 and 1.")
+    if not 0 <= args.test_ratio < 1 - args.val_ratio:
+        parser.error("--test_ratio must be nonnegative, and val and test ratios must sum to less than 1.")
     for name in ("image_size", "window_len", "stride", "max_episodes", "batch_size"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name} must be positive.")
@@ -65,20 +69,27 @@ def main():
             episodes[ep_idx].append(row)
 
     ep_ids = sorted(ep_idx for ep_idx, rows in episodes.items() if len(rows) >= args.window_len)
-    if len(ep_ids) < 2:
+    num_splits = 3 if args.test_ratio > 0 else 2
+    if len(ep_ids) < num_splits:
         raise ValueError(
-            f"Need at least two episodes with {args.window_len} frames for separate train and val splits. "
+            f"Need at least {num_splits} episodes with {args.window_len} frames for independent splits. "
             f"Found {len(ep_ids)} in {args.repo_id}."
         )
 
     num_val = max(1, int(len(ep_ids) * args.val_ratio))
-    train_ep_ids = ep_ids[:-num_val]
-    val_ep_ids = ep_ids[-num_val:]
+    num_test = max(1, int(len(ep_ids) * args.test_ratio)) if args.test_ratio > 0 else 0
+    val_end = len(ep_ids) - num_test
+    train_end = val_end - num_val
+    if train_end < 1:
+        raise ValueError("The requested validation and test splits leave no training episodes.")
+    splits = {"train": ep_ids[:train_end], "val": ep_ids[train_end:val_end]}
+    if num_test:
+        splits["test"] = ep_ids[val_end:]
 
-    print(f"[2/4] Episode split: {len(train_ep_ids)} train episodes | {len(val_ep_ids)} val episodes")
+    print("[2/4] Episode split: " + " | ".join(f"{len(ids)} {name} episodes" for name, ids in splits.items()))
 
     train_actions = torch.tensor(
-        [row["action"] for ep in train_ep_ids for row in episodes[ep]], dtype=torch.float32
+        [row["action"] for ep in splits["train"] for row in episodes[ep]], dtype=torch.float32
     )
     act_min = train_actions.min(dim=0).values
     act_max = train_actions.max(dim=0).values
@@ -99,11 +110,17 @@ def main():
         raise KeyError(f"No image column found in dataset. Available keys: {list(sample_row.keys())}")
     img_key = img_keys[0]
 
-    def encode_split(split_dir: Path, target_eps: list[int]) -> int:
+    def encode_split(split_dir: Path, target_eps: list[int], episode_dir: Path | None = None) -> int:
         split_dir.mkdir()
+        if episode_dir is not None:
+            episode_dir.mkdir(parents=True)
         clip_idx = 0
         for ep_idx in target_eps:
             rows = sorted(episodes[ep_idx], key=lambda r: int(r["frame_index"]))
+            if episode_dir is not None:
+                frame_indices = [int(row["frame_index"]) for row in rows]
+                if frame_indices != list(range(frame_indices[0], frame_indices[0] + len(rows))):
+                    raise ValueError(f"Episode {ep_idx} has missing or duplicate frames and cannot be used for rollout.")
 
             ep_actions = torch.tensor([r["action"] for r in rows], dtype=torch.float32)
             ep_actions = 2.0 * (ep_actions - act_min) / act_scale - 1.0
@@ -114,6 +131,17 @@ def main():
                 lat = vae.encode(imgs.to(rt.device)).latent_dist.mean * scaling
                 ep_latents.append(lat.cpu().to(torch.float16))
             ep_latents = torch.cat(ep_latents, dim=0)
+
+            if episode_dir is not None:
+                torch.save(
+                    {
+                        "latent": ep_latents.permute(1, 0, 2, 3).contiguous(),
+                        "action": ep_actions.contiguous(),
+                        "episode_index": ep_idx,
+                        "frame_index": torch.tensor(frame_indices, dtype=torch.long),
+                    },
+                    episode_dir / f"episode_{ep_idx:06d}.pt",
+                )
 
             for s in range(0, len(rows) - args.window_len + 1, args.stride):
                 e = s + args.window_len
@@ -128,17 +156,20 @@ def main():
                 clip_idx += 1
         return clip_idx
 
-    print("[4/4] Encoding and slicing train/val splits...")
+    print("[4/4] Encoding and slicing episodes...")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    # Publish both splits together so interrupted runs leave no partial output cache.
+    # Publish all splits together so interrupted runs leave no partial output cache.
     with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}-", dir=out_dir.parent) as staging:
         cache_dir = Path(staging) / "cache"
         cache_dir.mkdir()
         torch.save({"min": act_min, "max": act_max, "scale": act_scale}, cache_dir / "action_stats.pt")
-        n_train_clips = encode_split(cache_dir / "train", train_ep_ids)
-        n_val_clips = encode_split(cache_dir / "val", val_ep_ids)
+        clip_counts = {}
+        for name, ids in splits.items():
+            episode_dir = cache_dir / "episodes" / name if args.save_episodes and name != "train" else None
+            clip_counts[name] = encode_split(cache_dir / name, ids, episode_dir)
         cache_dir.rename(out_dir)
-    print(f"[Done] Saved {n_train_clips} train clips and {n_val_clips} val clips to {out_dir}")
+    counts = " | ".join(f"{count} {name} clips" for name, count in clip_counts.items())
+    print(f"[Done] Saved {counts} to {out_dir}")
 
 
 if __name__ == "__main__":

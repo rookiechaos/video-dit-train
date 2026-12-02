@@ -2,7 +2,7 @@
 
 CausalVideoDiT trains an action-conditioned video Diffusion Transformer in latent space. It combines frame-wise noise levels from Diffusion Forcing with a rectified flow objective, so the model can learn from clips whose frames have different amounts of noise. The same training entry point supports Apple Silicon with MPS and NVIDIA GPUs with CUDA, including DDP and FSDP.
 
-The repository covers offline latent encoding, training, optional teacher-student distillation, validation, checkpointing, and metrics. Video sampling, latent decoding, and autoregressive rollouts are outside its current scope.
+The repository covers offline latent encoding, training, optional teacher-student distillation, validation, replayable forecast and rollout benchmarks, checkpointing, and metrics.
 
 ## Quickstart on Apple Silicon
 
@@ -164,11 +164,77 @@ Use a checkpoint written by this repository. The loader reads the teacher archit
 
 Both models see the same noisy latents, noise levels, and actions. They share the student's per-clip action dropout decisions and use their own learned null actions on dropped clips. With `weight` $w$, the logged training loss is $(1-w)$ times the original flow-matching MSE plus $w$ times the teacher-student velocity MSE, both evaluated in FP32. Use a weight between `0` and `1`. A weight of `0` skips loading the teacher, and a weight of `1` uses the teacher target alone. Validation reports the original flow-matching loss.
 
+## Optional latent forecast benchmark
+
+Set `benchmark.enabled` to `true` to evaluate the trainable model weights every `benchmark.every` training steps and at the final step. For a local experiment, copy `configs/mps_local.yaml` to `configs/mps_benchmark.yaml`, enable the benchmark in the copy, and set `train.output_dir` to `runs/mps_benchmark`.
+
+```bash
+python train.py --config configs/mps_benchmark.yaml
+```
+
+The benchmark seed fixes the development subset, action pairings, and per-case noise. Each forecast holds `context_frames` of clean latents fixed at `t=0` and generates a block of `prediction_frames` from Gaussian noise. The model integrates its predicted velocity from `t=1` to `t=0` in `sampling_steps` Euler steps. A second forecast uses the same context, context actions, and initial noise, with future actions taken from another selected case. The benchmark scores the resulting latent blocks against the original held-out future frames.
+
+The benchmark takes up to `num_samples` held-out cases and requires at least two. Set `context_frames + prediction_frames` to at most `model.num_frames`. Use `benchmark.batch_size` to control forecast memory use. It defaults to the smaller of `train.batch_size` and `2`.
+
+Compare runs with the same validation cache, latent scaling, action normalization, input shape, seed, and forecast settings. On the synthetic dataset, frame `t` is rendered before action `t` is applied, so use a multi-frame forecast to see action effects after the first predicted frame.
+
+| Key in `metrics.jsonl` | Measurement |
+| --- | --- |
+| `benchmark_samples` | Number of held-out cases evaluated |
+| `benchmark_latent_mse` | Forecast MSE with recorded actions |
+| `benchmark_mismatched_action_mse` | Forecast MSE with mismatched future actions |
+| `benchmark_action_gap` | Mismatched-action MSE minus recorded-action MSE. A positive gap means recorded actions yielded closer forecasts of the held-out targets |
+| `benchmark_changed_action_pairs` | Number of forecasts whose paired future action sequence differs from the recorded sequence |
+| `benchmark_latent_mse_h{n}` | Recorded-action MSE for frame `n` of the forecast, starting at `1` |
+
+### Replay a checkpoint benchmark
+
+Each benchmark step saves its checkpoint and a report beside it, such as `ckpt_000100.benchmark.json`, even when that step falls outside `train.save_every`. The checkpoint carries the replay protocol, and the report contains the aggregate metrics and individual case results. To rerun the same protocol and verify both levels of results, run the evaluator from the repository root.
+
+```bash
+python scripts/eval_benchmark.py \
+  --checkpoint runs/mps_benchmark/ckpt_000100.pt \
+  --check \
+  --output runs/mps_benchmark/replay_000100.json
+```
+
+Without `--output`, the evaluator prints JSON to standard output. Use `--data-dir` if the cache has moved. Keep the cache contents and the execution backend consistent when checking replay. For a distributed run, launch the evaluator with `torchrun` and the original rank count to use the checkpoint's distributed strategy. `--atol` and `--rtol` control numerical comparison. Without `--check`, `--weights ema` evaluates the checkpoint's EMA weights separately. When resuming training with the benchmark enabled, the checkpoint's protocol stays fixed and `benchmark.every` controls the new cadence.
+
+### Evaluate beyond one model window
+
+Set `benchmark.rollout_horizon` to the number of future frames in the rollout. A zero value uses the single-block benchmark. A positive horizon must be at least `prediction_frames` and can be longer than `model.num_frames`. The model sees `context_frames` of history and generates up to `prediction_frames` new frames at each step. The benchmark pairs a rollout that feeds generated frames back as context with a control that refreshes context from the recorded trajectory. Both use the recorded action sequence and paired noise.
+
+For a synthetic experiment, keep `data.data_dir` empty and set `rollout_horizon: 32`. The synthetic benchmark provides the longer trajectories automatically. For a PushT rollout, preprocess a new cache with full held-out episodes and a separate test split.
+
+```bash
+python scripts/preprocess.py \
+  --repo_id lerobot/pusht_image \
+  --output_dir data/pusht_rollout \
+  --save_episodes \
+  --val_ratio 0.15 \
+  --test_ratio 0.15
+```
+
+Set `data.data_dir` to `data/pusht_rollout` in the training config. The cache stores full trajectories under `episodes/val/` and `episodes/test/` alongside the usual clip folders. Each evaluated split needs at least two episodes with `context_frames + rollout_horizon` frames. The reports include `benchmark_rollout_generated_mse`, `benchmark_rollout_real_mse`, and the corresponding per-frame errors.
+
+### Select a checkpoint on the development split
+
+`best_benchmark.json` points to the checkpoint with the lowest development MSE. Selection uses `benchmark_rollout_generated_mse` when rollout is enabled and `benchmark_latent_mse` for single-block evaluation. For a final comparison, pass the selected checkpoint to the evaluator with `--split test` and save a separate report.
+
+```bash
+python scripts/eval_benchmark.py \
+  --checkpoint runs/mps_benchmark/ckpt_000100.pt \
+  --split test \
+  --output runs/mps_benchmark/test.json
+```
+
+Substitute the checkpoint named in `best_benchmark.json`. The test split uses independently held-out episodes and stays outside checkpoint selection. Compare the development and test rollout curves across runs before using benchmark results to design a curriculum experiment.
+
 ## Validation, checkpoints, and metrics
 
 Validation uses fixed noise seeds per rank and averages the flow-matching loss over evaluated clips. Set `train.val_batches` to a positive limit on the number of batches each rank evaluates. Distributed validation combines the loss totals and valid clip counts across ranks, excluding samples added by sampler padding. Single-device and DDP runs evaluate the trainable and EMA weights on the same noise draws. FSDP stores EMA weights on rank 0's CPU and evaluates the trainable weights. The trainer writes `val_ema_loss` when it evaluates the EMA weights. With distributed training, `train_loss` is rank 0's training loss.
 
-The trainer saves `ckpt_<step>.pt` under `train.output_dir` at `train.save_every` and at the final step. Checkpoints include model and EMA weights, optimizer and learning-rate scheduler states, the scaler state, the step, and the run configuration.
+The trainer saves `ckpt_<step>.pt` under `train.output_dir` at `train.save_every`, benchmark steps, and the final step. Checkpoints include model and EMA weights, optimizer and learning-rate scheduler states, the scaler state, the step, and the run configuration. Benchmark-enabled runs also save the evaluation protocol and checkpoint-selection state.
 
 ```bash
 python train.py --config configs/mps_local.yaml \
@@ -203,9 +269,10 @@ The plotter writes `convergence_and_vspeed.png` and `summary.md`. It shows the l
 | [`configs/`](configs/) | Local MPS and CUDA cluster examples |
 | [`src/model.py`](src/model.py) | Causal video DiT and its conditioning layers |
 | [`src/data.py`](src/data.py) | Cached or synthetic clips and data loaders |
+| [`src/benchmark.py`](src/benchmark.py) | Replayable latent forecasts, paired action comparisons, and sliding-window rollouts |
 | [`src/runtime.py`](src/runtime.py) | Device selection, autocast precision, and distributed wrappers |
 | [`src/checkpoint.py`](src/checkpoint.py), [`src/ema.py`](src/ema.py), [`src/logger.py`](src/logger.py) | Checkpoint state, EMA weights, and JSONL metrics |
-| [`scripts/`](scripts/) | Offline preprocessing, metric plots, and a Slurm launch template |
+| [`scripts/`](scripts/) | Offline preprocessing, checkpoint evaluation, metric plots, and a Slurm launch template |
 
 ## References
 

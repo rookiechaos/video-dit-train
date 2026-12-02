@@ -8,9 +8,13 @@ from src.runtime import RuntimeContext
 
 class CachedVideoActionDataset(Dataset):
     """Loads cached {'latent': (C,T,H,W), 'action': (T,A)} clips; falls back to synthetic physics when data_dir is empty."""
-    def __init__(self, data_dir: str, split: str, num_samples: int, m_cfg: DiTConfig):
+    def __init__(
+        self, data_dir: str, split: str, num_samples: int, m_cfg: DiTConfig,
+        *, synthetic_frames: int | None = None,
+    ):
         self.split = split
         self.m_cfg = m_cfg
+        self.synthetic_frames = synthetic_frames if synthetic_frames is not None else m_cfg.num_frames
         self.files = []
 
         if data_dir:
@@ -19,7 +23,7 @@ class CachedVideoActionDataset(Dataset):
             if not self.files:
                 raise FileNotFoundError(
                     f"No clip_*.pt files found in {split_dir}. "
-                    "Cached data requires separate nonempty train and val directories. "
+                    f"Populate the {split} split in the cache. "
                     'Run scripts/preprocess.py first or set data_dir: "" for synthetic smoke testing.'
                 )
 
@@ -27,6 +31,11 @@ class CachedVideoActionDataset(Dataset):
 
     def __len__(self) -> int:
         return self.num_samples
+
+    def case_id(self, idx: int) -> str:
+        if self.files:
+            return f"{self.split}/{self.files[idx].name}"
+        return f"synthetic/{self.split}/{idx}"
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         T = self.m_cfg.num_frames
@@ -41,15 +50,21 @@ class CachedVideoActionDataset(Dataset):
                 )
             return {"latent": lat[:, :T], "action": act[:T]}
 
-        seed_offset = 1000 if self.split == "train" else 100000
-        g = torch.Generator().manual_seed(idx + seed_offset)
-        actions = torch.randn(T, self.m_cfg.action_dim, generator=g).clamp(-1.0, 1.0)
+        seed = -idx - 1 if self.split == "test" else idx + (1000 if self.split == "train" else 100000)
+        g = torch.Generator().manual_seed(seed)
+        # Fixed-size draws preserve the original clip prefix when a rollout extends it.
+        action_shape = (T, self.m_cfg.action_dim)
+        actions = torch.randn(action_shape, generator=g)
+        if self.synthetic_frames > T:
+            continuation = [torch.randn(action_shape, generator=g) for _ in range(T, self.synthetic_frames, T)]
+            actions = torch.cat([actions, *continuation])
+        actions = actions[:self.synthetic_frames].clamp_(-1.0, 1.0)
         H = W = self.m_cfg.spatial_size
         yy, xx = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing="ij")
 
         px, py = torch.zeros(1), torch.zeros(1)
         frames = []
-        for t in range(T):
+        for t in range(self.synthetic_frames):
             blob = torch.exp(-((xx - px) ** 2 + (yy - py) ** 2) / 0.08)
             frames.append(blob.unsqueeze(0).repeat(self.m_cfg.in_channels, 1, 1))
             px = (px + 0.12 * actions[t, 0]).clamp(-0.75, 0.75)
@@ -57,6 +72,72 @@ class CachedVideoActionDataset(Dataset):
                 py = (py + 0.12 * actions[t, 1]).clamp(-0.75, 0.75)
 
         return {"latent": torch.stack(frames, dim=1), "action": actions}
+
+
+class CachedEpisodeDataset(Dataset):
+    """Loads equal-length prefixes of held-out episodes for rollout evaluation."""
+
+    def __init__(self, data_dir: str, split: str, frames: int, model_cfg: DiTConfig):
+        self.split = split
+        self.frames = frames
+        episode_dir = Path(data_dir) / "episodes" / split
+        paths = sorted(path for path in episode_dir.glob("episode_*.pt") if path.is_file())
+        if not paths:
+            raise FileNotFoundError(
+                f"No cached {split} episodes in {episode_dir}. Re-run scripts/preprocess.py with --save_episodes."
+            )
+
+        self.files = []
+        for path in paths:
+            item = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            if not isinstance(item, dict):
+                raise ValueError(f"Cached episode {path} must contain a dictionary of episode tensors.")
+            latent, action = item.get("latent"), item.get("action")
+            size = model_cfg.spatial_size
+            if (
+                not isinstance(latent, torch.Tensor)
+                or latent.ndim != 4
+                or latent.shape[0] != model_cfg.in_channels
+                or latent.shape[2:] != (size, size)
+                or not isinstance(action, torch.Tensor)
+                or action.shape != (latent.shape[1], model_cfg.action_dim)
+            ):
+                raise ValueError(f"Cached episode {path} has latent or action shapes incompatible with the model.")
+            if latent.shape[1] >= frames:
+                self.files.append(path)
+
+        if not self.files:
+            raise ValueError(f"No {split} episodes in {episode_dir} contain the {frames} required rollout frames.")
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def case_id(self, idx: int) -> str:
+        return f"episodes/{self.split}/{self.files[idx].name}"
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        item = torch.load(self.files[idx], map_location="cpu", weights_only=True, mmap=True)
+        return {"latent": item["latent"][:, :self.frames].float(), "action": item["action"][:self.frames].float()}
+
+
+def build_benchmark_dataset(
+    cfg: dict, model_cfg: DiTConfig, split: str, rollout_horizon: int, context_frames: int,
+) -> CachedVideoActionDataset | CachedEpisodeDataset:
+    if split not in ("val", "test"):
+        raise ValueError("Benchmark data must use the val or test split.")
+    if type(rollout_horizon) is not int or rollout_horizon < 0:
+        raise ValueError("benchmark.rollout_horizon must be a nonnegative integer.")
+    if type(context_frames) is not int or context_frames < 1:
+        raise ValueError("benchmark.context_frames must be a positive integer.")
+
+    data_dir = cfg["data"].get("data_dir", "")
+    frames = context_frames + rollout_horizon
+    if data_dir and rollout_horizon:
+        return CachedEpisodeDataset(data_dir, split, frames, model_cfg)
+    return CachedVideoActionDataset(
+        data_dir, split, 32, model_cfg,
+        synthetic_frames=frames if rollout_horizon else None,
+    )
 
 
 def build_dataloader(

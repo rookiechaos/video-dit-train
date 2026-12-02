@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import math
+import os
 import time
 from itertools import islice
 from pathlib import Path
@@ -9,8 +10,10 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from src.checkpoint import load_checkpoint, save_checkpoint
-from src.data import build_dataloader
+from src.benchmark import build_quality_benchmark
+from src.benchmark_results import benchmark_record, write_json
+from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
+from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import VelocityDistillation, load_velocity_distillation
 from src.ema import EMAModel
 from src.logger import MetricLogger
@@ -228,10 +231,34 @@ def main():
     )
 
     start_step = 0
+    resumed_benchmark = {}
     if args.resume:
-        start_step = load_checkpoint(args.resume, model, ema, optimizer, scheduler, rt)
+        checkpoint = read_checkpoint(args.resume)
+        start_step = restore_checkpoint(checkpoint, model, ema, optimizer, scheduler, rt)
+        resumed_benchmark = checkpoint.get("benchmark") or {}
+        del checkpoint
         if rt.is_main:
             print(f"[Resume] Restored model, EMA & optimizer at step {start_step}")
+
+    benchmark_config = cfg.get("benchmark")
+    benchmark_data = val_loader.dataset
+    replay_protocol = None
+    if isinstance(benchmark_config, dict) and benchmark_config.get("enabled") is True:
+        replay_protocol = resumed_benchmark.get("protocol")
+        options = replay_protocol if replay_protocol is not None else benchmark_config
+        benchmark_data = build_benchmark_dataset(
+            cfg, m_cfg, "val", options.get("rollout_horizon", 0), options.get("context_frames", 4)
+        )
+    benchmark = build_quality_benchmark(
+        benchmark_config, benchmark_data, m_cfg, train_loader.batch_size, protocol=replay_protocol
+    )
+    benchmark_protocol = benchmark.protocol if benchmark is not None else None
+    best_benchmark = None
+    if benchmark is not None and replay_protocol is not None and resumed_benchmark.get("best"):
+        previous_best = resumed_benchmark["best"]
+        best_path = Path(args.resume).parent / previous_best["checkpoint"]
+        if best_path.is_file():
+            best_benchmark = {**previous_best, "checkpoint": os.path.relpath(best_path, out_dir)}
 
     max_steps = int(t_cfg["max_steps"])
     grad_accum = int(t_cfg.get("grad_accum", 1))
@@ -312,6 +339,11 @@ def main():
             if val_ema_loss is not None:
                 metrics["val_ema_loss"] = round(val_ema_loss, 6)
 
+        benchmark_result = None
+        if benchmark is not None and (step % benchmark.every == 0 or step == max_steps):
+            benchmark_result = benchmark.evaluate_cases(model, rt)
+            metrics.update(benchmark_result.metrics)
+
         if metrics:
             logger.log(step, metrics)
             if rt.is_main:
@@ -329,14 +361,41 @@ def main():
                     msg += f" | val={metrics['val_loss']:.4f}"
                 if "val_ema_loss" in metrics:
                     msg += f" (ema={metrics['val_ema_loss']:.4f})"
+                if "benchmark_latent_mse" in metrics:
+                    msg += (
+                        f" | benchmark mse={metrics['benchmark_latent_mse']:.4f}"
+                        f" | action gap={metrics['benchmark_action_gap']:+.4f}"
+                    )
                 print(msg)
 
-        if step % save_every == 0 or step == max_steps:
+        if benchmark_result is not None or step % save_every == 0 or step == max_steps:
             checkpoint_path = out_dir / f"ckpt_{step:06d}.pt"
             if distillation is not None and checkpoint_path.resolve() == distillation.checkpoint:
                 raise ValueError("Student checkpoint would overwrite the teacher. Choose a different train.output_dir.")
-            save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg)
+
+            if benchmark_result is not None:
+                metric = "benchmark_rollout_generated_mse" if benchmark_protocol["rollout_horizon"] else "benchmark_latent_mse"
+                score = benchmark_result.metrics[metric]
+                if math.isfinite(score) and (best_benchmark is None or score < best_benchmark["value"]):
+                    best_benchmark = {
+                        "checkpoint": checkpoint_path.name,
+                        "step": step,
+                        "split": "val",
+                        "metric": metric,
+                        "value": score,
+                    }
+            benchmark_state = None
+            if benchmark_protocol is not None:
+                benchmark_state = {"protocol": benchmark_protocol, "best": best_benchmark}
+            save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg, benchmark=benchmark_state)
             if rt.is_main:
+                if benchmark_result is not None:
+                    write_json(
+                        checkpoint_path.with_suffix(".benchmark.json"),
+                        benchmark_record(checkpoint_path, step, benchmark, benchmark_result, rt),
+                    )
+                if benchmark_protocol is not None:
+                    write_json(out_dir / "best_benchmark.json", best_benchmark)
                 print(f"[Checkpoint] Saved step {step} -> {checkpoint_path}")
 
     logger.close()
