@@ -198,10 +198,11 @@ class QualityBenchmark:
 
     def _evaluate(self, forecast: Forecast, rt: RuntimeContext) -> BenchmarkResult:
         num_clips = len(self.clip_indices)
-        local_count = len(range(rt.rank, num_clips, rt.world_size))
-        total_with_padding = ((num_clips + rt.world_size - 1) // rt.world_size) * rt.world_size
-        # Equal case counts keep wrapped models' forward collectives in sync across ranks.
-        positions = range(rt.rank, total_with_padding, rt.world_size)
+        data_rank, data_size = rt.data_rank, rt.data_world_size
+        local_count = len(range(data_rank, num_clips, data_size))
+        total_with_padding = ((num_clips + data_size - 1) // data_size) * data_size
+        # Equal case counts keep all forward collectives aligned. Sequence peers evaluate the same cases.
+        positions = range(data_rank, total_with_padding, data_size)
         context_end = self.context_frames
         block_end = context_end + self.prediction_frames
         clip_end = context_end + max(self.prediction_frames, self.rollout_horizon)
@@ -241,14 +242,14 @@ class QualityBenchmark:
                 rollout_errors = [_frame_mse(generated_history, target), _frame_mse(true_history, target)]
 
             valid = min(len(indices), max(0, local_count - start))
-            if valid == 0:
+            if valid == 0 or rt.sequence_rank != 0:
                 continue
             initial_target = target[:, :, :self.prediction_frames]
             changed = (block_actions[:, context_end:] != control_future_actions).flatten(1).any(1, keepdim=True)
             rows = torch.cat((changed, _frame_mse(prediction, initial_target), _frame_mse(control, initial_target),
                               *rollout_errors), dim=1)
-            first_row = rt.rank + start * rt.world_size
-            case_stats[first_row : first_row + valid * rt.world_size : rt.world_size] = rows[:valid]
+            first_row = data_rank + start * data_size
+            case_stats[first_row : first_row + valid * data_size : data_size] = rows[:valid]
 
         if rt.is_dist:
             dist.all_reduce(case_stats, op=dist.ReduceOp.SUM)

@@ -20,10 +20,25 @@ class RuntimeContext:
     rank: int
     local_rank: int
     world_size: int
+    sequence_parallel: str = "none"
+    sequence_parallel_size: int = 1
+    sequence_group: dist.ProcessGroup | None = None
 
     @property
     def is_main(self) -> bool:
         return self.rank == 0
+
+    @property
+    def sequence_rank(self) -> int:
+        return self.rank % self.sequence_parallel_size
+
+    @property
+    def data_rank(self) -> int:
+        return self.rank // self.sequence_parallel_size
+
+    @property
+    def data_world_size(self) -> int:
+        return self.world_size // self.sequence_parallel_size
 
 
 class NoOpScaler:
@@ -50,7 +65,14 @@ class NoOpScaler:
         pass
 
 
-def setup_runtime(prefer_fp16: bool = False, dist_strategy: str = "ddp", seed: int = 42) -> RuntimeContext:
+def setup_runtime(
+    prefer_fp16: bool = False,
+    dist_strategy: str = "ddp",
+    seed: int = 42,
+    *,
+    sequence_parallel: str = "none",
+    sequence_parallel_size: int = 1,
+) -> RuntimeContext:
     if torch.cuda.is_available():
         device_type = "cuda"
     elif torch.backends.mps.is_available():
@@ -60,18 +82,40 @@ def setup_runtime(prefer_fp16: bool = False, dist_strategy: str = "ddp", seed: i
 
     launched = "RANK" in os.environ
     world_size = int(os.environ.get("WORLD_SIZE", "1")) if launched else 1
-    if world_size > 1 and device_type != "cuda":
-        raise ValueError("Multi-process torchrun requires CUDA.")
+    if sequence_parallel not in ("none", "ring", "ulysses"):
+        raise ValueError("train.sequence_parallel must be 'none', 'ring', or 'ulysses'.")
+    if type(sequence_parallel_size) is not int or sequence_parallel_size < 1:
+        raise ValueError("train.sequence_parallel_size must be a positive integer.")
+    if (sequence_parallel == "none") != (sequence_parallel_size == 1):
+        raise ValueError("Ring and Ulysses require sequence_parallel_size >= 2. Use size 1 with 'none'.")
+    if world_size % sequence_parallel_size:
+        raise ValueError("The torchrun world size must be divisible by train.sequence_parallel_size.")
     if world_size > 1 and dist_strategy not in ("ddp", "fsdp"):
         raise ValueError("Multi-process torchrun requires train.dist_strategy to be 'ddp' or 'fsdp'.")
+    if world_size > 1 and device_type != "cuda":
+        if dist_strategy != "ddp":
+            raise ValueError("FSDP requires CUDA. Use DDP to run multiple CPU processes with Gloo.")
+        device_type = "cpu"
 
-    is_dist = launched and device_type == "cuda" and dist_strategy != "none"
+    is_dist = launched and (device_type == "cuda" or world_size > 1) and dist_strategy != "none"
+    sequence_group = None
     if is_dist:
-        dist.init_process_group(backend="nccl")
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ["LOCAL_RANK"])
-        torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
+        if device_type == "cuda":
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+        else:
+            device = torch.device("cpu")
+        dist.init_process_group(backend="nccl" if device_type == "cuda" else "gloo")
+        if sequence_parallel_size == world_size and sequence_parallel_size > 1:
+            sequence_group = dist.group.WORLD
+        elif sequence_parallel_size > 1:
+            for first in range(0, world_size, sequence_parallel_size):
+                ranks = list(range(first, first + sequence_parallel_size))
+                group = dist.new_group(ranks)
+                if rank in ranks:
+                    sequence_group = group
     else:
         rank, local_rank, world_size = 0, 0, 1
         device = torch.device(device_type)
@@ -89,7 +133,8 @@ def setup_runtime(prefer_fp16: bool = False, dist_strategy: str = "ddp", seed: i
         dtype = torch.bfloat16 if device_type in ("cuda", "mps") else torch.float32
         scaler = NoOpScaler()
 
-    full_seed = seed + rank
+    # Each sequence group processes shards of the same examples and noise.
+    full_seed = seed + rank // sequence_parallel_size
     random.seed(full_seed)
     np.random.seed(full_seed)
     torch.manual_seed(full_seed)
@@ -106,6 +151,9 @@ def setup_runtime(prefer_fp16: bool = False, dist_strategy: str = "ddp", seed: i
         rank=rank,
         local_rank=local_rank,
         world_size=world_size,
+        sequence_parallel=sequence_parallel,
+        sequence_parallel_size=sequence_parallel_size,
+        sequence_group=sequence_group,
     )
 
 
@@ -128,6 +176,8 @@ def wrap_model(model: torch.nn.Module, rt: RuntimeContext, block_cls: type) -> t
         return model
 
     if rt.dist_strategy == "ddp":
+        if rt.device_type == "cpu":
+            return DDP(model)
         return DDP(model, device_ids=[rt.local_rank], output_device=rt.local_rank)
 
     if rt.dist_strategy == "fsdp":

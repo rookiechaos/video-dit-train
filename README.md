@@ -4,7 +4,7 @@ Train and evaluate an action-conditioned video Diffusion Transformer in latent s
 
 The evaluation tools forecast held-out latent frames, test action conditioning, and measure drift across rollout windows. A saved benchmark protocol lets you replay a checkpoint or compare different samplers on the same cases and noise.
 
-[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training)
+[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention)
 
 ## Quickstart on Apple Silicon
 
@@ -276,7 +276,7 @@ mkdir -p logs
 sbatch scripts/slurm_v100.sh
 ```
 
-Multi-process training uses CUDA and NCCL. Set `train.dist_strategy` to `ddp` or `fsdp`. The V100 preset uses FP16, activation checkpointing, and FSDP under `torchrun`. Adjust the Slurm partition, GPU request, and environment for your cluster. The launcher starts one worker for each GPU visible to the training process. Effective batch size is `train.batch_size × train.grad_accum × world_size`. The sample presets target different workloads.
+Multi-GPU training uses CUDA and NCCL. Set `train.dist_strategy` to `ddp` or `fsdp`. The V100 preset uses FP16, activation checkpointing, and FSDP under `torchrun`. Adjust the Slurm partition, GPU request, and environment for your cluster. The launcher starts one worker for each GPU visible to the training process. The sample presets target different workloads.
 
 | Default | MPS local | V100 cluster |
 | --- | ---: | ---: |
@@ -286,6 +286,28 @@ Multi-process training uses CUDA and NCCL. Set `train.dist_strategy` to `ddp` or
 | Microbatch / accumulation | 4 / 2 | 8 / 2 |
 | Training steps | 200 | 20,000 |
 | Default data | Synthetic | Cached latents |
+
+### Sequence-parallel temporal attention
+
+Copy `configs/v100_cluster.yaml` to `configs/v100_sequence.yaml`, choose a fresh `train.output_dir`, and set these keys inside the existing `train` mapping.
+
+```yaml
+train:
+  sequence_parallel: ulysses
+  sequence_parallel_size: 2
+```
+
+Change `ulysses` to `ring` to use Ring Attention. The default `none` with size `1` uses dense SDPA. With four workers and group size `2`, there are two data-parallel replicas. The group size must divide the world size, and Ulysses also requires it to divide `model.num_heads`. The YAML scaling command preserves this divisibility. The effective batch size is `train.batch_size × train.grad_accum × (world_size / sequence_parallel_size)`.
+
+```bash
+torchrun --standalone --nproc-per-node=4 train.py --config configs/v100_sequence.yaml
+```
+
+Each group shards frame activations and computes spatial attention locally. Ring passes key/value blocks around the group and accumulates causal attention with online softmax. Ulysses exchanges time shards for head shards, runs causal SDPA, and exchanges the outputs back. Tail padding handles short or uneven forecast windows. The input latents, loss targets, and gathered predictions are replicated inside the sequence group. Frozen distillation teachers use dense attention. [Ring Attention](https://arxiv.org/abs/2310.01889) · [DeepSpeed Ulysses](https://arxiv.org/abs/2309.14509)
+
+For a local correctness check, apply the same settings to a copy of the synthetic config and set `train.dist_strategy: ddp`. On hosts without CUDA, multi-process DDP uses CPU Gloo. The Ring implementation uses blocking peer exchanges and PyTorch block operations. Local tests cover numerical parity, while GPU throughput depends on the hardware and group size.
+
+Benchmark reports record the backend and group size. Launch `scripts/eval_benchmark.py --check` with the saved backend and the same process count for numerical replay. For a single-device evaluation, pass `--sequence-parallel none` to use dense SDPA with the same model weights. Use `--sequence-parallel` and `--sequence-parallel-size` to compare backends on a shared benchmark protocol.
 
 ## Checkpoints, validation, and logs
 
@@ -316,6 +338,7 @@ The plotter writes `convergence_and_vspeed.png` and `summary.md`. It summarizes 
 | `train.py` | Training loop, objectives, validation, and checkpoint selection |
 | `configs/` | Local MPS and V100 examples |
 | `src/model.py` | Causal DiT, time embedding, and action conditioning |
+| `src/ring_attention.py`, `src/ulysses_attention.py`, `src/sequence_parallel.py` | Causal sequence-parallel attention and output gathering |
 | `src/scaling.py`, `scripts/scale_model.py` | Exact parameter counting and scaled training YAML generation |
 | `src/distillation.py`, `src/guidance.py`, `src/noise.py` | Distillation targets, CFG velocity, and shared Euler noise schedule |
 | `src/data.py`, `scripts/preprocess.py` | Synthetic data, latent-cache loading, and episode encoding |

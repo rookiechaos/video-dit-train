@@ -24,13 +24,15 @@ def main() -> None:
         if not isinstance(config, dict) or any(not isinstance(config.get(key), dict) for key in ("model", "train")):
             raise ValueError("The base YAML must contain model and train mappings.")
         base = DiTConfig.from_mapping(config["model"])
-        if args.run_dir.resolve() == Path(config["train"]["output_dir"]).resolve():
+        train_cfg = config["train"]
+        if args.run_dir.resolve() == Path(train_cfg["output_dir"]).resolve():
             raise ValueError("--run-dir must differ from the base training output directory.")
-        scaled = scale_model_config(base, args.target_params)
+        head_multiple = train_cfg.get("sequence_parallel_size", 1) if train_cfg.get("sequence_parallel") == "ulysses" else 1
+        scaled = scale_model_config(base, args.target_params, head_multiple=head_multiple)
         base_count = count_model_parameters(base)
         scaled_count = count_model_parameters(scaled)
         config["model"].update(hidden_dim=scaled.hidden_dim, depth=scaled.depth, num_heads=scaled.num_heads)
-        config["train"]["output_dir"] = str(args.run_dir)
+        train_cfg["output_dir"] = str(args.run_dir)
 
         # Euler warm starts require the exact teacher parameter shapes.
         disable_warm_start = scaled != base and distilled_sampling_steps(config) is not None

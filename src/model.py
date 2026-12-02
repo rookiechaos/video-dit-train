@@ -4,7 +4,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-from src.runtime import sdpa_attention_context
+from src.ring_attention import ring_attention
+from src.runtime import RuntimeContext, sdpa_attention_context
+from src.sequence_parallel import gather_frames
+from src.ulysses_attention import ulysses_attention
 
 
 @dataclass
@@ -120,14 +123,19 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim)
         self.proj = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
         B, N, D = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         q, k = self.q_norm(q), self.k_norm(k)
 
-        with sdpa_attention_context(x.device.type):
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=self.is_causal)
+        if sequence_parallel is None:
+            with sdpa_attention_context(x.device.type):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=self.is_causal)
+        elif sequence_parallel.sequence_parallel == "ring":
+            out = ring_attention(q, k, v, sequence_parallel.sequence_group)
+        else:
+            out = ulysses_attention(q, k, v, sequence_parallel.sequence_group)
 
         return self.proj(out.transpose(1, 2).reshape(B, N, D))
 
@@ -157,7 +165,7 @@ class CausalVideoDiTBlock(nn.Module):
         nn.init.zeros_(self.adaLN[1].weight)
         nn.init.zeros_(self.adaLN[1].bias)
 
-    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, c: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
         B, T, S, D = x.shape
         mods = self.adaLN(c).unsqueeze(2).chunk(9, dim=-1)
         shift_s, scale_s, gate_s, shift_t, scale_t, gate_t, shift_m, scale_m, gate_m = mods
@@ -166,7 +174,7 @@ class CausalVideoDiTBlock(nn.Module):
         x = x + gate_s * self.attn_s(h).reshape(B, T, S, D)
 
         h = modulate(self.norm_t(x), shift_t, scale_t).permute(0, 2, 1, 3).reshape(B * S, T, D)
-        x = x + gate_t * self.attn_t(h).reshape(B, S, T, D).permute(0, 2, 1, 3)
+        x = x + gate_t * self.attn_t(h, sequence_parallel).reshape(B, S, T, D).permute(0, 2, 1, 3)
 
         h = modulate(self.norm_m(x), shift_m, scale_m)
         x = x + gate_m * self.mlp(h)
@@ -177,6 +185,7 @@ class CausalVideoDiT(nn.Module):
     def __init__(self, cfg: DiTConfig):
         super().__init__()
         self.cfg = cfg
+        self.sequence_parallel: RuntimeContext | None = None
         p = cfg.patch_size
         num_patches = (cfg.spatial_size // p) ** 2
 
@@ -204,6 +213,11 @@ class CausalVideoDiT(nn.Module):
         nn.init.zeros_(self.unpatch.weight)
         nn.init.zeros_(self.unpatch.bias)
 
+    def set_sequence_parallel(self, rt: RuntimeContext) -> None:
+        if rt.sequence_parallel == "ulysses" and self.cfg.num_heads % rt.sequence_parallel_size:
+            raise ValueError("Ulysses requires model.num_heads to be divisible by train.sequence_parallel_size.")
+        self.sequence_parallel = rt if rt.sequence_parallel_size > 1 else None
+
     def forward(
         self,
         x: torch.Tensor,
@@ -219,20 +233,41 @@ class CausalVideoDiT(nn.Module):
         if t.ndim == 1:
             t = t.unsqueeze(1).expand(B, T)
 
+        total_frames = T
+        positions = self.pos_temporal[:, :T]
+        sequence_parallel = self.sequence_parallel
+        if sequence_parallel is not None:
+            size = sequence_parallel.sequence_parallel_size
+            local_length = (T + size - 1) // size
+            start = sequence_parallel.sequence_rank * local_length
+            frames = slice(start, start + local_length)
+            x, t, actions, positions = x[:, :, frames], t.expand(B, T)[:, frames], actions[:, frames], positions[:, frames]
+            padding = local_length - x.shape[2]
+            if padding:
+                # Tail padding cannot affect real queries in causal attention.
+                x = F.pad(x, (0, 0, 0, 0, 0, padding))
+                t = F.pad(t, (0, padding))
+                actions = F.pad(actions, (0, 0, 0, padding))
+                positions = F.pad(positions, (0, 0, 0, 0, 0, padding))
+            T = local_length
+
         x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
         tokens = self.patch_embed(x_2d).flatten(2).transpose(1, 2).reshape(B, T, gh * gw, -1)
-        tokens = tokens + self.pos_spatial + self.pos_temporal[:, :T]
+        tokens = tokens + self.pos_spatial + positions
 
         c = self.t_embedder(t) + self.a_embedder(actions, drop_mask=action_drop_mask)
 
         for block in self.blocks:
             if self.cfg.grad_checkpoint and self.training:
-                tokens = checkpoint(block, tokens, c, use_reentrant=False)
+                tokens = checkpoint(block, tokens, c, sequence_parallel, use_reentrant=False)
             else:
-                tokens = block(tokens, c)
+                tokens = block(tokens, c, sequence_parallel)
 
         shift, scale = self.final_adaLN(c).unsqueeze(2).chunk(2, dim=-1)
         tokens = modulate(self.final_norm(tokens), shift, scale)
 
         out = self.unpatch(tokens).reshape(B, T, gh, gw, p, p, C)
-        return out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
+        out = out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
+        if sequence_parallel is not None:
+            out = gather_frames(out, sequence_parallel.sequence_group)[:, :, :total_frames]
+        return out

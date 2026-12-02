@@ -26,6 +26,8 @@ train:
   weight_decay: 0.01
   prefer_fp16: true          # V100 lacks native bf16; enables fp16 + GradScaler/ShardedGradScaler + fp32 RMSNorm
   dist_strategy: "fsdp"      # Options: "ddp" or "fsdp" (auto-wrapped per CausalVideoDiTBlock)
+  sequence_parallel: "none" # Use "ring" or "ulysses" for sharded temporal attention.
+  sequence_parallel_size: 1 # Use a divisor of world size when sequence parallelism is enabled.
   ema_decay: 0.9999
   ema_update_every: 10
   df_ctx_aug_prob: 0.5

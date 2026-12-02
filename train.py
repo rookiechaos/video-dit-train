@@ -113,7 +113,7 @@ def compute_loss(
     t_view = t.view(B, 1, T, 1, 1)
 
     xt = (1.0 - t_view) * x0 + t_view * x1
-    with torch.amp.autocast(device_type=x0.device.type, dtype=dtype):
+    with torch.amp.autocast(device_type=x0.device.type, dtype=dtype, enabled=dtype != torch.float32):
         if distillation is None:
             v_pred = model(xt, t, actions)
         else:
@@ -159,14 +159,14 @@ def evaluate_val_loss(
         raise ValueError("train.val_batches must be at least 1.")
     was_training = model.training
     model.eval()
-    gen = torch.Generator(device="cpu").manual_seed(2026 + rt.rank)
+    gen = torch.Generator(device="cpu").manual_seed(2026 + rt.data_rank)
     evaluate_ema = ema.ema_model is not None and rt.dist_strategy != "fsdp"
 
     total_loss = 0.0
     total_ema_loss = 0.0
     num_samples = 0
     # The unshuffled DistributedSampler appends duplicates to equalize forward counts.
-    local_sample_count = len(range(rt.rank, len(val_loader.dataset), rt.world_size)) if rt.is_dist else None
+    local_sample_count = len(range(rt.data_rank, len(val_loader.dataset), rt.data_world_size)) if rt.is_dist else None
 
     for batch in islice(val_loader, max_batches):
         x0 = batch["latent"].to(rt.device, non_blocking=True)
@@ -192,6 +192,8 @@ def evaluate_val_loss(
 
     if rt.is_dist:
         stats = torch.tensor([total_loss, total_ema_loss, num_samples], device=rt.device, dtype=torch.float64)
+        if rt.sequence_rank:
+            stats.zero_()
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
         total_loss, total_ema_loss, num_samples = stats.tolist()
 
@@ -226,6 +228,8 @@ def main():
         prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
         dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
         seed=seed,
+        sequence_parallel=t_cfg.get("sequence_parallel", "none"),
+        sequence_parallel_size=t_cfg.get("sequence_parallel_size", 1),
     )
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
@@ -262,6 +266,8 @@ def main():
             f"[Init] device={rt.device} | dtype={rt.dtype} | strategy={rt.dist_strategy} "
             f"(world={rt.world_size}) | params={params_m:.2f}M"
         )
+        if rt.sequence_parallel_size > 1:
+            print(f"[Sequence parallel] {rt.sequence_parallel} | group={rt.sequence_parallel_size} | data replicas={rt.data_world_size}")
         if distillation is not None:
             guidance = f" | scale={baked_guidance:g}" if baked_guidance is not None else ""
             step_schedule = ""
@@ -282,6 +288,9 @@ def main():
         update_every=ema_update_every,
     )
 
+    raw_model.set_sequence_parallel(rt)
+    if ema.ema_model is not None and rt.dist_strategy != "fsdp":
+        ema.ema_model.set_sequence_parallel(rt)
     model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -385,7 +394,7 @@ def main():
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     tokens_per_sample = training_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
     local_batch_clips = train_loader.batch_size * grad_accum
-    global_batch_tokens = local_batch_clips * rt.world_size * tokens_per_sample
+    global_batch_tokens = local_batch_clips * rt.data_world_size * tokens_per_sample
 
     model.train()
     for step in range(start_step + 1, max_steps + 1):

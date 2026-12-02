@@ -202,12 +202,14 @@ def build_dataloader(
         num_samples=default_samples,
         m_cfg=m_cfg,
     )
-    sampler = DistributedSampler(ds, shuffle=is_train) if rt.is_dist else None
+    sampler = DistributedSampler(
+        ds, num_replicas=rt.data_world_size, rank=rt.data_rank, shuffle=is_train,
+    ) if rt.is_dist else None
     batch_size = cfg["train"]["batch_size"]
     samples_per_rank = len(sampler) if sampler is not None else len(ds)
     if is_train and samples_per_rank < batch_size:
         raise ValueError(
-            f"Training split has {samples_per_rank} samples per rank, fewer than batch_size={batch_size}. "
+            f"Training split has {samples_per_rank} samples per data replica, fewer than batch_size={batch_size}. "
             "Reduce train.batch_size or add training samples."
         )
     loader = DataLoader(

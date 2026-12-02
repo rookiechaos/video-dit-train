@@ -72,6 +72,8 @@ def main() -> None:
     parser.add_argument("--guidance-mode", choices=("conditional", "cfg", "distilled"))
     parser.add_argument("--guidance-scale", type=float, help="Override the CFG scale for a teacher checkpoint")
     parser.add_argument("--sampling-steps", type=int, help="Override the number of Euler steps per forecast block")
+    parser.add_argument("--sequence-parallel", choices=("none", "ring", "ulysses"), help="Override the checkpoint's temporal attention backend")
+    parser.add_argument("--sequence-parallel-size", type=int, help="Override the checkpoint's sequence group size")
     parser.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
     parser.add_argument("--timing", action="store_true", help="Warm up once, then measure synchronized forecast latency")
     parser.add_argument("--data-dir", help="Location of the latent cache if it moved since training")
@@ -166,13 +168,21 @@ def main() -> None:
         )
         assert benchmark is not None
 
+        train_cfg = cfg["train"]
+        sequence_backend = args.sequence_parallel or train_cfg.get("sequence_parallel", "none")
+        sequence_size = args.sequence_parallel_size
+        if sequence_size is None:
+            sequence_size = 1 if args.sequence_parallel == "none" else train_cfg.get("sequence_parallel_size", 1)
         rt = setup_runtime(
-            prefer_fp16=bool(cfg["train"].get("prefer_fp16", False)),
-            dist_strategy=cfg["train"].get("dist_strategy", "ddp"),
+            prefer_fp16=bool(train_cfg.get("prefer_fp16", False)),
+            dist_strategy=train_cfg.get("dist_strategy", "ddp"),
+            sequence_parallel=sequence_backend,
+            sequence_parallel_size=sequence_size,
         )
         try:
             raw_model = CausalVideoDiT(model_cfg)
             raw_model.load_state_dict(weights)
+            raw_model.set_sequence_parallel(rt)
             model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
             if args.timing:
                 benchmark.evaluate_cases(model, rt)

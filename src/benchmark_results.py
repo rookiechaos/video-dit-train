@@ -48,6 +48,8 @@ def benchmark_record(
             "device_type": rt.device_type,
             "dtype": str(rt.dtype),
             "world_size": rt.world_size,
+            "sequence_parallel": rt.sequence_parallel,
+            "sequence_parallel_size": rt.sequence_parallel_size,
         },
         "metrics": result.metrics,
         "cases": result.cases,

@@ -22,12 +22,14 @@ def count_model_parameters(config: DiTConfig) -> int:
     return fixed + max(0, config.depth) * block
 
 
-def scale_model_config(base: DiTConfig, target_params: int) -> DiTConfig:
+def scale_model_config(base: DiTConfig, target_params: int, *, head_multiple: int = 1) -> DiTConfig:
     """Return a configuration near the target size with the same input and head shapes."""
     if type(target_params) is not int or target_params < 1:
         raise ValueError("target_params must be a positive integer.")
     if min(base.hidden_dim, base.num_heads, base.depth) < 1:
         raise ValueError("The base model must have positive width, depth, and head count.")
+    if type(head_multiple) is not int or head_multiple < 1 or base.num_heads % head_multiple:
+        raise ValueError("head_multiple must be a positive divisor of the base head count.")
 
     base_count = count_model_parameters(base)
     if target_params == base_count:
@@ -46,24 +48,25 @@ def scale_model_config(base: DiTConfig, target_params: int) -> DiTConfig:
         maximum_depth = (2 * proportional_depth + base.num_heads - 1) // base.num_heads
         return minimum_depth, maximum_depth
 
-    fixed, block = counts_at_width(1)
-    minimum = fixed + depth_bounds(1)[0] * block
+    fixed, block = counts_at_width(head_multiple)
+    minimum = fixed + depth_bounds(head_multiple)[0] * block
     if target_params < minimum:
         raise ValueError(f"The smallest model in this scaling family has {minimum:,} parameters.")
 
     # Find the first width whose minimum depth meets the target. Wider models
     # cannot get any closer. The time embedder alone has a width-squared matrix.
-    low, high = 1, isqrt(target_params) // head_dim + 1
+    low, high = 1, isqrt(target_params) // (head_multiple * head_dim) + 1
     while low < high:
-        heads = (low + high) // 2
+        units = (low + high) // 2
+        heads = units * head_multiple
         fixed, block = counts_at_width(heads)
         if fixed + depth_bounds(heads)[0] * block < target_params:
-            low = heads + 1
+            low = units + 1
         else:
-            high = heads
+            high = units
 
     candidates = []
-    for heads in range(1, low + 1):
+    for heads in range(head_multiple, (low + 1) * head_multiple, head_multiple):
         fixed, block = counts_at_width(heads)
         minimum_depth, maximum_depth = depth_bounds(heads)
         lower_depth = (target_params - fixed) // block
