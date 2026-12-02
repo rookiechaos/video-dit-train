@@ -4,7 +4,7 @@ Train and evaluate an action-conditioned video Diffusion Transformer in latent s
 
 The evaluation tools forecast held-out latent frames, test action conditioning, and measure drift across rollout windows. A saved benchmark protocol lets you replay a checkpoint or compare different samplers on the same cases and noise.
 
-[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [PushT and custom data](#prepare-video-latents) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training)
+[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training)
 
 ## Quickstart on Apple Silicon
 
@@ -85,6 +85,20 @@ v_{\mathrm{target}} &= \varepsilon - x_0, \\
 ```
 
 Diffusion Forcing draws a separate noise level for every frame by applying a sigmoid to a standard normal draw. With probability `train.df_ctx_aug_prob`, the trainer replaces the levels in a random history prefix with uniform samples up to `train.df_max_ctx_noise`. Optimization uses AdamW, gradient clipping, linear warmup, cosine decay, and EMA weights. A nonfinite gradient norm skips the optimizer, scheduler, and EMA updates for that step. [Training loop](train.py)
+
+### Scale the model
+
+Generate a new training YAML from a target parameter count. This example starts with the 2.07M-parameter local preset and generates a 4.65M-parameter model with width 240, three blocks, and five attention heads.
+
+```bash
+python scripts/scale_model.py --config configs/mps_local.yaml \
+  --target-params 5000000 --output configs/mps_5m.yaml --run-dir runs/mps_5m
+python train.py --config configs/mps_5m.yaml
+```
+
+The scaler adjusts width in whole attention heads and searches depths from half to twice the depth proportional to that width, rounded to whole blocks. It preserves the per-head dimension and chooses the closest parameter count in this family. Larger targets produce equal or larger models by parameter count. Because the available shapes are discrete, the achieved count can fall above or below the target. The command prints the exact base and scaled counts and preserves the latent geometry, frame capacity, action representation, and benchmark settings for comparisons.
+
+Train a resized model in a fresh run directory. For an active Euler distillation recipe, the generator sets `init_from_teacher: false` when the model shape changes, so training uses the same frozen teacher with a fresh student. In Python, use `scale_model_config(DiTConfig(...), target_params)` and `count_model_parameters(config)`. [Scaling API](src/scaling.py)
 
 ### Sampler-aligned noise training
 
@@ -298,6 +312,7 @@ The plotter writes `convergence_and_vspeed.png` and `summary.md`. It summarizes 
 | `train.py` | Training loop, objectives, validation, and checkpoint selection |
 | `configs/` | Local MPS and V100 examples |
 | `src/model.py` | Causal DiT, time embedding, and action conditioning |
+| `src/scaling.py`, `scripts/scale_model.py` | Exact parameter counting and scaled training YAML generation |
 | `src/distillation.py`, `src/guidance.py`, `src/noise.py` | Distillation targets, CFG velocity, and shared Euler noise schedule |
 | `src/data.py`, `scripts/preprocess.py` | Synthetic data, latent-cache loading, and episode encoding |
 | `src/benchmark.py`, `src/benchmark_results.py`, `scripts/eval_benchmark.py` | Replayable evaluation, rollout, timing, and reports |
