@@ -23,6 +23,7 @@ from src.noise import build_sampler_aligned_noise
 from src.runtime import (
     cleanup_runtime,
     get_memory_metrics,
+    model_initialization_rng,
     setup_runtime,
     sync_device,
     wrap_model,
@@ -220,10 +221,11 @@ def main():
         cfg = yaml.safe_load(f)
 
     t_cfg = cfg["train"]
+    seed = int(t_cfg.get("seed", 42))
     rt = setup_runtime(
         prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
         dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
-        seed=int(t_cfg.get("seed", 42)),
+        seed=seed,
     )
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
@@ -247,7 +249,8 @@ def main():
     val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val")
     batch_iter = infinite_batches(train_loader, train_sampler)
 
-    raw_model = CausalVideoDiT(m_cfg)
+    with model_initialization_rng(rt, seed):
+        raw_model = CausalVideoDiT(m_cfg)
     if student_sampling_steps is not None and distillation.init_from_teacher and args.resume is None:
         try:
             raw_model.load_state_dict(distillation.teacher.state_dict())
@@ -323,14 +326,14 @@ def main():
             if replay_protocol is not None and any(
                 replay_protocol.get(key) != value for key, value in sampler_settings.items()
             ):
-                replay_protocol = {**replay_protocol, "version": 2, **sampler_settings}
+                replay_protocol = {**replay_protocol, "version": max(2, replay_protocol["version"]), **sampler_settings}
         elif benchmark_config.get("guidance_mode") == "distilled":
             raise ValueError("Training-time distilled benchmark mode requires active CFG distillation.")
         elif replay_protocol is not None and replay_protocol.get("guidance_mode") == "distilled":
             mode = benchmark_config.get("guidance_mode", "conditional")
             replay_protocol = {
                 **replay_protocol,
-                "version": 2,
+                "version": max(2, replay_protocol["version"]),
                 "guidance_mode": mode,
                 "guidance_scale": benchmark_config.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE if mode == "cfg" else 1.0),
             }
@@ -339,7 +342,8 @@ def main():
             cfg, m_cfg, "val", options.get("rollout_horizon", 0), options.get("context_frames", 4)
         )
     benchmark = build_quality_benchmark(
-        benchmark_config, benchmark_data, m_cfg, train_loader.batch_size, protocol=replay_protocol
+        benchmark_config, benchmark_data, m_cfg, train_loader.batch_size,
+        protocol=replay_protocol, upgrade_protocol=True,
     )
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
     sampler_options = benchmark_protocol or benchmark_config

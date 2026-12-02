@@ -109,6 +109,19 @@ def setup_runtime(prefer_fp16: bool = False, dist_strategy: str = "ddp", seed: i
     )
 
 
+@contextlib.contextmanager
+def model_initialization_rng(rt: RuntimeContext, seed: int):
+    """Give all ranks the same CPU model initialization and keep their training RNGs."""
+    if rt.world_size == 1:
+        yield
+        return
+
+    with torch.random.fork_rng(devices=[]):
+        shared_rng = torch.Generator(device="cpu").manual_seed(seed)
+        torch.set_rng_state(shared_rng.get_state())
+        yield
+
+
 def wrap_model(model: torch.nn.Module, rt: RuntimeContext, block_cls: type) -> torch.nn.Module:
     model = model.to(rt.device)
     if not rt.is_dist or rt.dist_strategy == "none":

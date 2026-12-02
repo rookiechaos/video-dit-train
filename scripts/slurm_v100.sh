@@ -21,12 +21,16 @@ export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export NCCL_DEBUG=WARN
 export PYTHONPATH=.
 
-GPUS_PER_NODE=$(nvidia-smi -L | wc -l)
-echo "Running on $(hostname) with ${GPUS_PER_NODE} V100 GPUs"
+GPUS_PER_NODE=$(python -c 'import torch; print(torch.cuda.device_count())') || exit 1
+if ! [[ "$GPUS_PER_NODE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "No CUDA devices are visible to the training job." >&2
+  exit 1
+fi
+echo "Running on $(hostname) with ${GPUS_PER_NODE} visible CUDA devices"
 
-torchrun \
+exec python -m torch.distributed.run \
   --standalone \
   --nnodes=1 \
-  --nproc_per_node=${GPUS_PER_NODE} \
+  --nproc_per_node="${GPUS_PER_NODE}" \
   train.py \
   --config configs/v100_cluster.yaml

@@ -181,6 +181,8 @@ Set `benchmark.enabled: true` in a copy of the training YAML to run the fixed de
 
 The protocol fixes the held-out case IDs, initial noise seeds, action pairings, forecast window, and sampler settings. Each forecast holds the history clean and integrates the prediction block from Gaussian noise at `t=1` to `t=0`. The benchmark generates a second forecast with the same history and noise but another case's future actions. Both forecasts are scored against the recorded future. Set `benchmark.rollout_horizon` above `benchmark.prediction_frames` to evaluate multiple windows. One rollout refreshes context from recorded frames, and another feeds previous predictions back into the model. Both follow the recorded actions. `context_frames + prediction_frames` must fit inside `model.num_frames`, and the whole rollout can extend past that window.
 
+Protocol version 3 records a SHA-256 fingerprint of the selected latent and action prefixes and records the settings used to generate synthetic trajectories. Evaluation and resume verify the referenced data when building the benchmark. A relocated cache works when its scored tensors match. For synthetic comparisons, use matching `model.num_frames`, latent shape, and action dimension. Keep the cache fixed throughout the run.
+
 | Metric | Meaning |
 | --- | --- |
 | `benchmark_latent_mse` | First prediction block MSE with recorded actions |
@@ -204,9 +206,9 @@ python scripts/eval_benchmark.py \
   --output runs/mps_benchmark/replay_000100.json
 ```
 
-Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. Version 1 protocols retain their original conditional sampling behavior.
+Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. `--check` supports version 1 and 2 protocols with their original settings. To use an older checkpoint as a pairing reference, evaluate it without `--check` to write a version 3 report with a data fingerprint.
 
-`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses generated-history rollout MSE when rollout is enabled and first-block MSE otherwise. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
+`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses generated-history rollout MSE when rollout is enabled and first-block MSE otherwise. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
 
 ### Compare sampling budgets
 
@@ -274,7 +276,7 @@ mkdir -p logs
 sbatch scripts/slurm_v100.sh
 ```
 
-Multi-process training uses CUDA and NCCL. Set `train.dist_strategy` to `ddp` or `fsdp`. The V100 preset uses FP16, activation checkpointing, and FSDP under `torchrun`. Adjust the Slurm partition, GPU count, and environment for your cluster. Effective batch size is `train.batch_size × train.grad_accum × world_size`. The sample presets target different workloads.
+Multi-process training uses CUDA and NCCL. Set `train.dist_strategy` to `ddp` or `fsdp`. The V100 preset uses FP16, activation checkpointing, and FSDP under `torchrun`. Adjust the Slurm partition, GPU request, and environment for your cluster. The launcher starts one worker for each GPU visible to the training process. Effective batch size is `train.batch_size × train.grad_accum × world_size`. The sample presets target different workloads.
 
 | Default | MPS local | V100 cluster |
 | --- | ---: | ---: |
@@ -288,6 +290,8 @@ Multi-process training uses CUDA and NCCL. Set `train.dist_strategy` to `ddp` or
 ## Checkpoints, validation, and logs
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
+
+Resuming from an earlier step in the same output directory can replace later checkpoints. The saver removes the benchmark report for replaced weights and clears a best-checkpoint entry if it points to those weights. Use a separate output directory to preserve both runs.
 
 ```bash
 python train.py --config configs/mps_local.yaml \

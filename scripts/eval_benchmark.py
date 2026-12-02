@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from src.benchmark import build_quality_benchmark
+from src.benchmark import BENCHMARK_PROTOCOL_VERSION, build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
@@ -135,6 +135,8 @@ def main() -> None:
                 raise ValueError("--protocol-from requires a benchmark report with a protocol.")
             if reference.get("split") != args.split:
                 raise ValueError(f"--protocol-from requires a report for the {args.split!r} split.")
+            if reference["protocol"].get("version") != BENCHMARK_PROTOCOL_VERSION:
+                raise ValueError("--protocol-from requires a report with data identity. Re-evaluate the reference checkpoint without --check.")
             protocol = {**reference["protocol"], "sampling_steps": benchmark_cfg.get("sampling_steps", 8)}
         mode, scale = _resolve_guidance(
             benchmark_cfg, distilled_guidance_scale(cfg), args.guidance_mode, args.guidance_scale
@@ -145,7 +147,10 @@ def main() -> None:
         ):
             if args.check:
                 raise ValueError("The saved guidance protocol does not match the checkpoint's distillation mode.")
-            protocol = {**protocol, "version": 2, "guidance_mode": mode, "guidance_scale": scale}
+            protocol = {
+                **protocol, "version": max(2, protocol["version"]),
+                "guidance_mode": mode, "guidance_scale": scale,
+            }
         if args.sampling_steps is not None:
             benchmark_cfg["sampling_steps"] = args.sampling_steps
             if protocol is not None:
@@ -156,7 +161,8 @@ def main() -> None:
             cfg, model_cfg, args.split, options.get("rollout_horizon", 0), options.get("context_frames", 4)
         )
         benchmark = build_quality_benchmark(
-            benchmark_cfg, dataset, model_cfg, cfg["train"]["batch_size"], protocol=protocol
+            benchmark_cfg, dataset, model_cfg, cfg["train"]["batch_size"],
+            protocol=protocol, upgrade_protocol=not args.check,
         )
         assert benchmark is not None
 

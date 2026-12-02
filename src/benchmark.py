@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset
 
+from src.data import benchmark_data_identity
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.model import DiTConfig
 from src.noise import euler_timesteps
@@ -15,6 +16,7 @@ from src.runtime import RuntimeContext, sync_device
 
 
 Forecast = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+BENCHMARK_PROTOCOL_VERSION = 3
 
 
 def _cpu_generator(seed: int) -> torch.Generator:
@@ -148,6 +150,7 @@ class QualityBenchmark:
     guidance_mode: str = "conditional"
     guidance_scale: float = 1.0
     protocol_version: int = 2
+    data_identity: dict | None = None
 
     @property
     def protocol(self) -> dict:
@@ -162,8 +165,10 @@ class QualityBenchmark:
             "seed": self.seed,
             "rollout_horizon": self.rollout_horizon,
         }
-        if self.protocol_version == 2:
+        if self.protocol_version >= 2:
             record.update(guidance_mode=self.guidance_mode, guidance_scale=self.guidance_scale)
+        if self.protocol_version >= 3:
+            record["data_identity"] = self.data_identity
         return record
 
     def evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> dict[str, float | int]:
@@ -331,8 +336,9 @@ def build_quality_benchmark(
     batch_size: int,
     *,
     protocol: dict | None = None,
+    upgrade_protocol: bool = False,
 ) -> QualityBenchmark | None:
-    """Build a fixed validation subset and sampling protocol once for a run."""
+    """Build the fixed benchmark and optionally attach identity to a legacy protocol."""
     if config is None:
         config = {}
     if not isinstance(config, dict):
@@ -344,20 +350,22 @@ def build_quality_benchmark(
         return None
 
     options = config if protocol is None else protocol
-    version = 2
+    version = BENCHMARK_PROTOCOL_VERSION
     if protocol is not None:
         required = {"version", "case_ids", "noise_seeds", "context_frames", "prediction_frames", "sampling_steps",
                     "batch_size", "seed", "rollout_horizon"}
         if (not isinstance(protocol, dict) or type(protocol.get("version")) is not int or
-                protocol["version"] not in (1, 2)):
+                protocol["version"] not in (1, 2, BENCHMARK_PROTOCOL_VERSION)):
             raise ValueError("Unsupported benchmark protocol version.")
         version = protocol["version"]
-        if version == 2:
+        if version >= 2:
             required.update(("guidance_mode", "guidance_scale"))
+        if version >= 3:
+            required.add("data_identity")
         if missing := required - protocol.keys():
             raise ValueError(f"Benchmark protocol is missing fields {', '.join(sorted(missing))}.")
 
-    guidance_options = options if version == 2 else {}
+    guidance_options = options if version >= 2 else {}
     guidance_mode = guidance_options.get("guidance_mode", "conditional")
     if guidance_mode not in ("conditional", "cfg", "distilled"):
         raise ValueError("benchmark.guidance_mode must be 'conditional', 'cfg', or 'distilled'.")
@@ -398,6 +406,17 @@ def build_quality_benchmark(
             raise ValueError("The quality benchmark requires unique case IDs.")
         noise_seeds = [(seed + index) % (1 << 64) for index in clip_indices]
 
+    data_identity = None
+    if version >= 3 or upgrade_protocol:
+        frames = context_frames + max(prediction_frames, rollout_horizon)
+        data_identity = benchmark_data_identity(dataset, clip_indices, frames)
+        if protocol is not None and version >= 3 and protocol["data_identity"] != data_identity:
+            raise ValueError(
+                "Benchmark data does not match the saved protocol. "
+                "Use the original cache or matching synthetic generator settings."
+            )
+        version = BENCHMARK_PROTOCOL_VERSION
+
     return QualityBenchmark(
         dataset=dataset,
         clip_indices=tuple(clip_indices),
@@ -413,4 +432,5 @@ def build_quality_benchmark(
         guidance_mode=guidance_mode,
         guidance_scale=guidance_scale,
         protocol_version=version,
+        data_identity=data_identity,
     )

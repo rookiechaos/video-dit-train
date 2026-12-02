@@ -1,9 +1,29 @@
+from collections.abc import Sequence
+import hashlib
 from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 from src.model import DiTConfig
 from src.runtime import RuntimeContext
+
+
+_SYNTHETIC_EVAL_SAMPLES = 32
+_SYNTHETIC_TRAIN_SEED_START = 1000
+_SYNTHETIC_VAL_SEED_START = 100000
+_SYNTHETIC_TRAIN_SAMPLES = (1 << 32) - _SYNTHETIC_TRAIN_SEED_START - 2 * _SYNTHETIC_EVAL_SAMPLES
+
+
+def _synthetic_seed(split: str, idx: int) -> int:
+    if split == "test":
+        return -idx - 1
+    if split == "train":
+        seed = idx + _SYNTHETIC_TRAIN_SEED_START
+        # Preserve the original low-index prefix and skip the validation seeds.
+        if seed >= _SYNTHETIC_VAL_SEED_START:
+            seed += _SYNTHETIC_EVAL_SAMPLES
+        return seed
+    return idx + _SYNTHETIC_VAL_SEED_START
 
 
 class CachedVideoActionDataset(Dataset):
@@ -26,6 +46,11 @@ class CachedVideoActionDataset(Dataset):
                     f"Populate the {split} split in the cache. "
                     'Run scripts/preprocess.py first or set data_dir: "" for synthetic smoke testing.'
                 )
+
+        # The CPU RNG uses only the low 32 seed bits. Keep training below the
+        # range reached by the negative test seeds after conversion to 32 bits.
+        if not self.files and split == "train" and num_samples > _SYNTHETIC_TRAIN_SAMPLES:
+            raise ValueError(f"The synthetic training set supports up to {_SYNTHETIC_TRAIN_SAMPLES} samples.")
 
         self.num_samples = len(self.files) if self.files else num_samples
 
@@ -50,8 +75,7 @@ class CachedVideoActionDataset(Dataset):
                 )
             return {"latent": lat[:, :T], "action": act[:T]}
 
-        seed = -idx - 1 if self.split == "test" else idx + (1000 if self.split == "train" else 100000)
-        g = torch.Generator().manual_seed(seed)
+        g = torch.Generator().manual_seed(_synthetic_seed(self.split, idx))
         # Fixed-size draws preserve the original clip prefix when a rollout extends it.
         action_shape = (T, self.m_cfg.action_dim)
         actions = torch.randn(action_shape, generator=g)
@@ -120,6 +144,33 @@ class CachedEpisodeDataset(Dataset):
         return {"latent": item["latent"][:, :self.frames].float(), "action": item["action"][:self.frames].float()}
 
 
+def benchmark_data_identity(dataset: Dataset, indices: Sequence[int], frames: int) -> dict:
+    """Fingerprint the ordered tensor prefixes consumed by the benchmark."""
+    digest = hashlib.sha256()
+    digest.update(f"{len(indices)}\0".encode("ascii"))
+    for index in indices:
+        case = dataset[index]
+        latent, action = case["latent"], case["action"]
+        if latent.shape[1] < frames or action.shape[0] < frames:
+            raise ValueError(f"Benchmark case at index {index} needs at least {frames} frames.")
+        for tensor in (latent[:, :frames], action[:frames]):
+            array = tensor.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+            digest.update(f"{array.shape}\0".encode("ascii"))
+            digest.update(array.astype("<f4", copy=False))
+
+    identity = {"sha256": digest.hexdigest()}
+    if isinstance(dataset, CachedVideoActionDataset) and not dataset.files:
+        model_cfg = dataset.m_cfg
+        identity["synthetic"] = {
+            "generator_version": 1,
+            "num_frames": model_cfg.num_frames,
+            "action_dim": model_cfg.action_dim,
+            "in_channels": model_cfg.in_channels,
+            "spatial_size": model_cfg.spatial_size,
+        }
+    return identity
+
+
 def build_benchmark_dataset(
     cfg: dict, model_cfg: DiTConfig, split: str, rollout_horizon: int, context_frames: int,
 ) -> CachedVideoActionDataset | CachedEpisodeDataset:
@@ -135,7 +186,7 @@ def build_benchmark_dataset(
     if data_dir and rollout_horizon:
         return CachedEpisodeDataset(data_dir, split, frames, model_cfg)
     return CachedVideoActionDataset(
-        data_dir, split, 32, model_cfg,
+        data_dir, split, _SYNTHETIC_EVAL_SAMPLES, model_cfg,
         synthetic_frames=frames if rollout_horizon else None,
     )
 
@@ -144,7 +195,7 @@ def build_dataloader(
     cfg: dict, m_cfg: DiTConfig, rt: RuntimeContext, split: str = "train"
 ) -> tuple[DataLoader, DistributedSampler | None]:
     is_train = (split == "train")
-    default_samples = cfg["data"].get("synthetic_samples", 256) if is_train else 32
+    default_samples = cfg["data"].get("synthetic_samples", 256) if is_train else _SYNTHETIC_EVAL_SAMPLES
     ds = CachedVideoActionDataset(
         data_dir=cfg["data"].get("data_dir", ""),
         split=split,

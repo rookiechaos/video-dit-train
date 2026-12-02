@@ -1,9 +1,22 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
 from src.ema import EMAModel
 from src.runtime import RuntimeContext
+
+
+def _retire_benchmark_reports(path: Path) -> None:
+    path.with_suffix(".benchmark.json").unlink(missing_ok=True)
+    best_path = path.parent / "best_benchmark.json"
+    try:
+        best = json.loads(best_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return
+    checkpoint = best.get("checkpoint") if isinstance(best, dict) else None
+    if isinstance(checkpoint, str) and (path.parent / checkpoint).resolve() == path.resolve():
+        best_path.unlink(missing_ok=True)
 
 
 def save_checkpoint(
@@ -49,6 +62,8 @@ def save_checkpoint(
         with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
             temporary = Path(staging) / path.name
             torch.save(state, temporary)
+            # Retire the previous report before publishing replacement weights.
+            _retire_benchmark_reports(path)
             temporary.replace(path)
 
 
