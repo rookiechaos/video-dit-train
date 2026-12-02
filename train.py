@@ -19,6 +19,7 @@ from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, sample_action_drop_mask
+from src.noise import build_sampler_aligned_noise
 from src.runtime import (
     cleanup_runtime,
     get_memory_metrics,
@@ -62,6 +63,28 @@ def sample_df_timesteps(
     return t.to(device)
 
 
+def _velocity_mse(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    frame_mask: torch.Tensor | None,
+    reduction: str,
+) -> torch.Tensor:
+    if frame_mask is None:
+        return F.mse_loss(prediction, target, reduction=reduction)
+
+    residual = (prediction - target).masked_fill(~frame_mask[:, None, :, None, None], 0.0)
+    squared_error = residual.square()
+    if reduction == "none":
+        return squared_error
+    if reduction == "sum":
+        return squared_error.sum()
+    if reduction != "mean":
+        raise ValueError(f"Unsupported MSE reduction: {reduction}")
+    frame_error = squared_error.mean(dim=(1, 3, 4))
+    # Each clip keeps the same weight even when it supervises fewer frames.
+    return (frame_error.sum(dim=1) / frame_mask.sum(dim=1)).mean()
+
+
 def compute_loss(
     model: torch.nn.Module,
     x0: torch.Tensor,
@@ -73,6 +96,7 @@ def compute_loss(
     *,
     distillation: VelocityDistillation | None = None,
     reduction: str = "mean",
+    prepared_noise: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -80,7 +104,11 @@ def compute_loss(
     else:
         x1 = torch.randn_like(x0)
 
-    t = sample_df_timesteps(B, T, x0.device, ctx_aug_prob, max_ctx_noise, generator=generator)
+    if prepared_noise is None:
+        t = sample_df_timesteps(B, T, x0.device, ctx_aug_prob, max_ctx_noise, generator=generator)
+        frame_mask = None
+    else:
+        t, frame_mask = prepared_noise
     t_view = t.view(B, 1, T, 1, 1)
 
     xt = (1.0 - t_view) * x0 + t_view * x1
@@ -100,12 +128,12 @@ def compute_loss(
 
     v_pred = v_pred.float()
     if distillation is None:
-        return F.mse_loss(v_pred, (x1 - x0).float(), reduction=reduction)
+        return _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, reduction)
 
-    teacher_loss = F.mse_loss(v_pred, v_teacher.float(), reduction=reduction)
+    teacher_loss = _velocity_mse(v_pred, v_teacher.float(), frame_mask, reduction)
     if distillation.weight == 1.0:
         return teacher_loss
-    flow_loss = F.mse_loss(v_pred, (x1 - x0).float(), reduction=reduction)
+    flow_loss = _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, reduction)
     return (1.0 - distillation.weight) * flow_loss + distillation.weight * teacher_loss
 
 
@@ -280,6 +308,15 @@ def main():
         benchmark_config, benchmark_data, m_cfg, train_loader.batch_size, protocol=replay_protocol
     )
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
+    sampler_noise = build_sampler_aligned_noise(
+        t_cfg.get("df_sampler_match_prob", 0.0), benchmark_protocol or benchmark_config, m_cfg.num_frames
+    )
+    if sampler_noise is not None and rt.is_main:
+        print(
+            f"[Sampler-aligned noise] probability={sampler_noise.probability:g} | "
+            f"context={sampler_noise.context_frames} | prediction={sampler_noise.prediction_frames} | "
+            f"sampling_steps={sampler_noise.sampling_steps}"
+        )
     best_benchmark = None
     if benchmark_protocol is not None and benchmark_protocol == resumed_benchmark.get("protocol") and resumed_benchmark.get("best"):
         previous_best = resumed_benchmark["best"]
@@ -301,7 +338,8 @@ def main():
     logger = MetricLogger(out_dir, rt)
 
     tokens_per_sample = m_cfg.num_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
-    global_batch_tokens = int(t_cfg["batch_size"]) * grad_accum * rt.world_size * tokens_per_sample
+    local_batch_clips = train_loader.batch_size * grad_accum
+    global_batch_tokens = local_batch_clips * rt.world_size * tokens_per_sample
 
     model.train()
     for step in range(start_step + 1, max_steps + 1):
@@ -309,18 +347,32 @@ def main():
         t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
+        log_train_step = step % log_every == 0 or step == start_step + 1
+        aligned_clips = None
+        if sampler_noise is not None and log_train_step and rt.is_main:
+            aligned_clips = torch.zeros((), dtype=torch.long, device=rt.device)
 
         for micro_idx in range(grad_accum):
             batch = next(batch_iter)
             x0 = batch["latent"].to(rt.device, non_blocking=True)
             actions = batch["action"].to(rt.device, non_blocking=True)
+            prepared_noise = None
+            if sampler_noise is not None:
+                timesteps = sample_df_timesteps(
+                    x0.shape[0], x0.shape[2], rt.device, ctx_aug_prob, max_ctx_noise
+                )
+                prepared_noise = sampler_noise.apply(timesteps)
+                if aligned_clips is not None:
+                    frame_mask = prepared_noise[1]
+                    aligned_clips += (~frame_mask[:, 0]).sum()
 
             is_last_micro = (micro_idx == grad_accum - 1)
             sync_ctx = contextlib.nullcontext() if (not rt.is_dist or is_last_micro) else model.no_sync()
 
             with sync_ctx:
                 loss = compute_loss(
-                    model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, distillation=distillation
+                    model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
+                    distillation=distillation, prepared_noise=prepared_noise,
                 ) / grad_accum
                 rt.scaler.scale(loss).backward()
                 step_loss += loss.item()
@@ -346,7 +398,7 @@ def main():
         dt = time.perf_counter() - t0
 
         metrics = {}
-        if step % log_every == 0 or step == start_step + 1:
+        if log_train_step:
             tok_s = global_batch_tokens / max(dt, 1e-6)
             lr_now = scheduler.get_last_lr()[0]
             metrics.update({
@@ -357,6 +409,8 @@ def main():
                 "tokens_per_sec": round(tok_s, 1),
                 **get_memory_metrics(rt),
             })
+            if aligned_clips is not None:
+                metrics["sampler_aligned_clip_fraction"] = round(aligned_clips.item() / local_batch_clips, 6)
 
         if step % val_every == 0 or step == max_steps:
             val_loss, val_ema_loss = evaluate_val_loss(
@@ -384,6 +438,8 @@ def main():
                         msg += f" | peak mem={metrics['peak_mem_mb']:.0f} MiB"
                     elif "current_mem_mb" in metrics:
                         msg += f" | current mem={metrics['current_mem_mb']:.0f} MiB"
+                    if "sampler_aligned_clip_fraction" in metrics:
+                        msg += f" | aligned={metrics['sampler_aligned_clip_fraction']:.0%}"
                 if "val_loss" in metrics:
                     msg += f" | val={metrics['val_loss']:.4f}"
                 if "val_ema_loss" in metrics:

@@ -10,6 +10,7 @@ from torch.utils.data import Dataset
 
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.model import DiTConfig
+from src.noise import euler_timesteps
 from src.runtime import RuntimeContext, sync_device
 
 
@@ -39,8 +40,8 @@ def _forecast_latents(
 
     # The flow target points from clean latents to noise, so generation steps backward.
     with torch.amp.autocast(device_type=latent.device.type, dtype=dtype, enabled=dtype != torch.float32):
-        for step in range(sampling_steps):
-            timesteps[:, context_frames:] = 1.0 - step * step_size
+        for timestep in euler_timesteps(sampling_steps):
+            timesteps[:, context_frames:] = timestep
             velocity = predict_velocity(latent, timesteps, actions)
             future.sub_(velocity[:, :, context_frames:].float(), alpha=step_size)
     return future

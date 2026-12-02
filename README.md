@@ -134,6 +134,14 @@ v_{\mathrm{target}} &= \varepsilon - x_0, \\
 
 The trainer evaluates the MSE in FP32 and uses AdamW with gradient clipping, linear warmup, and cosine learning-rate decay. It maintains an exponential moving average (EMA) of model weights. A nonfinite gradient norm skips the optimizer step and the corresponding learning-rate and EMA updates. [Training source](train.py)
 
+### Sampler-aligned noise training
+
+Set `train.df_sampler_match_prob` to `0.2` to try sampler-aligned noise on about 20% of training clips. The default is `0.0`. The trainer selects clips independently and keeps their input length fixed. For each selected clip, it sets the history frames to `t=0` and gives the forecast block one shared `t` drawn uniformly from the reverse Euler grid. With eight Euler steps, that grid is `1`, `7/8`, through `1/8`. Only the forecast block contributes to that clip's loss. The other clips use the original Diffusion Forcing schedule and contribute loss across the full clip.
+
+The window and grid use `benchmark.context_frames`, `benchmark.prediction_frames`, and `benchmark.sampling_steps`. An active frozen benchmark protocol supplies those settings when resuming with benchmarking enabled. The history and forecast lengths must fit within `model.num_frames`. The training option works with Flow Matching, velocity distillation, and CFG distillation. Validation uses the standard Flow Matching evaluation. When enabled, training logs include `sampler_aligned_clip_fraction`, the fraction selected on rank 0 across the step's microbatches.
+
+For an ablation, run `0.0` and `0.2` in separate output directories with the same model, data, seed, training budget, and benchmark protocol. Compare checkpoints at the same training step. Use `benchmark_latent_mse` for the first block, generated-history rollout MSE at horizons such as 16 and 32, and `benchmark_action_gap` for action sensitivity. [Benchmark setup](#optional-latent-forecast-benchmark)
+
 ## Optional velocity distillation
 
 Distillation trains a student to match the velocity predictions of a frozen teacher from a checkpoint. An empty or omitted `distillation.teacher_checkpoint` disables distillation in either training configuration.
