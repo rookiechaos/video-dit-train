@@ -14,7 +14,7 @@ from src.benchmark import build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
 from src.data import build_benchmark_dataset, build_dataloader
-from src.distillation import VelocityDistillation, load_velocity_distillation
+from src.distillation import VelocityDistillation, euler_distillation_target, load_velocity_distillation
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.logger import MetricLogger
@@ -117,11 +117,18 @@ def compute_loss(
             v_pred = model(xt, t, actions)
         else:
             cfg_distillation = distillation.mode == "cfg"
-            drop_rate = 0.0 if cfg_distillation else distillation.action_dropout
+            euler_distillation = distillation.mode == "euler"
+            drop_rate = 0.0 if cfg_distillation or euler_distillation else distillation.action_dropout
             drop_mask = sample_action_drop_mask(actions, drop_rate)
             with torch.no_grad():
                 if cfg_distillation:
                     v_teacher = cfg_velocity(distillation.teacher, xt, t, actions, distillation.guidance_scale)
+                elif euler_distillation:
+                    if frame_mask is None:
+                        raise ValueError("Euler distillation requires a sampler-aligned forecast window.")
+                    v_teacher = euler_distillation_target(
+                        distillation.teacher, xt, t, actions, drop_mask, frame_mask, distillation.teacher_sampling_steps
+                    )
                 else:
                     v_teacher = distillation.teacher(xt, t, actions, action_drop_mask=drop_mask)
             v_pred = model(xt, t, actions, action_drop_mask=drop_mask)
@@ -221,6 +228,17 @@ def main():
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
     distillation = load_velocity_distillation(cfg.get("distillation"), m_cfg, rt)
+    student_sampling_steps = distillation.student_sampling_steps if distillation is not None else None
+    baked_guidance = None
+    if distillation is not None and distillation.mode in ("cfg", "euler"):
+        baked_guidance = distillation.guidance_scale
+    if student_sampling_steps is not None:
+        cfg["distillation"] = {
+            **cfg["distillation"],
+            "teacher_sampling_steps": distillation.teacher_sampling_steps,
+            "guidance_scale": baked_guidance,
+            "init_from_teacher": distillation.init_from_teacher,
+        }
     out_dir = Path(t_cfg["output_dir"])
     if distillation is not None and out_dir.resolve() == distillation.checkpoint.parent:
         raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
@@ -230,6 +248,11 @@ def main():
     batch_iter = infinite_batches(train_loader, train_sampler)
 
     raw_model = CausalVideoDiT(m_cfg)
+    if student_sampling_steps is not None and distillation.init_from_teacher and args.resume is None:
+        try:
+            raw_model.load_state_dict(distillation.teacher.state_dict())
+        except RuntimeError as exc:
+            raise ValueError("Euler warm-start needs matching teacher and student weights. Set init_from_teacher to false to train a different architecture.") from exc
     if rt.is_main:
         params_m = sum(p.numel() for p in raw_model.parameters()) / 1e6
         print(
@@ -237,10 +260,14 @@ def main():
             f"(world={rt.world_size}) | params={params_m:.2f}M"
         )
         if distillation is not None:
-            guidance = f" | scale={distillation.guidance_scale:g}" if distillation.mode == "cfg" else ""
+            guidance = f" | scale={baked_guidance:g}" if baked_guidance is not None else ""
+            step_schedule = ""
+            if student_sampling_steps is not None:
+                step_schedule = f" | Euler steps={distillation.teacher_sampling_steps}->{student_sampling_steps}"
             print(
                 f"[Distillation] teacher={distillation.checkpoint} | "
-                f"weights={distillation.weights_key} | mode={distillation.mode}{guidance} | weight={distillation.weight:g}"
+                f"weights={distillation.weights_key} | mode={distillation.mode}{guidance}{step_schedule} "
+                f"| weight={distillation.weight:g}"
             )
 
     ema_update_every = int(t_cfg.get("ema_update_every", 10 if rt.dist_strategy == "fsdp" else 1))
@@ -280,16 +307,23 @@ def main():
     replay_protocol = None
     if isinstance(benchmark_config, dict) and benchmark_config.get("enabled") is True:
         replay_protocol = resumed_benchmark.get("protocol")
-        if distillation is not None and distillation.mode == "cfg":
-            scale = distillation.guidance_scale
-            requested_mode = benchmark_config.get("guidance_mode", "distilled")
-            requested_scale = validate_guidance_scale(benchmark_config.get("guidance_scale", scale), "benchmark.guidance_scale")
-            if requested_mode != "distilled" or requested_scale != scale:
-                raise ValueError("A CFG-distilled student uses benchmark.guidance_mode=distilled at its training scale.")
-            guidance = {"guidance_mode": "distilled", "guidance_scale": scale}
-            benchmark_config = {**benchmark_config, **guidance}
-            if replay_protocol is not None and any(replay_protocol.get(key) != value for key, value in guidance.items()):
-                replay_protocol = {**replay_protocol, "version": 2, **guidance}
+        if baked_guidance is not None or student_sampling_steps is not None:
+            mode = "distilled" if baked_guidance is not None else "conditional"
+            scale = baked_guidance if baked_guidance is not None else 1.0
+            requested_mode = benchmark_config.get("guidance_mode", mode)
+            requested_scale = validate_guidance_scale(
+                benchmark_config.get("guidance_scale", scale), "benchmark.guidance_scale"
+            )
+            if requested_mode != mode or requested_scale != scale:
+                raise ValueError(f"The student benchmark uses guidance_mode={mode} at scale {scale:g}.")
+            sampler_settings = {"guidance_mode": mode, "guidance_scale": scale}
+            if student_sampling_steps is not None:
+                sampler_settings["sampling_steps"] = student_sampling_steps
+            benchmark_config = {**benchmark_config, **sampler_settings}
+            if replay_protocol is not None and any(
+                replay_protocol.get(key) != value for key, value in sampler_settings.items()
+            ):
+                replay_protocol = {**replay_protocol, "version": 2, **sampler_settings}
         elif benchmark_config.get("guidance_mode") == "distilled":
             raise ValueError("Training-time distilled benchmark mode requires active CFG distillation.")
         elif replay_protocol is not None and replay_protocol.get("guidance_mode") == "distilled":
@@ -308,8 +342,13 @@ def main():
         benchmark_config, benchmark_data, m_cfg, train_loader.batch_size, protocol=replay_protocol
     )
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
+    sampler_options = benchmark_protocol or benchmark_config
+    sampler_probability = t_cfg.get("df_sampler_match_prob", 0.0)
+    if student_sampling_steps is not None:
+        sampler_options = {**(sampler_options or {}), "sampling_steps": student_sampling_steps}
+        sampler_probability = 1.0
     sampler_noise = build_sampler_aligned_noise(
-        t_cfg.get("df_sampler_match_prob", 0.0), benchmark_protocol or benchmark_config, m_cfg.num_frames
+        sampler_probability, sampler_options, m_cfg.num_frames
     )
     if sampler_noise is not None and rt.is_main:
         print(
@@ -337,7 +376,10 @@ def main():
 
     logger = MetricLogger(out_dir, rt)
 
-    tokens_per_sample = m_cfg.num_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
+    training_frames = m_cfg.num_frames
+    if student_sampling_steps is not None:
+        training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
+    tokens_per_sample = training_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
     local_batch_clips = train_loader.batch_size * grad_accum
     global_batch_tokens = local_batch_clips * rt.world_size * tokens_per_sample
 
@@ -354,13 +396,21 @@ def main():
 
         for micro_idx in range(grad_accum):
             batch = next(batch_iter)
-            x0 = batch["latent"].to(rt.device, non_blocking=True)
-            actions = batch["action"].to(rt.device, non_blocking=True)
+            x0 = batch["latent"]
+            actions = batch["action"]
+            if student_sampling_steps is not None:
+                x0 = x0[:, :, :training_frames]
+                actions = actions[:, :training_frames]
+            x0 = x0.to(rt.device, non_blocking=True)
+            actions = actions.to(rt.device, non_blocking=True)
             prepared_noise = None
             if sampler_noise is not None:
-                timesteps = sample_df_timesteps(
-                    x0.shape[0], x0.shape[2], rt.device, ctx_aug_prob, max_ctx_noise
-                )
+                if student_sampling_steps is None:
+                    timesteps = sample_df_timesteps(
+                        x0.shape[0], x0.shape[2], rt.device, ctx_aug_prob, max_ctx_noise
+                    )
+                else:
+                    timesteps = x0.new_zeros((x0.shape[0], training_frames), dtype=torch.float32)
                 prepared_noise = sampler_noise.apply(timesteps)
                 if aligned_clips is not None:
                     frame_mask = prepared_noise[1]

@@ -11,7 +11,7 @@ import torch
 from src.benchmark import build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
-from src.distillation import distilled_guidance_scale
+from src.distillation import distilled_guidance_scale, distilled_sampling_steps
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.runtime import cleanup_runtime, setup_runtime, wrap_model
@@ -71,6 +71,8 @@ def main() -> None:
     parser.add_argument("--weights", choices=("model", "ema"), default="model")
     parser.add_argument("--guidance-mode", choices=("conditional", "cfg", "distilled"))
     parser.add_argument("--guidance-scale", type=float, help="Override the CFG scale for a teacher checkpoint")
+    parser.add_argument("--sampling-steps", type=int, help="Override the number of Euler steps per forecast block")
+    parser.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
     parser.add_argument("--timing", action="store_true", help="Warm up once, then measure synchronized forecast latency")
     parser.add_argument("--data-dir", help="Location of the latent cache if it moved since training")
     parser.add_argument("--output", type=Path, help="Path for the replay report. Defaults to JSON on stdout.")
@@ -83,14 +85,23 @@ def main() -> None:
         parser.error("--check requires --split val and --weights model.")
     if args.check and (args.guidance_mode is not None or args.guidance_scale is not None):
         parser.error("--check uses the saved guidance settings. Omit guidance overrides.")
+    if args.sampling_steps is not None:
+        if args.sampling_steps < 1:
+            parser.error("--sampling-steps must be a positive integer.")
+        if args.check:
+            parser.error("--check uses the saved sampling steps. Omit --sampling-steps.")
+    if args.check and args.protocol_from is not None:
+        parser.error("--check uses the checkpoint's protocol. Omit --protocol-from.")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("Replay tolerances must be finite and nonnegative.")
 
     checkpoint_path = args.checkpoint.resolve()
     report_path = checkpoint_path.with_suffix(".benchmark.json")
-    protected = (checkpoint_path, report_path, checkpoint_path.parent / "best_benchmark.json")
+    protected = {checkpoint_path, report_path, checkpoint_path.parent / "best_benchmark.json"}
+    if args.protocol_from is not None:
+        protected.add(args.protocol_from)
     if args.output is not None and args.output.resolve() in {path.resolve() for path in protected}:
-        parser.error("--output must differ from the checkpoint and its training reports.")
+        parser.error("--output must differ from the checkpoint and input reports.")
     if args.check and not report_path.is_file():
         parser.error(f"No training benchmark report found at {report_path}.")
 
@@ -115,7 +126,16 @@ def main() -> None:
             benchmark_cfg["guidance_scale"] = saved_protocol.get("guidance_scale", 1.0)
             if args.split == "test":
                 benchmark_cfg["num_samples"] = len(saved_protocol["case_ids"])
+        elif (student_steps := distilled_sampling_steps(cfg)) is not None:
+            benchmark_cfg["sampling_steps"] = student_steps
         protocol = saved_protocol if args.split == "val" else None
+        if args.protocol_from is not None:
+            reference = json.loads(args.protocol_from.read_text(encoding="utf-8"))
+            if not isinstance(reference, dict) or not isinstance(reference.get("protocol"), dict):
+                raise ValueError("--protocol-from requires a benchmark report with a protocol.")
+            if reference.get("split") != args.split:
+                raise ValueError(f"--protocol-from requires a report for the {args.split!r} split.")
+            protocol = {**reference["protocol"], "sampling_steps": benchmark_cfg.get("sampling_steps", 8)}
         mode, scale = _resolve_guidance(
             benchmark_cfg, distilled_guidance_scale(cfg), args.guidance_mode, args.guidance_scale
         )
@@ -126,6 +146,10 @@ def main() -> None:
             if args.check:
                 raise ValueError("The saved guidance protocol does not match the checkpoint's distillation mode.")
             protocol = {**protocol, "version": 2, "guidance_mode": mode, "guidance_scale": scale}
+        if args.sampling_steps is not None:
+            benchmark_cfg["sampling_steps"] = args.sampling_steps
+            if protocol is not None:
+                protocol = {**protocol, "sampling_steps": args.sampling_steps}
         options = protocol if protocol is not None else benchmark_cfg
 
         dataset = build_benchmark_dataset(

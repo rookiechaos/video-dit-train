@@ -7,7 +7,11 @@ import torch
 
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, DiTConfig
+from src.noise import euler_timesteps
 from src.runtime import RuntimeContext
+
+
+DEFAULT_TEACHER_SAMPLING_STEPS = 8
 
 
 @dataclass(frozen=True)
@@ -18,11 +22,19 @@ class VelocityDistillation:
     checkpoint: Path
     weights_key: str
     mode: str = "velocity"
-    guidance_scale: float = 1.0
+    guidance_scale: float | None = 1.0
+    teacher_sampling_steps: int | None = None
+    init_from_teacher: bool = False
+
+    @property
+    def student_sampling_steps(self) -> int | None:
+        if self.teacher_sampling_steps is None:
+            return None
+        return self.teacher_sampling_steps // 2
 
 
 def _distillation_weight(config: Mapping, mode: str) -> float:
-    weight = config.get("weight", 1.0 if mode == "cfg" else 0.5)
+    weight = config.get("weight", 1.0 if mode in ("cfg", "euler") else 0.5)
     if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 <= weight <= 1:
         raise ValueError("distillation.weight must be a number between 0 and 1.")
     return float(weight)
@@ -32,14 +44,67 @@ def _cfg_guidance_scale(config: Mapping) -> float:
     return validate_guidance_scale(config.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE), "distillation.guidance_scale")
 
 
-def distilled_guidance_scale(full_cfg: Mapping) -> float | None:
-    """Return the fixed guidance scale of an actively CFG-distilled checkpoint."""
+def _checkpoint_distillation(full_cfg: Mapping, modes: tuple[str, ...]) -> Mapping | None:
     config = full_cfg.get("distillation")
-    if not isinstance(config, Mapping) or config.get("mode") != "cfg":
+    if not isinstance(config, Mapping) or config.get("mode") not in modes:
         return None
-    if config.get("teacher_checkpoint") in (None, "") or _distillation_weight(config, "cfg") == 0.0:
+    if config.get("teacher_checkpoint") in (None, "") or _distillation_weight(config, config["mode"]) == 0.0:
         return None
-    return _cfg_guidance_scale(config)
+    return config
+
+
+def _teacher_sampling_steps(config: Mapping) -> int:
+    steps = config.get("teacher_sampling_steps", DEFAULT_TEACHER_SAMPLING_STEPS)
+    if type(steps) is not int or steps < 2 or steps % 2:
+        raise ValueError("distillation.teacher_sampling_steps must be an even integer of at least 2.")
+    return steps
+
+
+def _euler_guidance_scale(config: Mapping) -> float | None:
+    scale = config.get("guidance_scale")
+    return None if scale is None else validate_guidance_scale(scale, "distillation.guidance_scale")
+
+
+def distilled_guidance_scale(full_cfg: Mapping) -> float | None:
+    """Return the fixed guidance learned by the checkpoint, if any."""
+    config = _checkpoint_distillation(full_cfg, ("cfg", "euler"))
+    if config is None:
+        return None
+    if config["mode"] == "cfg":
+        return _cfg_guidance_scale(config)
+    return _euler_guidance_scale(config)
+
+
+def distilled_sampling_steps(full_cfg: Mapping) -> int | None:
+    """Return the coarse Euler step count learned by the checkpoint, if any."""
+    config = _checkpoint_distillation(full_cfg, ("euler",))
+    return None if config is None else _teacher_sampling_steps(config) // 2
+
+
+def euler_distillation_target(
+    teacher: torch.nn.Module,
+    xt: torch.Tensor,
+    timesteps: torch.Tensor,
+    actions: torch.Tensor,
+    action_drop_mask: torch.Tensor,
+    frame_mask: torch.Tensor,
+    teacher_sampling_steps: int,
+) -> torch.Tensor:
+    """Convert two fine Euler updates into one FP32 velocity on the forecast frames."""
+    delta = 1.0 / teacher_sampling_steps
+    coarse_steps = teacher_sampling_steps // 2
+    # Look up the midpoint from the sampler's grid to preserve its rounding.
+    midpoint_grid = timesteps.new_tensor(euler_timesteps(teacher_sampling_steps)[1::2])
+    coarse_indices = ((1.0 - timesteps) * coarse_steps).round().long().clamp(0, coarse_steps - 1)
+    midpoint_times = torch.where(frame_mask, midpoint_grid[coarse_indices], timesteps)
+    excluded = ~frame_mask[:, None, :, None, None]
+
+    start = xt.float()
+    first_velocity = teacher(xt, timesteps, actions, action_drop_mask=action_drop_mask)
+    midpoint = torch.sub(start, first_velocity.float().masked_fill(excluded, 0.0), alpha=delta)
+    second_velocity = teacher(midpoint, midpoint_times, actions, action_drop_mask=action_drop_mask)
+    endpoint = torch.sub(midpoint, second_velocity.float().masked_fill(excluded, 0.0), alpha=delta)
+    return ((start - endpoint) / (2.0 * delta)).masked_fill(excluded, 0.0)
 
 
 def load_velocity_distillation(
@@ -61,9 +126,16 @@ def load_velocity_distillation(
     weight = _distillation_weight(config, mode)
     if weight == 0:
         return None
-    if mode not in ("velocity", "cfg"):
-        raise ValueError("distillation.mode must be 'velocity' or 'cfg'.")
+    if mode not in ("velocity", "cfg", "euler"):
+        raise ValueError("distillation.mode must be 'velocity', 'cfg', or 'euler'.")
     guidance_scale = _cfg_guidance_scale(config) if mode == "cfg" else 1.0
+    teacher_sampling_steps = None
+    init_from_teacher = False
+    if mode == "euler":
+        teacher_sampling_steps = _teacher_sampling_steps(config)
+        init_from_teacher = config.get("init_from_teacher", True)
+        if not isinstance(init_from_teacher, bool):
+            raise ValueError("distillation.init_from_teacher must be a boolean.")
 
     if not isinstance(checkpoint_path, (str, Path)):
         raise ValueError("distillation.teacher_checkpoint must be a file path.")
@@ -97,6 +169,16 @@ def load_velocity_distillation(
             raise ValueError(f"CFG distillation requires a standard teacher. {checkpoint} already uses distilled guidance.")
         if not 0.0 < teacher_cfg.action_dropout < 1.0:
             raise ValueError(f"CFG teacher checkpoint {checkpoint} requires model.action_dropout strictly between 0 and 1.")
+    elif mode == "euler":
+        guidance_scale = distilled_guidance_scale(saved_config)
+        if "guidance_scale" in config and _euler_guidance_scale(config) != guidance_scale:
+            raise ValueError("Euler distillation inherits its teacher's guidance scale. Omit distillation.guidance_scale.")
+        saved_steps = distilled_sampling_steps(saved_config)
+        if saved_steps is not None and saved_steps != teacher_sampling_steps:
+            raise ValueError(
+                f"Teacher checkpoint {checkpoint} was distilled for {saved_steps} Euler steps. "
+                f"Set distillation.teacher_sampling_steps to {saved_steps}."
+            )
 
     mismatches = []
     for key in ("in_channels", "spatial_size", "action_dim"):
@@ -122,5 +204,6 @@ def load_velocity_distillation(
 
     teacher.requires_grad_(False).eval().to(rt.device)
     return VelocityDistillation(
-        teacher, weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale
+        teacher, weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale,
+        teacher_sampling_steps, init_from_teacher,
     )

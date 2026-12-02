@@ -191,6 +191,28 @@ python train.py --config configs/mps_cfg_distill.yaml
 
 The frozen teacher predicts `v_cond` with recorded actions and `v_uncond` with its learned null action, using identical latents and timesteps for both. The student receives recorded actions and learns the FP32 target `v_uncond + guidance_scale * (v_cond - v_uncond)`. A scale of `0` selects the unconditional velocity and a scale of `1` selects the conditional velocity. CFG mode defaults to scale `3.0` and `weight: 1.0`, which trains solely against the guided target. The student uses its trained scale for all forecasts.
 
+### Distill eight Euler steps into four
+
+Use the single-pass CFG checkpoint from the previous section as the eight-step teacher. An ordinary conditional checkpoint also works. Copy the teacher's training config to `configs/mps_euler_distill.yaml`, set `train.output_dir` to `runs/mps_euler_distill`, and use this distillation block.
+
+```yaml
+distillation:
+  mode: euler
+  teacher_checkpoint: runs/mps_cfg_distill/ckpt_000200.pt
+  teacher_weights: ema
+  teacher_sampling_steps: 8
+  init_from_teacher: true
+  weight: 1.0
+```
+
+```bash
+python train.py --config configs/mps_euler_distill.yaml
+```
+
+The teacher uses two Euler updates with step size $\delta=1/8$. The student uses the endpoint to learn the FP32 effective velocity $(z_{\mathrm{start}}-z_{\mathrm{end}})/(2\delta)$ for one update. All training clips use clean history and a timestep from the coarse Euler grid `1`, `3/4`, `1/2`, `1/4`. The benchmark config selects the context and prediction lengths. The student loss covers the prediction frames. If the teacher has a distilled CFG scale, the student inherits it.
+
+Euler mode defaults to eight teacher steps, teacher initialization, and `weight: 1.0`. Choose an even teacher step count to train a student at half that count. To start a differently sized student from its own initialization, set `init_from_teacher: false`. Training benchmarks use the student's step count automatically. The evaluator reads the saved count for offline comparisons.
+
 ## Optional latent forecast benchmark
 
 Set `benchmark.enabled` to `true` to evaluate the trainable model weights every `benchmark.every` training steps and at the final step. For a local experiment, copy `configs/mps_local.yaml` to `configs/mps_benchmark.yaml`, enable the benchmark in the copy, and set `train.output_dir` to `runs/mps_benchmark`.
@@ -245,6 +267,23 @@ The evaluator reads the student's distilled scale from its checkpoint. For a tea
 When resuming with a different CFG distillation scale, the trainer keeps the saved cases and noise seeds and starts a new best-checkpoint comparison at the new scale.
 
 Compare latent and generated-history rollout errors alongside the action gap. `--timing` first warms up on the same cases, then reports synchronized rank 0 forecast latency per batch and model forward counts. The timing window covers Euler integration and model forwards. At scale `3.0`, teacher CFG uses two forwards per Euler step and the student uses one. The report keeps timing separate from the replay metrics.
+
+### Compare eight-step and four-step forecasts
+
+Keep the same data, input clip shape, and execution backend for the teacher and student. To score a 32-frame forecast, set `benchmark.rollout_horizon: 32` in the student config. Evaluate the distilled student at four steps, then reuse its report to evaluate the same teacher weights at eight and four steps.
+
+```bash
+python scripts/eval_benchmark.py --checkpoint runs/mps_euler_distill/ckpt_000200.pt \
+  --weights ema --sampling-steps 4 --timing --output runs/mps_euler_distill/euler4_distilled.json
+python scripts/eval_benchmark.py --checkpoint runs/mps_cfg_distill/ckpt_000200.pt \
+  --weights ema --protocol-from runs/mps_euler_distill/euler4_distilled.json \
+  --sampling-steps 8 --timing --output runs/mps_cfg_distill/euler8.json
+python scripts/eval_benchmark.py --checkpoint runs/mps_cfg_distill/ckpt_000200.pt \
+  --weights ema --protocol-from runs/mps_euler_distill/euler4_distilled.json \
+  --sampling-steps 4 --timing --output runs/mps_cfg_distill/euler4_direct.json
+```
+
+`--protocol-from` reuses the source report's case IDs, noise seeds, forecast windows, batch size, and rollout horizon on the same split. Each checkpoint supplies its own guidance settings and default step count. `--sampling-steps` overrides that count. Use `--check` with the original saved report and its step count to verify replay. Use `timing.mean_forecast_batch_ms` and `timing.model_forwards` for latency and compute, along with `benchmark_rollout_generated_mse` and `benchmark_action_gap` for forecast quality.
 
 ### Evaluate beyond one model window
 

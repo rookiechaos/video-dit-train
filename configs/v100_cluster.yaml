@@ -38,11 +38,13 @@ train:
   seed: 42
 
 distillation:
-  mode: "velocity"          # Choose "cfg" for fixed-scale classifier-free guidance distillation.
+  mode: "velocity"          # Choose "cfg" for fixed guidance or "euler" for fewer sampling steps.
   teacher_checkpoint: ""   # Leave empty to disable distillation.
   teacher_weights: "ema"    # Choose "ema" or "model" from the teacher checkpoint.
   weight: 0.5               # Fraction of the training loss assigned to the teacher.
   # guidance_scale: 3.0     # Used by CFG distillation. Set weight to 1.0 for the pure CFG target.
+  # teacher_sampling_steps: 8 # Euler distillation trains the student with half as many steps.
+  # init_from_teacher: true # Euler distillation starts from the teacher weights when shapes match.
 
 benchmark:
   enabled: false
