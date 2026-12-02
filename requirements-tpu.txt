@@ -1,0 +1,3 @@
+-r requirements.txt
+torch==2.9.0
+torch_xla[tpu]==2.9.0

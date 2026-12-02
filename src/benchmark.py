@@ -6,14 +6,13 @@ import math
 from time import perf_counter
 
 import torch
-import torch.distributed as dist
 from torch.utils.data import Dataset
 
 from src.counterfactual import COUNTERFACTUAL_METRICS, counterfactual_action_metrics
 from src.data import CachedVideoActionDataset, benchmark_data_identity
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import DiTConfig
-from src.runtime import RuntimeContext, sync_device
+from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_device
 from src.sampling import forecast_latents as _forecast_latents
 
 
@@ -189,6 +188,15 @@ class QualityBenchmark:
             _forecast_latents, sampler_model, sampling_steps=self.sampling_steps, dtype=rt.dtype,
             guidance_scale=scale, kv_cache=kv_cache, measure_phase=timer.phase if timer is not None else nullcontext,
         )
+        if rt.device_type == "xla":
+            run_window = forecast
+
+            def forecast(context, actions, noise):
+                prediction = run_window(context, actions, noise)
+                # Bound the lazy graph to one Euler window during long rollouts.
+                dispatch_xla_step(rt)
+                return prediction
+
         if timer is not None:
             forecast = partial(timer.measure, forecast)
         was_training = model.training
@@ -263,18 +271,16 @@ class QualityBenchmark:
                 ))
 
             valid = min(len(indices), max(0, local_count - start))
-            if valid == 0 or rt.sequence_rank != 0:
-                continue
-            initial_target = target[:, :, :self.prediction_frames]
-            changed = (block_actions[:, context_end:] != control_future_actions).flatten(1).any(1, keepdim=True)
-            rows = torch.cat((changed, _frame_mse(prediction, initial_target), _frame_mse(control, initial_target),
-                              *rollout_errors, *counterfactual_scores), dim=1)
-            first_row = data_rank + start * data_size
-            case_stats[first_row : first_row + valid * data_size : data_size] = rows[:valid]
+            if valid > 0 and rt.sequence_rank == 0:
+                initial_target = target[:, :, :self.prediction_frames]
+                changed = (block_actions[:, context_end:] != control_future_actions).flatten(1).any(1, keepdim=True)
+                rows = torch.cat((changed, _frame_mse(prediction, initial_target), _frame_mse(control, initial_target),
+                                  *rollout_errors, *counterfactual_scores), dim=1)
+                first_row = data_rank + start * data_size
+                case_stats[first_row : first_row + valid * data_size : data_size] = rows[:valid]
+            dispatch_xla_step(rt)
 
-        if rt.is_dist:
-            dist.all_reduce(case_stats, op=dist.ReduceOp.SUM)
-        return self._summarize(case_stats.tolist())
+        return self._summarize(all_reduce_sum(case_stats, rt).tolist())
 
     def _summarize(self, rows: list[list[float]]) -> BenchmarkResult:
         num_clips = len(rows)

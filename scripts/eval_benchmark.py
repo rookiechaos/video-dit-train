@@ -14,7 +14,7 @@ from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
-from src.runtime import cleanup_runtime, setup_runtime, wrap_model
+from src.runtime import cleanup_runtime, launch_tpu, setup_runtime, wrap_model
 
 
 def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> None:
@@ -64,7 +64,11 @@ def _resolve_guidance(
     return mode, scale
 
 
-def main() -> None:
+def _eval_tpu_worker(_index: int, argv: tuple[str, ...]) -> None:
+    main(argv, tpu_worker=True)
+
+
+def main(argv=None, *, tpu_worker: bool = False) -> None:
     parser = argparse.ArgumentParser(description="Evaluate a Video DiT checkpoint on a fixed benchmark split")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--split", choices=("val", "test"), default="val")
@@ -77,6 +81,8 @@ def main() -> None:
     parser.add_argument("--kv-cache", action="store_true", help="Cache clean history during each dense Euler window")
     parser.add_argument("--sequence-parallel", choices=("none", "ring", "ulysses"), help="Override the checkpoint's temporal attention backend")
     parser.add_argument("--sequence-parallel-size", type=int, help="Override the checkpoint's sequence group size")
+    parser.add_argument("--device", choices=("auto", "xla"), default="auto", help="Use TPU explicitly or select the local accelerator")
+    parser.add_argument("--processes", choices=("1", "all"), help="Number of TPU workers for --device xla")
     parser.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
     parser.add_argument("--timing", action="store_true", help="Warm up once, then measure synchronized forecast latency")
     parser.add_argument("--data-dir", help="Location of the latent cache if it moved since training")
@@ -84,7 +90,8 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="Verify against the saved training benchmark report")
     parser.add_argument("--rtol", type=float, default=1e-4, help="Relative replay tolerance")
     parser.add_argument("--atol", type=float, default=1e-6, help="Absolute replay tolerance")
-    args = parser.parse_args()
+    argv = tuple(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(argv)
 
     if args.check and (args.split != "val" or args.weights != "model"):
         parser.error("--check requires --split val and --weights model.")
@@ -116,6 +123,14 @@ def main() -> None:
         parser.error("--output must differ from the checkpoint and input reports.")
     if args.check and not report_path.is_file():
         parser.error(f"No training benchmark report found at {report_path}.")
+    if args.processes is not None and args.device != "xla":
+        parser.error("--processes requires --device xla.")
+    if args.device == "xla" and not tpu_worker:
+        try:
+            launch_tpu(_eval_tpu_worker, (argv,), args.processes or "1")
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        return
 
     try:
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
@@ -186,15 +201,22 @@ def main() -> None:
         assert benchmark is not None
 
         train_cfg = cfg["train"]
-        sequence_backend = args.sequence_parallel or train_cfg.get("sequence_parallel", "none")
+        use_xla = args.device == "xla"
+        sequence_backend = args.sequence_parallel or ("none" if use_xla else train_cfg.get("sequence_parallel", "none"))
         sequence_size = args.sequence_parallel_size
         if sequence_size is None:
-            sequence_size = 1 if args.sequence_parallel == "none" else train_cfg.get("sequence_parallel_size", 1)
+            sequence_size = 1 if use_xla or args.sequence_parallel == "none" else train_cfg.get("sequence_parallel_size", 1)
+        strategy = train_cfg.get("dist_strategy", "ddp")
+        if use_xla:
+            strategy = "xla"
+        elif strategy == "xla":
+            strategy = "ddp"
         rt = setup_runtime(
-            prefer_fp16=bool(train_cfg.get("prefer_fp16", False)),
-            dist_strategy=train_cfg.get("dist_strategy", "ddp"),
+            prefer_fp16=not use_xla and bool(train_cfg.get("prefer_fp16", False)),
+            dist_strategy=strategy,
             sequence_parallel=sequence_backend,
             sequence_parallel_size=sequence_size,
+            accelerator="tpu" if use_xla else "auto",
         )
         try:
             raw_model = CausalVideoDiT(model_cfg)

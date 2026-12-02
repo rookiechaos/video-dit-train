@@ -112,6 +112,25 @@ class ActionEmbedder(nn.Module):
         return self.net(actions)
 
 
+def _xla_dense_attention(q, k, v, *, causal: bool, mask: torch.Tensor | None):
+    # Use XLA-native dense operations and keep softmax in FP32.
+    scores = (q @ k.transpose(-2, -1)).float() * (q.shape[-1] ** -0.5)
+    if causal:
+        query_positions = torch.arange(q.shape[-2], device=q.device)
+        key_positions = torch.arange(k.shape[-2], device=q.device)
+        mask = query_positions[:, None] >= key_positions[None, :]
+    if mask is not None:
+        scores = scores.masked_fill(~mask, -torch.inf)
+    return scores.softmax(dim=-1).to(v.dtype) @ v
+
+
+def _dense_attention(q, k, v, *, causal: bool, mask: torch.Tensor | None = None):
+    if q.device.type == "xla":
+        return _xla_dense_attention(q, k, v, causal=causal, mask=mask)
+    with sdpa_attention_context(q.device.type):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
+
+
 class Attention(nn.Module):
     def __init__(self, dim: int, num_heads: int, is_causal: bool = False):
         super().__init__()
@@ -132,8 +151,7 @@ class Attention(nn.Module):
     def forward(self, x: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
         q, k, v = self._project_qkv(x)
         if sequence_parallel is None:
-            with sdpa_attention_context(x.device.type):
-                out = F.scaled_dot_product_attention(q, k, v, is_causal=self.is_causal)
+            out = _dense_attention(q, k, v, causal=self.is_causal)
         elif sequence_parallel.sequence_parallel == "ring":
             out = ring_attention(q, k, v, sequence_parallel.sequence_group)
         else:
@@ -152,8 +170,7 @@ class Attention(nn.Module):
         if history_kv is not None:
             k = torch.cat((history_kv[0], k), dim=-2)
             v = torch.cat((history_kv[1], v), dim=-2)
-        with sdpa_attention_context(x.device.type):
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=temporal_mask, is_causal=temporal_mask is None)
+        out = _dense_attention(q, k, v, mask=temporal_mask, causal=temporal_mask is None)
         return self.proj(out.transpose(1, 2).flatten(2)), local_kv
 
 

@@ -1,0 +1,61 @@
+# PyTorch/XLA PushT baseline using cached latents from the pinned PushT recipe.
+model:
+  in_channels: 4
+  patch_size: 2
+  num_frames: 16
+  spatial_size: 16
+  hidden_dim: 192
+  depth: 2
+  num_heads: 4
+  mlp_ratio: 4.0
+  action_dim: 2
+  action_dropout: 0.1
+  grad_checkpoint: false
+
+data:
+  data_dir: ./data/pusht_baseline
+  num_workers: 0
+
+pusht:
+  repo_id: lerobot/pusht_image
+  dataset_revision: 1b84c4882e2ab57ccfa3135e4becec6448a32f22
+  vae_id: stabilityai/sd-vae-ft-mse
+  vae_revision: 31f26fdeee1355a5c34592e401dd41e45d25a493
+  image_size: 128
+  stride: 4
+  max_episodes: 206
+  val_ratio: 0.15
+  test_ratio: 0.15
+  encode_batch_size: 16
+
+train:
+  device: xla
+  dist_strategy: xla
+  output_dir: ./runs/tpu_pusht
+  batch_size: 4
+  grad_accum: 2
+  max_steps: 2000
+  warmup_steps: 100
+  lr: 3e-4
+  weight_decay: 0.01
+  ema_decay: 0.9999
+  ema_update_every: 1
+  df_ctx_aug_prob: 0.5
+  df_max_ctx_noise: 0.15
+  df_sampler_match_prob: 0.0
+  log_every: 10
+  val_every: 100
+  val_batches: 8
+  save_every: 250
+  seed: 42
+
+benchmark:
+  enabled: true
+  every: 250
+  num_samples: 32
+  batch_size: 2
+  context_frames: 4
+  prediction_frames: 8
+  sampling_steps: 8
+  rollout_horizon: 64
+  seed: 2026

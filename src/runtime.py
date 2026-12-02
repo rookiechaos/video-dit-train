@@ -42,7 +42,7 @@ class RuntimeContext:
 
 
 class NoOpScaler:
-    """Zero-overhead GradScaler drop-in for MPS or bfloat16 execution."""
+    """Zero-overhead GradScaler drop-in for unscaled execution."""
     def scale(self, loss: torch.Tensor) -> torch.Tensor:
         return loss
 
@@ -65,6 +65,61 @@ class NoOpScaler:
         pass
 
 
+def _import_tpu_runtime():
+    if os.environ.setdefault("PJRT_DEVICE", "TPU") != "TPU":
+        raise ValueError("TPU execution requires PJRT_DEVICE=TPU.")
+    try:
+        import torch_xla
+    except ImportError as exc:
+        raise RuntimeError("Install the TPU environment with python -m pip install -r requirements-tpu.txt.") from exc
+    return torch_xla
+
+
+def launch_tpu(worker, args: tuple, processes: str) -> None:
+    """Launch one worker per TPU device or a single debug worker."""
+    if processes not in ("1", "all"):
+        raise ValueError("Use '1' or 'all' for TPU processes.")
+    if dist.is_torchelastic_launched():
+        raise ValueError("Use the TPU launcher directly with Python.")
+    torch_xla = _import_tpu_runtime()
+    torch_xla.launch(worker, args=args, debug_single_process=processes == "1")
+
+
+def _seed_process(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def _setup_tpu_runtime(seed: int) -> RuntimeContext:
+    torch_xla = _import_tpu_runtime()
+    from torch_xla import runtime as xr
+    from torch_xla.core import xla_model as xm
+
+    if xr.is_spmd():
+        raise ValueError("This TPU launcher uses replicated data parallelism. Disable XLA SPMD mode.")
+    device = torch_xla.device()
+    world_size = xr.world_size()
+    if world_size > 1 and (xr.addressable_device_count() != 1 or xr.local_device_count() != world_size):
+        raise ValueError("Multi-device TPU training requires a single host and one TPU device per process.")
+    rank = xr.global_ordinal() if world_size > 1 else 0
+    local_rank = xr.local_ordinal() if world_size > 1 else 0
+    full_seed = seed + rank
+    _seed_process(full_seed)
+    xm.set_rng_state(full_seed, device=device)
+    return RuntimeContext(
+        device=device,
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        scaler=NoOpScaler(),
+        is_dist=world_size > 1,
+        dist_strategy="xla",
+        rank=rank,
+        local_rank=local_rank,
+        world_size=world_size,
+    )
+
+
 def setup_runtime(
     prefer_fp16: bool = False,
     dist_strategy: str = "ddp",
@@ -72,7 +127,15 @@ def setup_runtime(
     *,
     sequence_parallel: str = "none",
     sequence_parallel_size: int = 1,
+    accelerator: str = "auto",
 ) -> RuntimeContext:
+    if accelerator == "tpu":
+        if dist_strategy != "xla" or sequence_parallel != "none" or sequence_parallel_size != 1 or prefer_fp16:
+            raise ValueError("TPU requires dist_strategy='xla', dense attention and bfloat16 precision.")
+        return _setup_tpu_runtime(seed)
+    if accelerator != "auto" or dist_strategy == "xla":
+        raise ValueError("Use accelerator='tpu' with dist_strategy='xla', or accelerator='auto'.")
+
     if torch.cuda.is_available():
         device_type = "cuda"
     elif torch.backends.mps.is_available():
@@ -135,9 +198,7 @@ def setup_runtime(
 
     # Each sequence group processes shards of the same examples and noise.
     full_seed = seed + rank // sequence_parallel_size
-    random.seed(full_seed)
-    np.random.seed(full_seed)
-    torch.manual_seed(full_seed)
+    _seed_process(full_seed)
     if device_type == "cuda":
         torch.cuda.manual_seed_all(full_seed)
 
@@ -172,7 +233,7 @@ def model_initialization_rng(rt: RuntimeContext, seed: int):
 
 def wrap_model(model: torch.nn.Module, rt: RuntimeContext, block_cls: type) -> torch.nn.Module:
     model = model.to(rt.device)
-    if not rt.is_dist or rt.dist_strategy == "none":
+    if not rt.is_dist or rt.dist_strategy in ("none", "xla"):
         return model
 
     if rt.dist_strategy == "ddp":
@@ -200,6 +261,49 @@ def wrap_model(model: torch.nn.Module, rt: RuntimeContext, block_cls: type) -> t
     raise ValueError(f"Unsupported dist_strategy: {rt.dist_strategy}")
 
 
+def device_batches(loader, rt: RuntimeContext, *, batches_per_execution: int = 1):
+    """Prefetch CPU batches onto XLA devices while retaining the original sampler."""
+    if rt.device_type == "xla":
+        from torch_xla.distributed.parallel_loader import MpDeviceLoader
+
+        return MpDeviceLoader(loader, rt.device, batches_per_execution=batches_per_execution)
+    return loader
+
+
+def reduce_gradients(optimizer: torch.optim.Optimizer, rt: RuntimeContext) -> None:
+    """Average replicated XLA gradients before clipping and the optimizer update."""
+    if rt.device_type == "xla" and rt.is_dist:
+        import torch_xla.core.xla_model as xm
+
+        xm.reduce_gradients(optimizer)
+
+
+def optimizer_step(optimizer: torch.optim.Optimizer, rt: RuntimeContext) -> None:
+    if rt.device_type != "xla":
+        rt.scaler.step(optimizer)
+        return
+    # Keep changing learning rates out of the compiled XLA update graph.
+    rates = [group["lr"] for group in optimizer.param_groups]
+    try:
+        for group, rate in zip(optimizer.param_groups, rates, strict=True):
+            group["lr"] = torch.as_tensor(rate, device=rt.device, dtype=torch.float32)
+        optimizer.step()
+    finally:
+        for group, rate in zip(optimizer.param_groups, rates, strict=True):
+            group["lr"] = rate
+
+
+def all_reduce_sum(tensor: torch.Tensor, rt: RuntimeContext) -> torch.Tensor:
+    """Sum rank statistics using the collective for the active backend."""
+    if rt.is_dist:
+        if rt.device_type == "xla":
+            import torch_xla.core.xla_model as xm
+
+            return xm.all_reduce(xm.REDUCE_SUM, tensor)
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    return tensor
+
+
 @contextlib.contextmanager
 def sdpa_attention_context(device_type: str):
     if device_type == "cuda":
@@ -215,6 +319,18 @@ def sync_device(rt: RuntimeContext) -> None:
         torch.cuda.synchronize(rt.device)
     elif rt.device_type == "mps":
         torch.mps.synchronize()
+    elif rt.device_type == "xla":
+        import torch_xla
+
+        torch_xla.sync(wait=True)
+
+
+def dispatch_xla_step(rt: RuntimeContext) -> None:
+    """Submit pending XLA operations without blocking the worker."""
+    if rt.device_type == "xla":
+        import torch_xla
+
+        torch_xla.sync()
 
 
 def get_memory_metrics(rt: RuntimeContext) -> dict[str, float]:
@@ -228,5 +344,7 @@ def get_memory_metrics(rt: RuntimeContext) -> dict[str, float]:
 
 
 def cleanup_runtime(rt: RuntimeContext) -> None:
-    if rt.is_dist and dist.is_initialized():
+    if rt.device_type == "xla":
+        sync_device(rt)
+    elif rt.is_dist and dist.is_initialized():
         dist.destroy_process_group()

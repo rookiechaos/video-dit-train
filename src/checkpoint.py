@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 from src.ema import EMAModel
-from src.runtime import RuntimeContext
+from src.runtime import RuntimeContext, sync_device
 
 
 def _retire_benchmark_reports(path: Path) -> None:
@@ -31,6 +31,12 @@ def save_checkpoint(
     *,
     benchmark: dict | None = None,
 ) -> None:
+    xla = rt.device_type == "xla"
+    if xla:
+        # Finish replica graphs before the main process transfers checkpoint tensors.
+        sync_device(rt)
+        if not rt.is_main:
+            return
     if rt.dist_strategy == "fsdp":
         from torch.distributed.fsdp import (
             FullStateDictConfig,
@@ -43,7 +49,9 @@ def save_checkpoint(
             optim_state = FSDP.optim_state_dict(model, optimizer)
     else:
         raw_model = model.module if hasattr(model, "module") else model
-        model_state = {k: v.cpu() for k, v in raw_model.state_dict().items()}
+        model_state = raw_model.state_dict()
+        if not xla:
+            model_state = {k: v.cpu() for k, v in model_state.items()}
         optim_state = optimizer.state_dict()
 
     if rt.is_main:
@@ -61,7 +69,13 @@ def save_checkpoint(
             state["benchmark"] = benchmark
         with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
             temporary = Path(staging) / path.name
-            torch.save(state, temporary)
+            if xla:
+                from torch_xla.core import xla_model as xm
+
+                # This writer copies model and nested optimizer tensors to CPU.
+                xm.save(state, str(temporary), master_only=False)
+            else:
+                torch.save(state, temporary)
             # Retire the previous report before publishing replacement weights.
             _retire_benchmark_reports(path)
             temporary.replace(path)
@@ -104,7 +118,19 @@ def restore_checkpoint(
     else:
         raw_model = model.module if hasattr(model, "module") else model
         raw_model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
+        optimizer_state = ckpt["optimizer"]
+        if rt.device_type == "xla" or ckpt.get("config", {}).get("train", {}).get("device") == "xla":
+            # Step tensors must follow the destination optimizer's capturable policy.
+            optimizer_state = {**optimizer_state, "param_groups": [
+                {
+                    **saved,
+                    "capturable": current.get("capturable", False),
+                    "foreach": current.get("foreach"),
+                    "fused": current.get("fused"),
+                }
+                for saved, current in zip(optimizer_state["param_groups"], optimizer.param_groups, strict=True)
+            ]}
+        optimizer.load_state_dict(optimizer_state)
 
     if "ema" in ckpt:
         ema.load_state_dict(ckpt["ema"])
@@ -112,4 +138,6 @@ def restore_checkpoint(
     scaler_state = ckpt.get("scaler")
     if scaler_state:
         rt.scaler.load_state_dict(scaler_state)
+    if rt.device_type == "xla":
+        sync_device(rt)
     return int(ckpt["step"])

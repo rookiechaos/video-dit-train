@@ -4,7 +4,7 @@ Train and evaluate an action-conditioned video Diffusion Transformer in latent s
 
 The evaluation tools forecast held-out latent frames, test action conditioning, and measure drift across rollout windows. A saved benchmark protocol lets you replay a checkpoint or compare different samplers on the same cases and noise.
 
-[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [Single-GPU PushT baseline](#single-gpu-pusht-baseline) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention)
+[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [Single-GPU PushT baseline](#single-gpu-pusht-baseline) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention) · [Cloud TPU](#cloud-tpu-with-pytorchxla)
 
 ## Quickstart on Apple Silicon
 
@@ -392,6 +392,33 @@ For a local correctness check, apply the same settings to a copy of the syntheti
 
 Benchmark reports record the backend and group size. Launch `scripts/eval_benchmark.py --check` with the saved backend and the same process count for numerical replay. For a single-device evaluation, pass `--sequence-parallel none` to use dense SDPA with the same model weights. Use `--sequence-parallel` and `--sequence-parallel-size` to compare backends on a shared benchmark protocol.
 
+## Cloud TPU with PyTorch/XLA
+
+Use one Linux x86-64 TPU VM with glibc 2.31 or newer, Python 3.11, and the PyTorch/XLA 2.9 runtime. Multi-device training requires one TPU device per process, as on TPU v4. Create a separate environment for the pinned Torch and XLA packages. [PyTorch/XLA 2.9 packages](https://pypi.org/project/torch-xla/2.9.0/)
+
+```bash
+python3.11 -m venv .venv-tpu
+source .venv-tpu/bin/activate
+python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements-tpu.txt
+python -m pip check
+
+python scripts/train_tpu.py --config configs/tpu_synthetic.yaml --processes 1
+python scripts/eval_benchmark.py \
+  --checkpoint runs/tpu_synthetic/ckpt_000020.pt --device xla --processes 1 --check
+```
+
+The synthetic run needs no external data and saves a checkpoint with a replayable benchmark report after 20 steps. For PushT, place the same verified latent cache as the [single-GPU baseline](#single-gpu-pusht-baseline) at `data/pusht_baseline/` and choose `all` to use all devices on the VM. Set a distinct `train.output_dir` for each run you intend to compare. [Synthetic preset](configs/tpu_synthetic.yaml) · [PushT preset](configs/tpu_pusht.yaml)
+
+```bash
+python scripts/pusht_baseline.py check --config configs/tpu_pusht.yaml
+python scripts/train_tpu.py --config configs/tpu_pusht.yaml --processes all
+```
+
+The trainer uses BF16 autocast, dense attention, and XLA device prefetch. Each device receives its own data shard. Gradients are averaged after accumulation and before clipping. The effective batch size is `train.batch_size × train.grad_accum × TPU devices`. Use `train.device: xla`, `train.dist_strategy: xla`, `train.sequence_parallel: none`, and `train.generated_history_prob: 0`. This replica layout keeps a complete model on each device. First-use XLA compilation and finite-gradient checks contribute to step time. Use warmed-up steps for throughput comparisons. [XLA execution and data loading](https://github.com/pytorch/xla/blob/v2.9.0/docs/source/learn/xla-advanced.md)
+
+Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/train_tpu.py --resume <checkpoint>` and the original run's config and process count. Use `scripts/eval_benchmark.py --device xla --check` with the same `--processes` setting to replay training metrics.
+
 ## Checkpoints, validation, and logs
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
@@ -423,7 +450,7 @@ Six opt-in research workflows cover causal cache calibration and eviction, ortho
 | Path | Role |
 | --- | --- |
 | `train.py` | Training loop, objectives, validation, and checkpoint selection |
-| `configs/` | Local MPS and V100 examples |
+| `configs/` | Local MPS, CUDA, and TPU presets |
 | `src/model.py` | Causal DiT, time embedding, and action conditioning |
 | `src/ring_attention.py`, `src/ulysses_attention.py`, `src/sequence_parallel.py` | Causal sequence-parallel attention and output gathering |
 | `src/scaling.py`, `scripts/scale_model.py` | Exact parameter counting and scaled training YAML generation |
@@ -432,6 +459,7 @@ Six opt-in research workflows cover causal cache calibration and eviction, ortho
 | `src/benchmark.py`, `src/benchmark_results.py`, `scripts/eval_benchmark.py` | Replayable evaluation, rollout, timing, and reports |
 | `src/counterfactual.py`, `src/history_training.py`, `src/sampling.py` | Synthetic action branches, EMA history augmentation, and shared Euler forecasting |
 | `src/runtime.py`, `src/checkpoint.py`, `src/ema.py`, `src/logger.py` | Runtime, training state, EMA, and metrics |
+| `scripts/train_tpu.py`, `requirements-tpu.txt` | PyTorch/XLA launcher and pinned TPU dependencies |
 | `scripts/slurm_v100.sh`, `scripts/plot_metrics.py` | Cluster launch template and metric summaries |
 
 ## References

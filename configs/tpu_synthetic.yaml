@@ -1,0 +1,49 @@
+# Small synthetic flow-matching smoke run for PyTorch/XLA on Cloud TPU.
+model:
+  in_channels: 4
+  patch_size: 2
+  num_frames: 8
+  spatial_size: 8
+  hidden_dim: 128
+  depth: 2
+  num_heads: 4
+  mlp_ratio: 4.0
+  action_dim: 2
+  action_dropout: 0.1
+  grad_checkpoint: false
+
+data:
+  data_dir: ""
+  synthetic_samples: 128
+  num_workers: 0
+
+train:
+  device: xla
+  dist_strategy: xla
+  output_dir: ./runs/tpu_synthetic
+  batch_size: 4
+  grad_accum: 1
+  max_steps: 20
+  warmup_steps: 4
+  lr: 3e-4
+  weight_decay: 0.01
+  ema_decay: 0.9999
+  ema_update_every: 1
+  df_ctx_aug_prob: 0.5
+  df_max_ctx_noise: 0.15
+  log_every: 5
+  val_every: 10
+  val_batches: 2
+  save_every: 10
+  seed: 42
+
+benchmark:
+  enabled: true
+  every: 20
+  num_samples: 8
+  batch_size: 2
+  context_frames: 4
+  prediction_frames: 4
+  sampling_steps: 4
+  rollout_horizon: 0
+  seed: 2026

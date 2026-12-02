@@ -48,9 +48,13 @@ class EMAModel:
         else:
             raw_model = model.module if hasattr(model, "module") else model
             ema_params = dict(self.ema_model.named_parameters())
+            decay = torch.tensor(cur_decay, device=rt.device, dtype=torch.float32) if rt.device_type == "xla" else None
             for name, param in raw_model.named_parameters():
                 if param.requires_grad and name in ema_params:
-                    ema_params[name].mul_(cur_decay).add_(param.data, alpha=1.0 - cur_decay)
+                    if decay is None:
+                        ema_params[name].mul_(cur_decay).add_(param.data, alpha=1.0 - cur_decay)
+                    else:
+                        ema_params[name].mul_(decay).add_(param.data * (1.0 - decay))
 
     def state_dict(self) -> dict:
         if self.ema_model is None:

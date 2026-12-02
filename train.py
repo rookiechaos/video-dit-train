@@ -7,7 +7,6 @@ from itertools import islice
 from pathlib import Path
 import yaml
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
 from src.benchmark import build_quality_benchmark
@@ -22,9 +21,14 @@ from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, sample_action_drop_mask
 from src.noise import build_sampler_aligned_noise
 from src.runtime import (
+    all_reduce_sum,
     cleanup_runtime,
+    device_batches,
+    dispatch_xla_step,
     get_memory_metrics,
     model_initialization_rng,
+    optimizer_step,
+    reduce_gradients,
     setup_runtime,
     sync_device,
     wrap_model,
@@ -58,9 +62,16 @@ def sample_df_timesteps(
 
     if num_frames > 1 and ctx_aug_prob > 0.0:
         aug_mask = torch.rand((batch_size,), device=gen_dev, generator=generator) < ctx_aug_prob
-        for b in torch.nonzero(aug_mask, as_tuple=True)[0]:
-            k = int(torch.randint(1, num_frames, (1,), device=gen_dev, generator=generator).item())
-            t[b, :k] = torch.rand((k,), device=gen_dev, generator=generator) * max_ctx_noise
+        if gen_dev.type == "xla":
+            # Keep the history augmentation graph fixed-shape for XLA compilation.
+            lengths = torch.randint(1, num_frames, (batch_size, 1), device=gen_dev)
+            prefix = aug_mask[:, None] & (torch.arange(num_frames, device=gen_dev) < lengths)
+            history_times = torch.rand_like(t) * max_ctx_noise
+            t = torch.where(prefix, history_times, t)
+        else:
+            for b in torch.nonzero(aug_mask, as_tuple=True)[0]:
+                k = int(torch.randint(1, num_frames, (1,), device=gen_dev, generator=generator).item())
+                t[b, :k] = torch.rand((k,), device=gen_dev, generator=generator) * max_ctx_noise
 
     return t.to(device)
 
@@ -195,11 +206,11 @@ def evaluate_val_loss(
         num_samples += valid_samples
 
     if rt.is_dist:
-        stats = torch.tensor([total_loss, total_ema_loss, num_samples], device=rt.device, dtype=torch.float64)
+        dtype = torch.float32 if rt.device_type == "xla" else torch.float64
+        stats = torch.tensor([total_loss, total_ema_loss, num_samples], device=rt.device, dtype=dtype)
         if rt.sequence_rank:
             stats.zero_()
-        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        total_loss, total_ema_loss, num_samples = stats.tolist()
+        total_loss, total_ema_loss, num_samples = all_reduce_sum(stats, rt).tolist()
 
     model.train(was_training)
     if num_samples == 0:
@@ -217,24 +228,34 @@ def infinite_batches(loader, sampler):
             yield batch
 
 
-def main():
+def main(argv=None, *, tpu_worker: bool = False):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--resume", type=str, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
     t_cfg = cfg["train"]
     seed = int(t_cfg.get("seed", 42))
+    device = t_cfg.get("device", "auto")
+    if device not in ("auto", "xla"):
+        parser.error("train.device must be 'auto' or 'xla'.")
+    if device == "xla":
+        if not tpu_worker:
+            parser.error("Start TPU training with scripts/train_tpu.py.")
+        if t_cfg.get("generated_history_prob", 0.0) != 0:
+            parser.error("TPU training currently requires train.generated_history_prob: 0.0.")
     rt = setup_runtime(
         prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
         dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
         seed=seed,
         sequence_parallel=t_cfg.get("sequence_parallel", "none"),
         sequence_parallel_size=t_cfg.get("sequence_parallel_size", 1),
+        accelerator="tpu" if device == "xla" else "auto",
     )
+    use_xla = rt.device_type == "xla"
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
     distillation = load_velocity_distillation(cfg.get("distillation"), m_cfg, rt)
@@ -255,7 +276,6 @@ def main():
 
     train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train")
     val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val")
-    batch_iter = infinite_batches(train_loader, train_sampler)
 
     with model_initialization_rng(rt, seed):
         raw_model = CausalVideoDiT(m_cfg)
@@ -296,11 +316,16 @@ def main():
     if ema.ema_model is not None and rt.dist_strategy != "fsdp":
         ema.ema_model.set_sequence_parallel(rt)
     model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
+    learning_rate = float(t_cfg["lr"])
+    if use_xla and (not math.isfinite(learning_rate) or learning_rate <= 0):
+        raise ValueError("TPU training requires a finite, positive train.lr.")
+    optimizer_options = {"capturable": True, "foreach": False} if use_xla else {}
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=float(t_cfg["lr"]),
+        lr=learning_rate,
         betas=(0.9, 0.95),
         weight_decay=float(t_cfg.get("weight_decay", 0.01)),
+        **optimizer_options,
     )
     scheduler = build_warmup_cosine_scheduler(
         optimizer,
@@ -393,6 +418,9 @@ def main():
 
     max_steps = int(t_cfg["max_steps"])
     grad_accum = int(t_cfg.get("grad_accum", 1))
+    if grad_accum < 1:
+        raise ValueError("train.grad_accum must be at least 1.")
+    batch_iter = infinite_batches(device_batches(train_loader, rt, batches_per_execution=grad_accum), train_sampler)
     log_every = int(t_cfg.get("log_every", 10))
     val_every = int(t_cfg.get("val_every", 50))
     val_batches = int(t_cfg.get("val_batches", 8))
@@ -413,14 +441,16 @@ def main():
 
     model.train()
     for step in range(start_step + 1, max_steps + 1):
-        sync_device(rt)
-        t0 = time.perf_counter()
+        log_train_step = step % log_every == 0 or step == start_step + 1
+        measure_step = not use_xla or log_train_step
+        if measure_step:
+            sync_device(rt)
+            t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
-        log_train_step = step % log_every == 0 or step == start_step + 1
         aligned_clips = None
         generated_clips = 0
-        if sampler_noise is not None and log_train_step and rt.is_main:
+        if sampler_noise is not None and log_train_step and (use_xla or rt.is_main):
             aligned_clips = torch.zeros((), dtype=torch.long, device=rt.device)
 
         for micro_idx in range(grad_accum):
@@ -451,7 +481,7 @@ def main():
                         generated_clips += generated_context.indices.numel()
 
             is_last_micro = (micro_idx == grad_accum - 1)
-            sync_ctx = contextlib.nullcontext() if (not rt.is_dist or is_last_micro) else model.no_sync()
+            sync_ctx = model.no_sync() if rt.is_dist and not use_xla and not is_last_micro else contextlib.nullcontext()
 
             with sync_ctx:
                 loss = compute_loss(
@@ -459,34 +489,44 @@ def main():
                     distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
                 ) / grad_accum
                 rt.scaler.scale(loss).backward()
-                step_loss += loss.item()
+                if use_xla:
+                    if log_train_step:
+                        step_loss = step_loss + loss.detach()
+                else:
+                    step_loss += loss.item()
 
         rt.scaler.unscale_(optimizer)
+        reduce_gradients(optimizer, rt)
         if rt.dist_strategy == "fsdp":
             grad_norm = model.clip_grad_norm_(max_norm=1.0)
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
+        # Materialize the reduced, clipped gradients together with the norm on XLA.
+        dispatch_xla_step(rt)
         gnorm_val = float(grad_norm)
         finite_grad = math.isfinite(gnorm_val)
         scale_before = rt.scaler.get_scale()
         if finite_grad:
-            rt.scaler.step(optimizer)
+            optimizer_step(optimizer, rt)
         rt.scaler.update()
 
         if finite_grad and rt.scaler.get_scale() >= scale_before:
             scheduler.step()
             ema.update(model, step, rt)
 
-        sync_device(rt)
-        dt = time.perf_counter() - t0
+        if measure_step:
+            sync_device(rt)
+            dt = time.perf_counter() - t0
+        else:
+            dispatch_xla_step(rt)
 
         metrics = {}
         if log_train_step:
             tok_s = global_batch_tokens / max(dt, 1e-6)
             lr_now = scheduler.get_last_lr()[0]
             metrics.update({
-                "train_loss": round(step_loss, 6),
+                "train_loss": round(float(step_loss), 6),
                 "grad_norm": round(gnorm_val, 4) if finite_grad else -1.0,
                 "lr": lr_now,
                 "step_time_ms": round(dt * 1000.0, 2),
