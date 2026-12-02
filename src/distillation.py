@@ -5,6 +5,7 @@ from pickle import UnpicklingError
 
 import torch
 
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, DiTConfig
 from src.runtime import RuntimeContext
 
@@ -16,6 +17,29 @@ class VelocityDistillation:
     action_dropout: float
     checkpoint: Path
     weights_key: str
+    mode: str = "velocity"
+    guidance_scale: float = 1.0
+
+
+def _distillation_weight(config: Mapping, mode: str) -> float:
+    weight = config.get("weight", 1.0 if mode == "cfg" else 0.5)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 <= weight <= 1:
+        raise ValueError("distillation.weight must be a number between 0 and 1.")
+    return float(weight)
+
+
+def _cfg_guidance_scale(config: Mapping) -> float:
+    return validate_guidance_scale(config.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE), "distillation.guidance_scale")
+
+
+def distilled_guidance_scale(full_cfg: Mapping) -> float | None:
+    """Return the fixed guidance scale of an actively CFG-distilled checkpoint."""
+    config = full_cfg.get("distillation")
+    if not isinstance(config, Mapping) or config.get("mode") != "cfg":
+        return None
+    if config.get("teacher_checkpoint") in (None, "") or _distillation_weight(config, "cfg") == 0.0:
+        return None
+    return _cfg_guidance_scale(config)
 
 
 def load_velocity_distillation(
@@ -33,11 +57,13 @@ def load_velocity_distillation(
     if checkpoint_path is None or checkpoint_path == "":
         return None
 
-    weight = config.get("weight", 0.5)
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 <= weight <= 1:
-        raise ValueError("distillation.weight must be a number between 0 and 1.")
+    mode = config.get("mode", "velocity")
+    weight = _distillation_weight(config, mode)
     if weight == 0:
         return None
+    if mode not in ("velocity", "cfg"):
+        raise ValueError("distillation.mode must be 'velocity' or 'cfg'.")
+    guidance_scale = _cfg_guidance_scale(config) if mode == "cfg" else 1.0
 
     if not isinstance(checkpoint_path, (str, Path)):
         raise ValueError("distillation.teacher_checkpoint must be a file path.")
@@ -66,6 +92,12 @@ def load_velocity_distillation(
     except (AssertionError, TypeError, ValueError, ArithmeticError) as exc:
         raise ValueError(f"Invalid model configuration in teacher checkpoint {checkpoint}.") from exc
 
+    if mode == "cfg":
+        if distilled_guidance_scale(saved_config) is not None:
+            raise ValueError(f"CFG distillation requires a standard teacher. {checkpoint} already uses distilled guidance.")
+        if not 0.0 < teacher_cfg.action_dropout < 1.0:
+            raise ValueError(f"CFG teacher checkpoint {checkpoint} requires model.action_dropout strictly between 0 and 1.")
+
     mismatches = []
     for key in ("in_channels", "spatial_size", "action_dim"):
         teacher_value = getattr(teacher_cfg, key)
@@ -89,4 +121,6 @@ def load_velocity_distillation(
         raise ValueError(f"Could not load {weights_key!r} weights from teacher checkpoint {checkpoint}.") from exc
 
     teacher.requires_grad_(False).eval().to(rt.device)
-    return VelocityDistillation(teacher, float(weight), student_cfg.action_dropout, checkpoint, weights_key)
+    return VelocityDistillation(
+        teacher, weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale
+    )

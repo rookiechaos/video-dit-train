@@ -11,6 +11,8 @@ import torch
 from src.benchmark import build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
+from src.distillation import distilled_guidance_scale
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.runtime import cleanup_runtime, setup_runtime, wrap_model
 
@@ -34,11 +36,42 @@ def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> N
     raise ValueError(f"Replay mismatch at {field}. Saved={expected!r}, replayed={actual!r}.")
 
 
+def _resolve_guidance(
+    benchmark_cfg: dict,
+    student_scale: float | None,
+    mode_override: str | None,
+    scale_override: float | None,
+) -> tuple[str, float]:
+    if student_scale is not None:
+        if mode_override not in (None, "distilled"):
+            raise ValueError("A CFG-distilled checkpoint requires guidance mode 'distilled'.")
+        if scale_override is not None and scale_override != student_scale:
+            raise ValueError(f"This student was distilled at guidance scale {student_scale}.")
+        return "distilled", student_scale
+
+    configured_mode = benchmark_cfg.get("guidance_mode", "conditional")
+    mode = mode_override
+    if mode is None:
+        mode = "cfg" if scale_override is not None else configured_mode
+    if mode == "distilled":
+        raise ValueError("Guidance mode 'distilled' requires a CFG-distilled checkpoint.")
+
+    scale = scale_override
+    if scale is None:
+        default_scale = DEFAULT_CFG_GUIDANCE_SCALE if mode == "cfg" else 1.0
+        scale = benchmark_cfg.get("guidance_scale", default_scale) if mode == configured_mode else default_scale
+    scale = validate_guidance_scale(scale, "benchmark.guidance_scale")
+    return mode, scale
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate a Video DiT checkpoint on a fixed benchmark split")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--weights", choices=("model", "ema"), default="model")
+    parser.add_argument("--guidance-mode", choices=("conditional", "cfg", "distilled"))
+    parser.add_argument("--guidance-scale", type=float, help="Override the CFG scale for a teacher checkpoint")
+    parser.add_argument("--timing", action="store_true", help="Warm up once, then measure synchronized forecast latency")
     parser.add_argument("--data-dir", help="Location of the latent cache if it moved since training")
     parser.add_argument("--output", type=Path, help="Path for the replay report. Defaults to JSON on stdout.")
     parser.add_argument("--check", action="store_true", help="Verify against the saved training benchmark report")
@@ -48,6 +81,8 @@ def main() -> None:
 
     if args.check and (args.split != "val" or args.weights != "model"):
         parser.error("--check requires --split val and --weights model.")
+    if args.check and (args.guidance_mode is not None or args.guidance_scale is not None):
+        parser.error("--check uses the saved guidance settings. Omit guidance overrides.")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("Replay tolerances must be finite and nonnegative.")
 
@@ -76,9 +111,21 @@ def main() -> None:
         if saved_protocol is not None:
             fields = ("context_frames", "prediction_frames", "sampling_steps", "rollout_horizon", "batch_size", "seed")
             benchmark_cfg.update({field: saved_protocol[field] for field in fields if field in saved_protocol})
+            benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
+            benchmark_cfg["guidance_scale"] = saved_protocol.get("guidance_scale", 1.0)
             if args.split == "test":
                 benchmark_cfg["num_samples"] = len(saved_protocol["case_ids"])
         protocol = saved_protocol if args.split == "val" else None
+        mode, scale = _resolve_guidance(
+            benchmark_cfg, distilled_guidance_scale(cfg), args.guidance_mode, args.guidance_scale
+        )
+        benchmark_cfg.update(guidance_mode=mode, guidance_scale=scale)
+        if protocol is not None and (
+            mode != protocol.get("guidance_mode", "conditional") or scale != protocol.get("guidance_scale", 1.0)
+        ):
+            if args.check:
+                raise ValueError("The saved guidance protocol does not match the checkpoint's distillation mode.")
+            protocol = {**protocol, "version": 2, "guidance_mode": mode, "guidance_scale": scale}
         options = protocol if protocol is not None else benchmark_cfg
 
         dataset = build_benchmark_dataset(
@@ -97,7 +144,9 @@ def main() -> None:
             raw_model = CausalVideoDiT(model_cfg)
             raw_model.load_state_dict(weights)
             model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
-            result = benchmark.evaluate_cases(model, rt)
+            if args.timing:
+                benchmark.evaluate_cases(model, rt)
+            result = benchmark.evaluate_cases(model, rt, measure_time=args.timing)
         finally:
             cleanup_runtime(rt)
 
@@ -106,6 +155,8 @@ def main() -> None:
         report = benchmark_record(
             checkpoint_path, state["step"], benchmark, result, rt, weights=args.weights, split=args.split
         )
+        if result.timing is not None:
+            report["timing"] = result.timing
         if args.check:
             saved = json.loads(report_path.read_text(encoding="utf-8"))
             for field in ("schema_version", "step", "weights", "split", "protocol", "metrics", "cases"):

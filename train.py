@@ -16,6 +16,7 @@ from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
 from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import VelocityDistillation, load_velocity_distillation
 from src.ema import EMAModel
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, sample_action_drop_mask
 from src.runtime import (
@@ -87,9 +88,14 @@ def compute_loss(
         if distillation is None:
             v_pred = model(xt, t, actions)
         else:
-            drop_mask = sample_action_drop_mask(actions, distillation.action_dropout)
+            cfg_distillation = distillation.mode == "cfg"
+            drop_rate = 0.0 if cfg_distillation else distillation.action_dropout
+            drop_mask = sample_action_drop_mask(actions, drop_rate)
             with torch.no_grad():
-                v_teacher = distillation.teacher(xt, t, actions, action_drop_mask=drop_mask)
+                if cfg_distillation:
+                    v_teacher = cfg_velocity(distillation.teacher, xt, t, actions, distillation.guidance_scale)
+                else:
+                    v_teacher = distillation.teacher(xt, t, actions, action_drop_mask=drop_mask)
             v_pred = model(xt, t, actions, action_drop_mask=drop_mask)
 
     v_pred = v_pred.float()
@@ -203,9 +209,10 @@ def main():
             f"(world={rt.world_size}) | params={params_m:.2f}M"
         )
         if distillation is not None:
+            guidance = f" | scale={distillation.guidance_scale:g}" if distillation.mode == "cfg" else ""
             print(
                 f"[Distillation] teacher={distillation.checkpoint} | "
-                f"weights={distillation.weights_key} | weight={distillation.weight:g}"
+                f"weights={distillation.weights_key} | mode={distillation.mode}{guidance} | weight={distillation.weight:g}"
             )
 
     ema_update_every = int(t_cfg.get("ema_update_every", 10 if rt.dist_strategy == "fsdp" else 1))
@@ -245,6 +252,26 @@ def main():
     replay_protocol = None
     if isinstance(benchmark_config, dict) and benchmark_config.get("enabled") is True:
         replay_protocol = resumed_benchmark.get("protocol")
+        if distillation is not None and distillation.mode == "cfg":
+            scale = distillation.guidance_scale
+            requested_mode = benchmark_config.get("guidance_mode", "distilled")
+            requested_scale = validate_guidance_scale(benchmark_config.get("guidance_scale", scale), "benchmark.guidance_scale")
+            if requested_mode != "distilled" or requested_scale != scale:
+                raise ValueError("A CFG-distilled student uses benchmark.guidance_mode=distilled at its training scale.")
+            guidance = {"guidance_mode": "distilled", "guidance_scale": scale}
+            benchmark_config = {**benchmark_config, **guidance}
+            if replay_protocol is not None and any(replay_protocol.get(key) != value for key, value in guidance.items()):
+                replay_protocol = {**replay_protocol, "version": 2, **guidance}
+        elif benchmark_config.get("guidance_mode") == "distilled":
+            raise ValueError("Training-time distilled benchmark mode requires active CFG distillation.")
+        elif replay_protocol is not None and replay_protocol.get("guidance_mode") == "distilled":
+            mode = benchmark_config.get("guidance_mode", "conditional")
+            replay_protocol = {
+                **replay_protocol,
+                "version": 2,
+                "guidance_mode": mode,
+                "guidance_scale": benchmark_config.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE if mode == "cfg" else 1.0),
+            }
         options = replay_protocol if replay_protocol is not None else benchmark_config
         benchmark_data = build_benchmark_dataset(
             cfg, m_cfg, "val", options.get("rollout_horizon", 0), options.get("context_frames", 4)
@@ -254,7 +281,7 @@ def main():
     )
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
     best_benchmark = None
-    if benchmark is not None and replay_protocol is not None and resumed_benchmark.get("best"):
+    if benchmark_protocol is not None and benchmark_protocol == resumed_benchmark.get("protocol") and resumed_benchmark.get("best"):
         previous_best = resumed_benchmark["best"]
         best_path = Path(args.resume).parent / previous_best["checkpoint"]
         if best_path.is_file():

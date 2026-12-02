@@ -37,9 +37,11 @@ train:
   seed: 42
 
 distillation:
+  mode: "velocity"          # Choose "cfg" for fixed-scale classifier-free guidance distillation.
   teacher_checkpoint: ""   # Leave empty to disable distillation.
   teacher_weights: "ema"    # Choose "ema" or "model" from the teacher checkpoint.
   weight: 0.5               # Fraction of the training loss assigned to the teacher.
+  # guidance_scale: 3.0     # Used by CFG distillation. Set weight to 1.0 for the pure CFG target.
 
 benchmark:
   enabled: false
@@ -50,3 +52,5 @@ benchmark:
   sampling_steps: 8
   rollout_horizon: 0        # Set a future-frame count to enable sliding-window rollout.
   seed: 2026
+  # guidance_mode: "cfg"    # Evaluate an ordinary teacher with two-pass CFG.
+  # guidance_scale: 3.0

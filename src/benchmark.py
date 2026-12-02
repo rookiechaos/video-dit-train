@@ -1,12 +1,19 @@
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import math
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset
 
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.model import DiTConfig
-from src.runtime import RuntimeContext
+from src.runtime import RuntimeContext, sync_device
+
+
+Forecast = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def _cpu_generator(seed: int) -> torch.Generator:
@@ -20,31 +27,32 @@ def _forecast_latents(
     noise: torch.Tensor,
     sampling_steps: int,
     dtype: torch.dtype,
+    *,
+    guidance_scale: float | None = None,
 ) -> torch.Tensor:
     context_frames = context.shape[2]
     latent = torch.cat((context, noise), dim=2)
     timesteps = latent.new_zeros((latent.shape[0], latent.shape[2]))
     future = latent[:, :, context_frames:]
     step_size = 1.0 / sampling_steps
+    predict_velocity = model if guidance_scale is None else partial(cfg_velocity, model, scale=guidance_scale)
 
     # The flow target points from clean latents to noise, so generation steps backward.
     with torch.amp.autocast(device_type=latent.device.type, dtype=dtype, enabled=dtype != torch.float32):
         for step in range(sampling_steps):
             timesteps[:, context_frames:] = 1.0 - step * step_size
-            velocity = model(latent, timesteps, actions)
+            velocity = predict_velocity(latent, timesteps, actions)
             future.sub_(velocity[:, :, context_frames:].float(), alpha=step_size)
     return future
 
 
 def _rollout_latents(
-    model: torch.nn.Module,
+    forecast: Forecast,
     latents: torch.Tensor,
     actions: torch.Tensor,
     noise: torch.Tensor,
     first_block: torch.Tensor,
     context_frames: int,
-    sampling_steps: int,
-    dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     block_size = first_block.shape[2]
     true_history = [first_block]
@@ -55,12 +63,8 @@ def _rollout_latents(
         context_end = start + context_frames
         block_noise = noise[:, :, start : start + block_size]
         window_actions = actions[:, start : context_end + block_noise.shape[2]]
-        true_block = _forecast_latents(
-            model, latents[:, :, start:context_end], window_actions, block_noise, sampling_steps, dtype
-        )
-        generated_block = _forecast_latents(
-            model, generated_context, window_actions, block_noise, sampling_steps, dtype
-        )
+        true_block = forecast(latents[:, :, start:context_end], window_actions, block_noise)
+        generated_block = forecast(generated_context, window_actions, block_noise)
         true_history.append(true_block)
         generated_history.append(generated_block)
         generated_context = torch.cat((generated_context, generated_block), dim=2)[:, :, -context_frames:]
@@ -88,10 +92,43 @@ def _json_number(value: float) -> float | None:
     return value if math.isfinite(value) else None
 
 
+@dataclass
+class _ForecastTimer:
+    runtime: RuntimeContext
+    elapsed_seconds: float = 0.0
+    batches: int = 0
+    cases: int = 0
+
+    def measure(
+        self, forecast: Forecast, context: torch.Tensor, actions: torch.Tensor, noise: torch.Tensor,
+    ) -> torch.Tensor:
+        sync_device(self.runtime)
+        start = perf_counter()
+        prediction = forecast(context, actions, noise)
+        sync_device(self.runtime)
+        self.elapsed_seconds += perf_counter() - start
+        self.batches += 1
+        self.cases += context.shape[0]
+        return prediction
+
+    def report(self, sampling_steps: int, forwards_per_step: int) -> dict[str, float | int | str]:
+        elapsed_ms = self.elapsed_seconds * 1000
+        return {
+            "scope": "rank_0_forecast_batches",
+            "forecast_batches": self.batches,
+            "forecast_case_evaluations": self.cases,
+            "total_forecast_ms": elapsed_ms,
+            "mean_forecast_batch_ms": elapsed_ms / self.batches,
+            "model_forwards_per_euler_step": forwards_per_step,
+            "model_forwards": self.batches * sampling_steps * forwards_per_step,
+        }
+
+
 @dataclass(frozen=True)
 class BenchmarkResult:
     metrics: dict[str, float | int]
     cases: list[dict]
+    timing: dict[str, float | int | str] | None = None
 
 
 @dataclass(frozen=True)
@@ -107,11 +144,14 @@ class QualityBenchmark:
     batch_size: int
     seed: int
     rollout_horizon: int
+    guidance_mode: str = "conditional"
+    guidance_scale: float = 1.0
+    protocol_version: int = 2
 
     @property
     def protocol(self) -> dict:
-        return {
-            "version": 1,
+        record = {
+            "version": self.protocol_version,
             "case_ids": list(self.case_ids),
             "noise_seeds": list(self.noise_seeds),
             "context_frames": self.context_frames,
@@ -121,20 +161,36 @@ class QualityBenchmark:
             "seed": self.seed,
             "rollout_horizon": self.rollout_horizon,
         }
+        if self.protocol_version == 2:
+            record.update(guidance_mode=self.guidance_mode, guidance_scale=self.guidance_scale)
+        return record
 
     def evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> dict[str, float | int]:
         return self.evaluate_cases(model, rt).metrics
 
     @torch.no_grad()
-    def evaluate_cases(self, model: torch.nn.Module, rt: RuntimeContext) -> BenchmarkResult:
+    def evaluate_cases(
+        self, model: torch.nn.Module, rt: RuntimeContext, *, measure_time: bool = False,
+    ) -> BenchmarkResult:
+        scale = self.guidance_scale if self.guidance_mode == "cfg" else None
+        forecast = partial(
+            _forecast_latents, model, sampling_steps=self.sampling_steps, dtype=rt.dtype, guidance_scale=scale,
+        )
+        timer = _ForecastTimer(rt) if measure_time and rt.is_main else None
+        if timer is not None:
+            forecast = partial(timer.measure, forecast)
         was_training = model.training
         model.eval()
         try:
-            return self._evaluate(model, rt)
+            result = self._evaluate(forecast, rt)
         finally:
             model.train(was_training)
+        if timer is None:
+            return result
+        forwards_per_step = 1 if scale in (None, 0.0, 1.0) else 2
+        return BenchmarkResult(result.metrics, result.cases, timer.report(self.sampling_steps, forwards_per_step))
 
-    def _evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> BenchmarkResult:
+    def _evaluate(self, forecast: Forecast, rt: RuntimeContext) -> BenchmarkResult:
         num_clips = len(self.clip_indices)
         local_count = len(range(rt.rank, num_clips, rt.world_size))
         total_with_padding = ((num_clips + rt.world_size - 1) // rt.world_size) * rt.world_size
@@ -169,12 +225,12 @@ class QualityBenchmark:
 
             initial_noise = noise[:, :, :self.prediction_frames]
             block_actions = actions[:, :block_end]
-            prediction = _forecast_latents(model, context, block_actions, initial_noise, self.sampling_steps, rt.dtype)
-            control = _forecast_latents(model, context, control_actions, initial_noise, self.sampling_steps, rt.dtype)
+            prediction = forecast(context, block_actions, initial_noise)
+            control = forecast(context, control_actions, initial_noise)
             rollout_errors = []
             if self.rollout_horizon:
                 true_history, generated_history = _rollout_latents(
-                    model, latents, actions, noise, prediction, self.context_frames, self.sampling_steps, rt.dtype
+                    forecast, latents, actions, noise, prediction, self.context_frames
                 )
                 rollout_errors = [_frame_mse(generated_history, target), _frame_mse(true_history, target)]
 
@@ -287,13 +343,29 @@ def build_quality_benchmark(
         return None
 
     options = config if protocol is None else protocol
+    version = 2
     if protocol is not None:
         required = {"version", "case_ids", "noise_seeds", "context_frames", "prediction_frames", "sampling_steps",
                     "batch_size", "seed", "rollout_horizon"}
-        if not isinstance(protocol, dict) or type(protocol.get("version")) is not int or protocol["version"] != 1:
+        if (not isinstance(protocol, dict) or type(protocol.get("version")) is not int or
+                protocol["version"] not in (1, 2)):
             raise ValueError("Unsupported benchmark protocol version.")
+        version = protocol["version"]
+        if version == 2:
+            required.update(("guidance_mode", "guidance_scale"))
         if missing := required - protocol.keys():
             raise ValueError(f"Benchmark protocol is missing fields {', '.join(sorted(missing))}.")
+
+    guidance_options = options if version == 2 else {}
+    guidance_mode = guidance_options.get("guidance_mode", "conditional")
+    if guidance_mode not in ("conditional", "cfg", "distilled"):
+        raise ValueError("benchmark.guidance_mode must be 'conditional', 'cfg', or 'distilled'.")
+    guidance_scale = validate_guidance_scale(
+        guidance_options.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE if guidance_mode == "cfg" else 1.0),
+        "benchmark.guidance_scale",
+    )
+    if guidance_mode == "conditional" and guidance_scale != 1.0:
+        raise ValueError("benchmark.guidance_scale must be 1 in conditional mode.")
 
     context_frames = _read_int(options, "context_frames", 4)
     prediction_frames = _read_int(options, "prediction_frames", 8)
@@ -337,4 +409,7 @@ def build_quality_benchmark(
         batch_size=_read_int(options, "batch_size", min(batch_size, 2)),
         seed=seed,
         rollout_horizon=rollout_horizon,
+        guidance_mode=guidance_mode,
+        guidance_scale=guidance_scale,
+        protocol_version=version,
     )

@@ -162,7 +162,26 @@ Use a checkpoint written by this repository. The loader reads the teacher archit
 
 `teacher_weights` defaults to `ema`. Set it to `model` to use the teacher's regular weights. Set the student's `train.output_dir` to a directory separate from the one containing the teacher checkpoint. Each training rank loads a full frozen teacher on its device, including with FSDP. Keep the configured teacher checkpoint accessible on every rank when training or resuming a student. To resume, pass the student's own checkpoint to `--resume` and keep the teacher path in the YAML.
 
-Both models see the same noisy latents, noise levels, and actions. They share the student's per-clip action dropout decisions and use their own learned null actions on dropped clips. With `weight` $w$, the logged training loss is $(1-w)$ times the original flow-matching MSE plus $w$ times the teacher-student velocity MSE, both evaluated in FP32. Use a weight between `0` and `1`. A weight of `0` skips loading the teacher, and a weight of `1` uses the teacher target alone. Validation reports the original flow-matching loss.
+The default `velocity` mode gives both models the same noisy latents, noise levels, and actions. They share the student's per-clip action dropout decisions and use their own learned null actions on dropped clips. With `weight` $w$, the logged training loss is $(1-w)$ times the original flow-matching MSE plus $w$ times the teacher-student velocity MSE, both evaluated in FP32. Use a weight between `0` and `1`. A weight of `0` skips loading the teacher, and a weight of `1` uses the teacher target alone. Validation reports the original flow-matching loss.
+
+### Distill fixed-scale classifier-free guidance
+
+Use `distillation.mode: cfg` to train a student that emits the guided velocity in one forward per Euler step. Choose an ordinary teacher trained with `model.action_dropout` strictly between `0` and `1` so it learns both action pathways. In this example, the teacher is the checkpoint from the default local training config. Copy `configs/mps_local.yaml` to `configs/mps_cfg_distill.yaml`, set `train.output_dir` to `runs/mps_cfg_distill`, and replace the distillation block.
+
+```yaml
+distillation:
+  mode: cfg
+  teacher_checkpoint: runs/mps_local/ckpt_000200.pt
+  teacher_weights: ema
+  guidance_scale: 3.0
+  weight: 1.0
+```
+
+```bash
+python train.py --config configs/mps_cfg_distill.yaml
+```
+
+The frozen teacher predicts `v_cond` with recorded actions and `v_uncond` with its learned null action, using identical latents and timesteps for both. The student receives recorded actions and learns the FP32 target `v_uncond + guidance_scale * (v_cond - v_uncond)`. A scale of `0` selects the unconditional velocity and a scale of `1` selects the conditional velocity. CFG mode defaults to scale `3.0` and `weight: 1.0`, which trains solely against the guided target. The student uses its trained scale for all forecasts.
 
 ## Optional latent forecast benchmark
 
@@ -199,6 +218,25 @@ python scripts/eval_benchmark.py \
 ```
 
 Without `--output`, the evaluator prints JSON to standard output. Use `--data-dir` if the cache has moved. Keep the cache contents and the execution backend consistent when checking replay. For a distributed run, launch the evaluator with `torchrun` and the original rank count to use the checkpoint's distributed strategy. `--atol` and `--rtol` control numerical comparison. Without `--check`, `--weights ema` evaluates the checkpoint's EMA weights separately. When resuming training with the benchmark enabled, the checkpoint's protocol stays fixed and `benchmark.every` controls the new cadence.
+
+### Compare teacher CFG and the distilled student
+
+Use the same cache, benchmark seed, forecast settings, model size, and execution backend across runs. The following commands compare ordinary teacher conditioning, teacher CFG, and single-pass student inference. They assume both runs finished at step 200. Use the teacher weight type that you configured for distillation.
+
+```bash
+python scripts/eval_benchmark.py --checkpoint runs/mps_local/ckpt_000200.pt \
+  --weights ema --guidance-mode conditional --timing --output runs/mps_local/conditional.json
+python scripts/eval_benchmark.py --checkpoint runs/mps_local/ckpt_000200.pt \
+  --weights ema --guidance-mode cfg --guidance-scale 3.0 --timing --output runs/mps_local/cfg.json
+python scripts/eval_benchmark.py --checkpoint runs/mps_cfg_distill/ckpt_000200.pt \
+  --weights ema --timing --output runs/mps_cfg_distill/distilled.json
+```
+
+The evaluator reads the student's distilled scale from its checkpoint. For a teacher, `--guidance-scale` by itself selects CFG mode. Configure `benchmark.guidance_mode: cfg` and `benchmark.guidance_scale` to evaluate a teacher with CFG during training. New protocols record guidance mode and scale. Existing version 1 protocols replay with ordinary conditional sampling. Offline guidance overrides retain the validation case IDs and noise seeds from a saved protocol. Use `--check` with the saved settings to verify replay.
+
+When resuming with a different CFG distillation scale, the trainer keeps the saved cases and noise seeds and starts a new best-checkpoint comparison at the new scale.
+
+Compare latent and generated-history rollout errors alongside the action gap. `--timing` first warms up on the same cases, then reports synchronized rank 0 forecast latency per batch and model forward counts. The timing window covers Euler integration and model forwards. At scale `3.0`, teacher CFG uses two forwards per Euler step and the student uses one. The report keeps timing separate from the replay metrics.
 
 ### Evaluate beyond one model window
 
