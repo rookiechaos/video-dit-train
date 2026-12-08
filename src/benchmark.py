@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -13,45 +12,14 @@ from src.data import CachedVideoActionDataset, benchmark_data_identity
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import DiTConfig
 from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_device
-from src.sampling import forecast_latents as _forecast_latents
+from src.sampling import Forecast, forecast_latents, rollout_latents
 
 
-Forecast = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 BENCHMARK_PROTOCOL_VERSION = 3
 
 
 def _cpu_generator(seed: int) -> torch.Generator:
     return torch.Generator(device="cpu").manual_seed(seed % (1 << 64))
-
-
-def _rollout_latents(
-    forecast: Forecast,
-    latents: torch.Tensor,
-    actions: torch.Tensor,
-    noise: torch.Tensor,
-    first_block: torch.Tensor,
-    context_frames: int,
-    *,
-    generated: bool,
-) -> torch.Tensor:
-    block_size = first_block.shape[2]
-    blocks = [first_block]
-    context = latents[:, :, :context_frames]
-    if generated:
-        context = torch.cat((context, first_block), dim=2)[:, :, -context_frames:]
-
-    for start in range(block_size, noise.shape[2], block_size):
-        context_end = start + context_frames
-        block_noise = noise[:, :, start : start + block_size]
-        window_actions = actions[:, start : context_end + block_noise.shape[2]]
-        if not generated:
-            context = latents[:, :, start:context_end]
-        block = forecast(context, window_actions, block_noise)
-        blocks.append(block)
-        if generated:
-            context = torch.cat((context, block), dim=2)[:, :, -context_frames:]
-
-    return torch.cat(blocks, dim=2)
 
 
 def _case_noise(seed: int, shape: torch.Size, block_size: int) -> torch.Tensor:
@@ -185,7 +153,7 @@ class QualityBenchmark:
         sampler_model = model.module if kv_cache and isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
         timer = _ForecastTimer(rt) if measure_time and rt.is_main else None
         forecast = partial(
-            _forecast_latents, sampler_model, sampling_steps=self.sampling_steps, dtype=rt.dtype,
+            forecast_latents, sampler_model, sampling_steps=self.sampling_steps, dtype=rt.dtype,
             guidance_scale=scale, kv_cache=kv_cache, measure_phase=timer.phase if timer is not None else nullcontext,
         )
         if rt.device_type == "xla":
@@ -252,13 +220,13 @@ class QualityBenchmark:
             with rollout_timing:
                 prediction = forecast(context, block_actions, initial_noise)
                 if self.rollout_horizon:
-                    generated_history = _rollout_latents(
+                    generated_history = rollout_latents(
                         forecast, latents, actions, noise, prediction, self.context_frames, generated=True,
                     )
             control = forecast(context, control_actions, initial_noise)
             rollout_errors = []
             if self.rollout_horizon:
-                true_history = _rollout_latents(
+                true_history = rollout_latents(
                     forecast, latents, actions, noise, prediction, self.context_frames, generated=False,
                 )
                 rollout_errors = [_frame_mse(generated_history, target), _frame_mse(true_history, target)]

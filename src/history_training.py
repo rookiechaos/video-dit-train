@@ -3,9 +3,10 @@ from dataclasses import dataclass
 import torch
 
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
+from src.model import CausalVideoDiT, TemporalKVCache, sample_action_drop_mask
 from src.noise import SamplerAlignedNoise
 from src.runtime import RuntimeContext
-from src.sampling import forecast_latents
+from src.sampling import forecast_cached_block, forecast_latents
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,54 @@ class GeneratedHistory:
             guidance_scale=self.guidance_scale,
         )
         return GeneratedContext(indices, latents, prefix_frames)
+
+
+@dataclass(frozen=True)
+class StudentRollout:
+    sampler: SamplerAlignedNoise
+    generator: torch.Generator
+    dtype: torch.dtype
+
+    @torch.no_grad()
+    def history_cache(self, model: CausalVideoDiT, x0: torch.Tensor, actions: torch.Tensor) -> TemporalKVCache:
+        """Denoise one block with the current student, then append its clean K/V."""
+        end = self.sampler.context_frames
+        start = end - self.sampler.prediction_frames
+        action_mask = sample_action_drop_mask(actions, model.cfg.action_dropout)
+        # Match the EMA arm's random stream, including its per-clip selection draws.
+        torch.rand(x0.shape[0], generator=self.generator, device="cpu")
+        shape = x0[:, :, start:end].shape
+        noise = torch.randn(shape, generator=self.generator, device="cpu", dtype=x0.dtype).to(x0.device)
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.amp.autocast(x0.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+                cache = model.prefill_history(x0[:, :, :start], actions[:, :start], action_drop_mask=action_mask)
+                block = forecast_cached_block(model, cache, actions[:, start:end], noise, self.sampler.sampling_steps, self.dtype)
+                return model.append_history(block, actions[:, start:end], cache)
+        finally:
+            model.train(was_training)
+
+
+def build_student_rollout(
+    train_config: dict, sampler: SamplerAlignedNoise | None, rt: RuntimeContext, seed: int,
+) -> StudentRollout | None:
+    probability = train_config.get("self_rollout_prob", 0.0)
+    if isinstance(probability, bool) or probability not in (0.0, 1.0):
+        raise ValueError("train.self_rollout_prob must be 0 or 1 for two-block training.")
+    if probability == 0:
+        return None
+    if rt.dist_strategy == "fsdp" or rt.sequence_parallel_size > 1 or rt.device_type == "xla":
+        raise ValueError("Student self-rollout requires dense single-device or DDP training on CPU, CUDA or MPS.")
+    if train_config.get("generated_history_prob", 0.0):
+        raise ValueError("Choose either student self-rollout or EMA-generated history.")
+    if sampler is None or sampler.probability != 1.0:
+        raise ValueError("Student self-rollout requires train.df_sampler_match_prob: 1.0.")
+    frames = train_config.get("self_rollout_frames", sampler.prediction_frames)
+    if type(frames) is not int or frames != sampler.prediction_frames or frames >= sampler.context_frames:
+        raise ValueError("Student roll-in must have the forecast block length and leave a clean observed prefix.")
+    generator = torch.Generator(device="cpu").manual_seed((seed + rt.data_rank + 1234567) % (1 << 64))
+    return StudentRollout(sampler, generator, rt.dtype)
 
 
 def build_generated_history(

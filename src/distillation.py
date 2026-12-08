@@ -69,7 +69,9 @@ def distilled_guidance_scale(full_cfg: Mapping) -> float | None:
     """Return the fixed guidance learned by the checkpoint, if any."""
     config = _checkpoint_distillation(full_cfg, ("cfg", "euler"))
     if config is None:
-        return None
+        post_training = full_cfg.get("post_training") or {}
+        scale = post_training.get("guidance_scale")
+        return None if scale is None else validate_guidance_scale(scale, "post_training.guidance_scale")
     if config["mode"] == "cfg":
         return _cfg_guidance_scale(config)
     return _euler_guidance_scale(config)
@@ -78,7 +80,12 @@ def distilled_guidance_scale(full_cfg: Mapping) -> float | None:
 def distilled_sampling_steps(full_cfg: Mapping) -> int | None:
     """Return the coarse Euler step count learned by the checkpoint, if any."""
     config = _checkpoint_distillation(full_cfg, ("euler",))
-    return None if config is None else _teacher_sampling_steps(config) // 2
+    if config is not None:
+        return _teacher_sampling_steps(config) // 2
+    steps = (full_cfg.get("post_training") or {}).get("sampling_steps")
+    if steps is not None and (type(steps) is not int or steps < 1):
+        raise ValueError("post_training.sampling_steps must be a positive integer.")
+    return steps
 
 
 def euler_distillation_target(

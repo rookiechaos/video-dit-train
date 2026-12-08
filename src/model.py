@@ -300,6 +300,53 @@ class CausalVideoDiT(nn.Module):
         if self.training or self.sequence_parallel is not None:
             raise ValueError("History K/V caching requires a dense model in evaluation mode.")
 
+    def _cached_window(
+        self,
+        x: torch.Tensor,
+        actions: torch.Tensor,
+        cache: TemporalKVCache | None,
+        action_drop_mask: torch.Tensor | None,
+    ) -> tuple[int, int, int]:
+        if self.sequence_parallel is not None:
+            raise ValueError("History K/V caching requires dense attention.")
+        if self.training and action_drop_mask is None:
+            raise ValueError("Training with a history cache requires an explicit action drop mask.")
+        if x.ndim != 5 or x.shape[1] != self.cfg.in_channels or x.shape[-2:] != (
+            self.cfg.spatial_size, self.cfg.spatial_size,
+        ):
+            raise ValueError("Cached inputs must match the model's latent channels and spatial size.")
+
+        batch, _, frames, _, _ = x.shape
+        start = cache.frames if cache is not None else 0
+        end = start + frames
+        if not batch or not frames or end > self.cfg.num_frames:
+            raise ValueError("Cached inputs need at least one frame within the model frame capacity.")
+        if actions.shape != (batch, frames, self.cfg.action_dim) or actions.device != x.device:
+            raise ValueError("Cached inputs require aligned actions on the latent device.")
+        if action_drop_mask is not None:
+            # The same per-clip mask must broadcast over any history or future length.
+            mask_shape = (1,) * (3 - action_drop_mask.ndim) + action_drop_mask.shape
+            if action_drop_mask.dtype != torch.bool or action_drop_mask.device != x.device or mask_shape not in (
+                (1, 1, 1), (batch, 1, 1),
+            ):
+                raise ValueError("The cached action drop mask must be boolean and broadcast to [B, 1, 1].")
+        if cache is not None:
+            cache_shape = (
+                batch * self.pos_spatial.shape[2], self.cfg.num_heads, start,
+                self.cfg.hidden_dim // self.cfg.num_heads,
+            )
+            if start < 1 or len(cache.layers) != len(self.blocks) or any(
+                len(layer) != 2 or any(tensor.shape != cache_shape or tensor.device != x.device for tensor in layer)
+                for layer in cache.layers
+            ):
+                raise ValueError("The history cache does not match the model or input batch.")
+        return batch, start, end
+
+    @staticmethod
+    def _offset_temporal_mask(start: int, end: int, device: torch.device) -> torch.Tensor:
+        positions = torch.arange(end, device=device)
+        return positions <= positions[start:, None]
+
     @torch.no_grad()
     def prefill_history(
         self,
@@ -309,19 +356,47 @@ class CausalVideoDiT(nn.Module):
         action_drop_mask: torch.Tensor | None = None,
     ) -> TemporalKVCache:
         """Run the clean history prefix once and retain each layer's temporal keys and values."""
-        self._check_history_cache_mode()
-        B, _, frames, _, _ = context.shape
-        if not 0 < frames < self.cfg.num_frames or context_actions.shape[:2] != (B, frames):
-            raise ValueError("History prefill requires aligned context and actions with room for future frames.")
-        timesteps = context.new_zeros((B, frames))
-        tokens, c = self._embed_frames(context, timesteps, context_actions, self.pos_temporal[:, :frames], action_drop_mask)
+        return self._extend_history(context, context_actions, None, action_drop_mask)
+
+    @torch.no_grad()
+    def append_history(
+        self,
+        clean_latents: torch.Tensor,
+        actions: torch.Tensor,
+        cache: TemporalKVCache,
+    ) -> TemporalKVCache:
+        """Append a clean chunk at the next absolute positions and retain the previous cache."""
+        return self._extend_history(clean_latents, actions, cache, cache.action_drop_mask)
+
+    def _extend_history(
+        self,
+        clean_latents: torch.Tensor,
+        actions: torch.Tensor,
+        cache: TemporalKVCache | None,
+        action_drop_mask: torch.Tensor | None,
+    ) -> TemporalKVCache:
+        batch, start, end = self._cached_window(clean_latents, actions, cache, action_drop_mask)
+        if cache is None and end == self.cfg.num_frames:
+            raise ValueError("History prefill requires room for future frames.")
+        timesteps = clean_latents.new_zeros((batch, end - start))
+        tokens, c = self._embed_frames(
+            clean_latents, timesteps, actions, self.pos_temporal[:, start:end], action_drop_mask,
+        )
+        temporal_mask = self._offset_temporal_mask(start, end, clean_latents.device) if cache is not None else None
+        history_layers = cache.layers if cache is not None else (None,) * len(self.blocks)
         layers = []
-        for block in self.blocks:
-            tokens, kv = block(tokens, c, capture_history=True)
-            # Store the projected tensors without retaining the fused Q/K/V buffer.
-            layers.append((kv[0].contiguous(), kv[1].clone(memory_format=torch.contiguous_format)))
-        mask = action_drop_mask.clone() if action_drop_mask is not None else None
-        return TemporalKVCache(frames, tuple(layers), mask)
+        for block, history_kv in zip(self.blocks, history_layers, strict=True):
+            tokens, (keys, values) = block(
+                tokens, c, capture_history=True, history_kv=history_kv, temporal_mask=temporal_mask,
+            )
+            if history_kv is None:
+                # Store the projected tensors without retaining the fused Q/K/V buffer.
+                layers.append((keys.contiguous(), values.clone(memory_format=torch.contiguous_format)))
+            else:
+                layers.append((torch.cat((history_kv[0], keys), dim=-2), torch.cat((history_kv[1], values), dim=-2)))
+        if cache is None and action_drop_mask is not None:
+            action_drop_mask = action_drop_mask.clone()
+        return TemporalKVCache(end, tuple(layers), action_drop_mask)
 
     @torch.no_grad()
     def forward_with_history_cache(
@@ -333,21 +408,31 @@ class CausalVideoDiT(nn.Module):
     ) -> torch.Tensor:
         """Predict future velocities using prefilled history at the same temporal positions."""
         self._check_history_cache_mode()
-        B, _, frames, _, _ = noisy_future.shape
-        end = cache.frames + frames
-        if not frames or end > self.cfg.num_frames or future_actions.shape[:2] != (B, frames):
-            raise ValueError("Cached prediction requires aligned future inputs that fit the model frame capacity.")
-        if future_timesteps.ndim == 1:
-            future_timesteps = future_timesteps.unsqueeze(1).expand(B, frames)
+        return self._forward_cached(noisy_future, future_timesteps, future_actions, cache)
+
+    def _forward_cached(
+        self, x: torch.Tensor, t: torch.Tensor, actions: torch.Tensor, cache: TemporalKVCache,
+    ) -> torch.Tensor:
+        batch, start, end = self._cached_window(x, actions, cache, cache.action_drop_mask)
+        frames = end - start
+        if t.ndim == 1:
+            t = t.unsqueeze(1)
+        if t.ndim != 2 or t.shape[0] not in (1, batch) or t.shape[1] not in (1, frames) or t.device != x.device:
+            raise ValueError("Cached prediction requires timesteps broadcastable to [B, T] on the latent device.")
         tokens, c = self._embed_frames(
-            noisy_future, future_timesteps, future_actions, self.pos_temporal[:, cache.frames:end], cache.action_drop_mask,
+            x, t.expand(batch, frames), actions, self.pos_temporal[:, start:end], cache.action_drop_mask,
         )
         # Future query i can see the whole history and future keys up to i.
-        temporal_indices = torch.arange(end, device=noisy_future.device)
-        temporal_mask = temporal_indices <= temporal_indices[cache.frames:, None]
-        for block, history_kv in zip(self.blocks, cache.layers, strict=True):
-            tokens = block(tokens, c, history_kv=history_kv, temporal_mask=temporal_mask)
-        return self._decode_frames(tokens, c, noisy_future.shape)
+        temporal_mask = self._offset_temporal_mask(start, end, x.device)
+        for block, (keys, values) in zip(self.blocks, cache.layers, strict=True):
+            history_kv = (keys.detach(), values.detach())
+            if self.cfg.grad_checkpoint and self.training:
+                tokens = checkpoint(
+                    block, tokens, c, history_kv=history_kv, temporal_mask=temporal_mask, use_reentrant=False,
+                )
+            else:
+                tokens = block(tokens, c, history_kv=history_kv, temporal_mask=temporal_mask)
+        return self._decode_frames(tokens, c, x.shape)
 
     def forward(
         self,
@@ -356,7 +441,16 @@ class CausalVideoDiT(nn.Module):
         actions: torch.Tensor,
         *,
         action_drop_mask: torch.Tensor | None = None,
+        history_cache: TemporalKVCache | None = None,
     ) -> torch.Tensor:
+        if history_cache is not None:
+            cached_mask = history_cache.action_drop_mask
+            if action_drop_mask is not None and action_drop_mask is not cached_mask and (
+                cached_mask is None or not torch.equal(action_drop_mask, cached_mask)
+            ):
+                raise ValueError("Cached prediction uses the history cache's action drop mask.")
+            return self._forward_cached(x, t, actions, history_cache)
+
         B, _, T, _, _ = x.shape
 
         if t.ndim == 1:

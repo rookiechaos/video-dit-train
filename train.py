@@ -13,12 +13,15 @@ from src.benchmark import build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
 from src.data import build_benchmark_dataset, build_dataloader
-from src.distillation import VelocityDistillation, euler_distillation_target, load_velocity_distillation
+from src.distillation import (
+    VelocityDistillation, distilled_guidance_scale, distilled_sampling_steps,
+    euler_distillation_target, load_velocity_distillation,
+)
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
-from src.history_training import GeneratedContext, build_generated_history
+from src.history_training import GeneratedContext, build_generated_history, build_student_rollout
 from src.logger import MetricLogger
-from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, sample_action_drop_mask
+from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, TemporalKVCache, sample_action_drop_mask
 from src.noise import build_sampler_aligned_noise
 from src.runtime import (
     all_reduce_sum,
@@ -111,6 +114,7 @@ def compute_loss(
     reduction: str = "mean",
     prepared_noise: tuple[torch.Tensor, torch.Tensor] | None = None,
     generated_context: GeneratedContext | None = None,
+    history_cache: TemporalKVCache | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -129,7 +133,10 @@ def compute_loss(
     # Augment student conditioning while keeping training targets and teacher inputs unchanged.
     student_xt = generated_context.replace(xt) if generated_context is not None else xt
     with torch.amp.autocast(device_type=x0.device.type, dtype=dtype, enabled=dtype != torch.float32):
-        if distillation is None:
+        if history_cache is not None:
+            future = slice(history_cache.frames, None)
+            v_pred = model(student_xt[:, :, future], t[:, future], actions[:, future], history_cache=history_cache)
+        elif distillation is None:
             v_pred = model(student_xt, t, actions)
         else:
             cfg_distillation = distillation.mode == "cfg"
@@ -150,6 +157,9 @@ def compute_loss(
             v_pred = model(student_xt, t, actions, action_drop_mask=drop_mask)
 
     v_pred = v_pred.float()
+    if history_cache is not None:
+        target = (x1[:, :, future] - x0[:, :, future]).float()
+        return _velocity_mse(v_pred, target, frame_mask[:, future], reduction)
     if distillation is None:
         return _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, reduction)
 
@@ -231,7 +241,9 @@ def infinite_batches(loader, sampler):
 def main(argv=None, *, tpu_worker: bool = False):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, required=True)
-    parser.add_argument("--resume", type=str, default=None)
+    checkpoint_input = parser.add_mutually_exclusive_group()
+    checkpoint_input.add_argument("--resume", type=str, help="Restore a training run including optimizer state")
+    checkpoint_input.add_argument("--init-from", type=str, help="Warm-start model and EMA weights with a new optimizer")
     args = parser.parse_args(argv)
 
     with open(args.config, "r", encoding="utf-8") as f:
@@ -259,6 +271,18 @@ def main(argv=None, *, tpu_worker: bool = False):
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
     distillation = load_velocity_distillation(cfg.get("distillation"), m_cfg, rt)
+    if args.init_from and distillation is not None:
+        parser.error("--init-from starts flow-matching post-training and requires distillation to be disabled.")
+    out_dir = Path(t_cfg["output_dir"])
+    if args.init_from and out_dir.resolve() == Path(args.init_from).resolve().parent:
+        parser.error("Choose a new output directory when warm-starting weights.")
+    init_state = read_checkpoint(args.init_from) if args.init_from else None
+    if init_state is not None:
+        source_cfg = init_state["config"]
+        cfg["post_training"] = {
+            "sampling_steps": distilled_sampling_steps(source_cfg),
+            "guidance_scale": distilled_guidance_scale(source_cfg),
+        }
     student_sampling_steps = distillation.student_sampling_steps if distillation is not None else None
     baked_guidance = None
     if distillation is not None and distillation.mode in ("cfg", "euler"):
@@ -270,7 +294,6 @@ def main(argv=None, *, tpu_worker: bool = False):
             "guidance_scale": baked_guidance,
             "init_from_teacher": distillation.init_from_teacher,
         }
-    out_dir = Path(t_cfg["output_dir"])
     if distillation is not None and out_dir.resolve() == distillation.checkpoint.parent:
         raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
 
@@ -279,6 +302,8 @@ def main(argv=None, *, tpu_worker: bool = False):
 
     with model_initialization_rng(rt, seed):
         raw_model = CausalVideoDiT(m_cfg)
+    if init_state is not None:
+        raw_model.load_state_dict(init_state["model"])
     if student_sampling_steps is not None and distillation.init_from_teacher and args.resume is None:
         try:
             raw_model.load_state_dict(distillation.teacher.state_dict())
@@ -311,6 +336,11 @@ def main(argv=None, *, tpu_worker: bool = False):
         warmup_steps=int(t_cfg.get("warmup_steps", 100)),
         update_every=ema_update_every,
     )
+    if init_state is not None:
+        ema.load_state_dict(init_state.get("ema") or init_state["model"])
+        del init_state
+        if rt.is_main:
+            print(f"[Warm start] Loaded model and EMA weights from {args.init_from}")
 
     raw_model.set_sequence_parallel(rt)
     if ema.ema_model is not None and rt.dist_strategy != "fsdp":
@@ -339,10 +369,17 @@ def main(argv=None, *, tpu_worker: bool = False):
         checkpoint = read_checkpoint(args.resume)
         start_step = restore_checkpoint(checkpoint, model, ema, optimizer, scheduler, rt)
         resumed_benchmark = checkpoint.get("benchmark") or {}
+        saved_post_training = checkpoint.get("config", {}).get("post_training")
+        if saved_post_training is not None:
+            cfg["post_training"] = saved_post_training
         del checkpoint
         if rt.is_main:
             print(f"[Resume] Restored model, EMA & optimizer at step {start_step}")
 
+    inference_steps = student_sampling_steps
+    if distillation is None:
+        inference_steps = distilled_sampling_steps(cfg)
+        baked_guidance = distilled_guidance_scale(cfg)
     benchmark_config = cfg.get("benchmark")
     benchmark_data = val_loader.dataset
     replay_protocol = None
@@ -350,7 +387,7 @@ def main(argv=None, *, tpu_worker: bool = False):
         replay_protocol = resumed_benchmark.get("protocol")
         if replay_protocol is not None and "counterfactual" in benchmark_config:
             replay_protocol = {**replay_protocol, "counterfactual": benchmark_config["counterfactual"]}
-        if baked_guidance is not None or student_sampling_steps is not None:
+        if baked_guidance is not None or inference_steps is not None:
             mode = "distilled" if baked_guidance is not None else "conditional"
             scale = baked_guidance if baked_guidance is not None else 1.0
             requested_mode = benchmark_config.get("guidance_mode", mode)
@@ -360,8 +397,8 @@ def main(argv=None, *, tpu_worker: bool = False):
             if requested_mode != mode or requested_scale != scale:
                 raise ValueError(f"The student benchmark uses guidance_mode={mode} at scale {scale:g}.")
             sampler_settings = {"guidance_mode": mode, "guidance_scale": scale}
-            if student_sampling_steps is not None:
-                sampler_settings["sampling_steps"] = student_sampling_steps
+            if inference_steps is not None:
+                sampler_settings["sampling_steps"] = inference_steps
             benchmark_config = {**benchmark_config, **sampler_settings}
             if replay_protocol is not None and any(
                 replay_protocol.get(key) != value for key, value in sampler_settings.items()
@@ -388,8 +425,11 @@ def main(argv=None, *, tpu_worker: bool = False):
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
     sampler_options = benchmark_protocol or benchmark_config
     sampler_probability = t_cfg.get("df_sampler_match_prob", 0.0)
+    if "rollout_context_frames" in t_cfg:
+        sampler_options = {**(sampler_options or {}), "context_frames": t_cfg["rollout_context_frames"]}
+    if inference_steps is not None:
+        sampler_options = {**(sampler_options or {}), "sampling_steps": inference_steps}
     if student_sampling_steps is not None:
-        sampler_options = {**(sampler_options or {}), "sampling_steps": student_sampling_steps}
         sampler_probability = 1.0
     sampler_noise = build_sampler_aligned_noise(
         sampler_probability, sampler_options, m_cfg.num_frames
@@ -402,8 +442,14 @@ def main(argv=None, *, tpu_worker: bool = False):
         )
     generated_history = build_generated_history(
         t_cfg, sampler_noise, sampler_options, ema.ema_model, rt, seed,
-        single_pass=baked_guidance is not None or student_sampling_steps is not None,
+        single_pass=baked_guidance is not None or inference_steps is not None,
     )
+    self_rollout = build_student_rollout(t_cfg, sampler_noise, rt, seed)
+    if self_rollout is not None:
+        if distillation is not None or inference_steps != 4:
+            raise ValueError("Student self-rollout requires flow-matching post-training of a four-step checkpoint.")
+        if rt.is_main:
+            print(f"[Self rollout] block={sampler_noise.prediction_frames} | sampling_steps={inference_steps}")
     if generated_history is not None and rt.is_main:
         print(
             f"[Generated history] probability={generated_history.probability:g} | "
@@ -433,7 +479,9 @@ def main(argv=None, *, tpu_worker: bool = False):
     logger = MetricLogger(out_dir, rt)
 
     training_frames = m_cfg.num_frames
-    if student_sampling_steps is not None:
+    if sampler_noise is not None and sampler_noise.probability == 1.0 and (
+        student_sampling_steps is not None or "rollout_context_frames" in t_cfg
+    ):
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     tokens_per_sample = training_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
     local_batch_clips = train_loader.batch_size * grad_accum
@@ -457,13 +505,14 @@ def main(argv=None, *, tpu_worker: bool = False):
             batch = next(batch_iter)
             x0 = batch["latent"]
             actions = batch["action"]
-            if student_sampling_steps is not None:
+            if training_frames < m_cfg.num_frames:
                 x0 = x0[:, :, :training_frames]
                 actions = actions[:, :training_frames]
             x0 = x0.to(rt.device, non_blocking=True)
             actions = actions.to(rt.device, non_blocking=True)
             prepared_noise = None
             generated_context = None
+            history_cache = None
             if sampler_noise is not None:
                 if student_sampling_steps is None:
                     timesteps = sample_df_timesteps(
@@ -479,6 +528,9 @@ def main(argv=None, *, tpu_worker: bool = False):
                     generated_context = generated_history.generate(x0, actions, prepared_noise[1])
                     if generated_context is not None:
                         generated_clips += generated_context.indices.numel()
+                if self_rollout is not None:
+                    history_cache = self_rollout.history_cache(raw_model, x0, actions)
+                    generated_clips += x0.shape[0]
 
             is_last_micro = (micro_idx == grad_accum - 1)
             sync_ctx = model.no_sync() if rt.is_dist and not use_xla and not is_last_micro else contextlib.nullcontext()
@@ -487,6 +539,7 @@ def main(argv=None, *, tpu_worker: bool = False):
                 loss = compute_loss(
                     model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
                     distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
+                    history_cache=history_cache,
                 ) / grad_accum
                 rt.scaler.scale(loss).backward()
                 if use_xla:
@@ -537,6 +590,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                 metrics["sampler_aligned_clip_fraction"] = round(aligned_clips.item() / local_batch_clips, 6)
             if generated_history is not None:
                 metrics["generated_history_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
+            if self_rollout is not None:
+                metrics["self_rollout_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
 
         if step % val_every == 0 or step == max_steps:
             val_loss, val_ema_loss = evaluate_val_loss(
@@ -568,6 +623,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                         msg += f" | aligned={metrics['sampler_aligned_clip_fraction']:.0%}"
                     if "generated_history_clip_fraction" in metrics:
                         msg += f" | generated_history={metrics['generated_history_clip_fraction']:.0%}"
+                    if "self_rollout_clip_fraction" in metrics:
+                        msg += f" | self_rollout={metrics['self_rollout_clip_fraction']:.0%}"
                 if "val_loss" in metrics:
                     msg += f" | val={metrics['val_loss']:.4f}"
                 if "val_ema_loss" in metrics:

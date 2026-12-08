@@ -228,6 +228,20 @@ Every Euler training clip uses the benchmark's clean history and prediction wind
 
 Euler mode defaults to warm-starting the student weights from the teacher. Set `init_from_teacher: false` to initialize a differently sized student from scratch. An even `teacher_sampling_steps` divides the budget in half. Training benchmarks and offline evaluation use the learned step count by default. [Euler target](src/distillation.py)
 
+### Compare two-block self-rollout training
+
+Use a four-step Euler-distilled checkpoint with model and EMA weights and room for at least 12 frames. The comparison warm-starts all three arms from that file with fresh optimizers, a shared data seed and schedule, and the same flow-matching target on the second forecast block. The arms condition on eight recorded frames, four recorded frames followed by four EMA-generated frames, or four recorded frames followed by four current-student frames. The student denoises its first block without gradients, appends its clean keys and values, and supervises the next block with the history cache detached. [Self Forcing](https://proceedings.neurips.cc/paper_files/paper/2025/hash/f4823f831af67a3ef15e41a85434422a-Abstract-Conference.html)
+
+```bash
+python scripts/compare_self_rollout.py \
+  --checkpoint runs/mps_euler_distill/ckpt_000200.pt \
+  --output-dir runs/self_rollout_comparison --steps 100
+```
+
+The script writes each arm's config, checkpoints, validation and test reports, and `summary.json` with the source SHA-256, paired test errors through h64, action metrics, and timing. `--config` can point to the same model with a different training cache or batch size. Use separate validation and test episodes long enough for the shared rollout protocol on cached data. The training roll-ins and evaluation both use four Euler steps. The held-out rollouts keep the repository's window-relative protocol for all arms.
+
+The shared `src.sampling.rollout_latents` handles sliding windows. `rollout_cached_blocks` keeps absolute positions within a model window and appends clean chunks to the existing cache. The cache is bounded by `model.num_frames`. The CPU regression compares appended caches and forecasts with full causal recomputation and checks that second-block gradients stop at the cached history.
+
 ## Optional latent forecast benchmark
 
 Set `benchmark.enabled: true` in a copy of the training YAML to run the fixed development benchmark at `benchmark.every` and the final training step. Every benchmark step also saves its model checkpoint and `ckpt_<step>.benchmark.json`. This can increase the number of saved checkpoints when the benchmark cadence is shorter than `train.save_every`.

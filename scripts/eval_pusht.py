@@ -14,12 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from src.benchmark import QualityBenchmark, _case_noise, _frame_mse, _rollout_latents, build_quality_benchmark
+from src.benchmark import QualityBenchmark, _case_noise, _frame_mse, build_quality_benchmark
 from src.benchmark_results import write_json
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
 from src.runtime import cleanup_runtime, setup_runtime
-from src.sampling import forecast_latents
+from src.sampling import forecast_latents, rollout_latents
 
 
 SELECTION_METRIC = "benchmark_rollout_generated_mse"
@@ -141,7 +141,7 @@ def _export_videos(
                 for seed in benchmark.noise_seeds[start:stop]
             ]).to(rt.device)
             first = forecast(context, actions[:, :input_frames], noise[:, :, :prediction_frames])
-            generated = _rollout_latents(forecast, latent, actions, noise, first, context_frames, generated=True)
+            generated = rollout_latents(forecast, latent, actions, noise, first, context_frames, generated=True)
             forecast_video = torch.cat((context, generated), dim=2)
             persistence = torch.cat((context, context[:, :, -1:].expand_as(generated)), dim=2)
             for index in range(start, min(stop, num_videos)):
