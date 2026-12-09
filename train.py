@@ -17,6 +17,8 @@ from src.distillation import (
     VelocityDistillation, distilled_guidance_scale, distilled_sampling_steps,
     euler_distillation_target, load_velocity_distillation,
 )
+from src.dmd import build_dmd
+from src.dmd_rollout import generate_dmd_rollout
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
 from src.history_training import GeneratedContext, build_generated_history, build_student_rollout
@@ -270,9 +272,16 @@ def main(argv=None, *, tpu_worker: bool = False):
     use_xla = rt.device_type == "xla"
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
-    distillation = load_velocity_distillation(cfg.get("distillation"), m_cfg, rt)
+    distillation_config = cfg.get("distillation")
+    use_dmd = isinstance(distillation_config, dict) and distillation_config.get("mode") == "dmd"
+    distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
+    if use_dmd:
+        if not (args.init_from or args.resume):
+            parser.error("DMD requires a four-step student via --init-from or a DMD checkpoint via --resume.")
+        if t_cfg.get("generated_history_prob", 0.0) or t_cfg.get("self_rollout_prob", 0.0):
+            parser.error("DMD generates both blocks internally. Disable the separate history training options.")
     if args.init_from and distillation is not None:
-        parser.error("--init-from starts flow-matching post-training and requires distillation to be disabled.")
+        parser.error("--init-from supports flow matching or DMD. Use --resume for velocity, CFG or Euler distillation.")
     out_dir = Path(t_cfg["output_dir"])
     if args.init_from and out_dir.resolve() == Path(args.init_from).resolve().parent:
         parser.error("Choose a new output directory when warm-starting weights.")
@@ -365,10 +374,12 @@ def main(argv=None, *, tpu_worker: bool = False):
 
     start_step = 0
     resumed_benchmark = {}
+    resumed_dmd = None
     if args.resume:
         checkpoint = read_checkpoint(args.resume)
         start_step = restore_checkpoint(checkpoint, model, ema, optimizer, scheduler, rt)
         resumed_benchmark = checkpoint.get("benchmark") or {}
+        resumed_dmd = checkpoint.get("dmd")
         saved_post_training = checkpoint.get("config", {}).get("post_training")
         if saved_post_training is not None:
             cfg["post_training"] = saved_post_training
@@ -380,6 +391,28 @@ def main(argv=None, *, tpu_worker: bool = False):
     if distillation is None:
         inference_steps = distilled_sampling_steps(cfg)
         baked_guidance = distilled_guidance_scale(cfg)
+    dmd = None
+    if use_dmd:
+        if inference_steps != 4:
+            raise ValueError("DMD requires a four-step Euler student checkpoint.")
+        dmd = build_dmd(distillation_config, raw_model, rt, guidance_scale=baked_guidance)
+        if out_dir.resolve() == dmd.checkpoint.parent:
+            raise ValueError("train.output_dir must differ from the DMD teacher checkpoint directory.")
+        dmd_optimizer = torch.optim.AdamW(
+            dmd.fake_model.parameters(), lr=dmd.fake_lr, betas=(0.9, 0.95),
+            weight_decay=float(t_cfg.get("weight_decay", 0.01)),
+        )
+        dmd_scaler = torch.amp.GradScaler("cuda", enabled=rt.device_type == "cuda" and rt.dtype == torch.float16)
+        if args.resume:
+            if not isinstance(resumed_dmd, dict) or resumed_dmd.get("identity") != dmd.identity:
+                raise ValueError("DMD resume requires matching teacher and score settings. Use --init-from for a new run.")
+            dmd.fake_model.load_state_dict(resumed_dmd["fake_model"])
+            dmd_optimizer.load_state_dict(resumed_dmd["optimizer"])
+            dmd_scaler.load_state_dict(resumed_dmd["scaler"])
+            del resumed_dmd
+        print(f"[DMD] teacher={dmd.checkpoint} | weight={dmd.weight:g} | fake_score_lr={dmd.fake_lr:g}")
+    elif resumed_dmd is not None:
+        raise ValueError("Resume a DMD checkpoint with its DMD config, or use --init-from to start a new run.")
     benchmark_config = cfg.get("benchmark")
     benchmark_data = val_loader.dataset
     replay_protocol = None
@@ -425,6 +458,16 @@ def main(argv=None, *, tpu_worker: bool = False):
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
     sampler_options = benchmark_protocol or benchmark_config
     sampler_probability = t_cfg.get("df_sampler_match_prob", 0.0)
+    if dmd is not None:
+        rollout = build_sampler_aligned_noise(
+            1.0, {**(sampler_options or {}), "sampling_steps": inference_steps}, m_cfg.num_frames,
+        )
+        dmd_context_frames = rollout.context_frames
+        dmd_block_frames = rollout.prediction_frames
+        dmd_frames = dmd_context_frames + 2 * dmd_block_frames
+        if dmd_frames > m_cfg.num_frames:
+            raise ValueError("DMD needs benchmark.context_frames + 2 * benchmark.prediction_frames within model.num_frames.")
+        sampler_probability = 0.0
     if "rollout_context_frames" in t_cfg:
         sampler_options = {**(sampler_options or {}), "context_frames": t_cfg["rollout_context_frames"]}
     if inference_steps is not None:
@@ -479,7 +522,9 @@ def main(argv=None, *, tpu_worker: bool = False):
     logger = MetricLogger(out_dir, rt)
 
     training_frames = m_cfg.num_frames
-    if sampler_noise is not None and sampler_noise.probability == 1.0 and (
+    if dmd is not None:
+        training_frames = dmd_frames
+    elif sampler_noise is not None and sampler_noise.probability == 1.0 and (
         student_sampling_steps is not None or "rollout_context_frames" in t_cfg
     ):
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
@@ -496,6 +541,9 @@ def main(argv=None, *, tpu_worker: bool = False):
             t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
+        if dmd is not None:
+            dmd_optimizer.zero_grad(set_to_none=True)
+            dmd_fake_loss = 0.0
         aligned_clips = None
         generated_clips = 0
         if sampler_noise is not None and log_train_step and (use_xla or rt.is_main):
@@ -536,17 +584,39 @@ def main(argv=None, *, tpu_worker: bool = False):
             sync_ctx = model.no_sync() if rt.is_dist and not use_xla and not is_last_micro else contextlib.nullcontext()
 
             with sync_ctx:
-                loss = compute_loss(
-                    model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
-                    distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
-                    history_cache=history_cache,
-                ) / grad_accum
+                if dmd is not None:
+                    observed = x0[:, :, :dmd_context_frames]
+                    noise = torch.randn_like(x0[:, :, dmd_context_frames:])
+                    first_step, second_step = torch.randint(inference_steps, (2,), device="cpu").tolist()
+                    generated = generate_dmd_rollout(
+                        raw_model, observed, actions, noise, block_frames=dmd_block_frames, sampling_steps=inference_steps,
+                        dtype=rt.dtype, gradient_steps=(first_step, second_step),
+                    )
+                    loss, fake_loss = dmd.losses(generated, observed, actions)
+                    dmd_scaler.scale(fake_loss / grad_accum).backward()
+                    if log_train_step:
+                        dmd_fake_loss += float(fake_loss.detach()) / grad_accum
+                    loss = loss * dmd.weight
+                else:
+                    loss = compute_loss(
+                        model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
+                        distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
+                        history_cache=history_cache,
+                    )
+                loss = loss / grad_accum
                 rt.scaler.scale(loss).backward()
                 if use_xla:
                     if log_train_step:
                         step_loss = step_loss + loss.detach()
                 else:
                     step_loss += loss.item()
+
+        if dmd is not None:
+            dmd_scaler.unscale_(dmd_optimizer)
+            fake_grad_norm = float(torch.nn.utils.clip_grad_norm_(dmd.fake_model.parameters(), max_norm=1.0))
+            if math.isfinite(fake_grad_norm):
+                dmd_scaler.step(dmd_optimizer)
+            dmd_scaler.update()
 
         rt.scaler.unscale_(optimizer)
         reduce_gradients(optimizer, rt)
@@ -592,6 +662,9 @@ def main(argv=None, *, tpu_worker: bool = False):
                 metrics["generated_history_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
             if self_rollout is not None:
                 metrics["self_rollout_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
+            if dmd is not None:
+                metrics["dmd_fake_score_loss"] = round(dmd_fake_loss, 6)
+                metrics["dmd_fake_grad_norm"] = round(fake_grad_norm, 4) if math.isfinite(fake_grad_norm) else -1.0
 
         if step % val_every == 0 or step == max_steps:
             val_loss, val_ema_loss = evaluate_val_loss(
@@ -625,6 +698,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                         msg += f" | generated_history={metrics['generated_history_clip_fraction']:.0%}"
                     if "self_rollout_clip_fraction" in metrics:
                         msg += f" | self_rollout={metrics['self_rollout_clip_fraction']:.0%}"
+                    if "dmd_fake_score_loss" in metrics:
+                        msg += f" | fake_score={metrics['dmd_fake_score_loss']:.4f}"
                 if "val_loss" in metrics:
                     msg += f" | val={metrics['val_loss']:.4f}"
                 if "val_ema_loss" in metrics:
@@ -655,7 +730,16 @@ def main(argv=None, *, tpu_worker: bool = False):
             benchmark_state = None
             if benchmark_protocol is not None:
                 benchmark_state = {"protocol": benchmark_protocol, "best": best_benchmark}
-            save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg, benchmark=benchmark_state)
+            dmd_state = None
+            if dmd is not None:
+                dmd_state = {
+                    "identity": dmd.identity,
+                    "fake_model": dmd.fake_model.state_dict(),
+                    "optimizer": dmd_optimizer.state_dict(),
+                    "scaler": dmd_scaler.state_dict(),
+                }
+            save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
+                            benchmark=benchmark_state, dmd=dmd_state)
             if rt.is_main:
                 if benchmark_result is not None:
                     write_json(

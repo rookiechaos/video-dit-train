@@ -166,10 +166,11 @@ Use the same starting checkpoint, sampler alignment, and optimizer budget in sep
 | `velocity` | Frozen teacher velocity under the same noisy input and action-dropout decision | Standard Euler sampling |
 | `cfg` | FP32 combination of the teacher's action-conditioned and null-action velocities | One forward per step at the trained guidance scale |
 | `euler` | Effective velocity from two fine Euler updates | Half the teacher's Euler steps |
+| `dmd` | Score difference between a frozen data teacher and a learned score of the student's own rollouts | Keeps the warm-start student's four Euler steps |
 
 Set `distillation.teacher_checkpoint` to a repository checkpoint to enable distillation. An empty path disables it. The trainer defaults to the teacher's `ema` weights, and `teacher_weights: model` selects its regular weights. Set a separate output directory for the student. The teacher must match the student's latent channels, spatial size, and action dimension and support at least as many frames. Each rank loads a full frozen teacher on its device. Resume student training with the student's config and the same teacher file. [Distillation implementation](src/distillation.py)
 
-`distillation.weight` blends the teacher target with the original flow-matching objective. `0.0` skips the teacher, and `1.0` uses the teacher target alone. The default weight is `0.5` for velocity mode and `1.0` for CFG and Euler modes. The example YAML files specify the velocity default explicitly, so use the blocks below when switching modes.
+In velocity, CFG, and Euler modes, `distillation.weight` blends the teacher target with the original flow-matching objective. `0.0` skips the teacher, and `1.0` uses the teacher target alone. The default weight is `0.5` for velocity mode and `1.0` for CFG and Euler modes. In DMD, a positive `weight` scales only the student objective.
 
 ### Distill velocity into a smaller model
 
@@ -241,6 +242,19 @@ python scripts/compare_self_rollout.py \
 The script writes each arm's config, checkpoints, validation and test reports, and `summary.json` with the source SHA-256, paired test errors through h64, action metrics, and timing. `--config` can point to the same model with a different training cache or batch size. Use separate validation and test episodes long enough for the shared rollout protocol on cached data. The training roll-ins and evaluation both use four Euler steps. The held-out rollouts keep the repository's window-relative protocol for all arms.
 
 The shared `src.sampling.rollout_latents` handles sliding windows. `rollout_cached_blocks` keeps absolute positions within a model window and appends clean chunks to the existing cache. The cache is bounded by `model.num_frames`. The CPU regression compares appended caches and forecasts with full causal recomputation and checks that second-block gradients stop at the cached history.
+
+### Post-train a four-step student with DMD
+
+Set `distillation.teacher_checkpoint` to a conventional flow-matching checkpoint trained on the same latent and action representation. Initialize the generator from a four-step Euler checkpoint with `--init-from`. The PushT preset uses four observed frames and two four-frame output blocks. Dense single-device CPU, CUDA, and MPS execution are supported. For a student with baked CFG, DMD scores the real distribution at the inherited guidance scale. [DMD](https://arxiv.org/abs/2311.18828) · [Self Forcing](https://proceedings.neurips.cc/paper_files/paper/2025/hash/f4823f831af67a3ef15e41a85434422a-Abstract-Conference.html)
+
+```bash
+python train.py --config configs/dmd_pusht.yaml \
+  --init-from runs/pusht_euler_distill/ckpt_002000.pt
+```
+
+The student runs the full four-step Euler sampler for each block and keeps parameter gradients through one randomly selected denoising call per block. Clean, detached history K/V carries the first block into the second. The frozen real score and the learned fake score see the same re-noised two-block rollout. Their normalized clean-prediction difference supplies the student update. The fake score learns a flow-matching target on detached student samples with its own AdamW optimizer.
+
+Set `distillation.fake_score_lr` separately from `train.lr`. `distillation.t_min` and `t_max` bound the score noise interval and default to `0.02` and `0.98`. Training logs include `dmd_fake_score_loss`. Checkpoints save the fake score, optimizer, precision scaler, and teacher identity. Resume with the original DMD settings and `--resume`. Offline evaluation reads the student weights and keeps the four-step budget. [PushT configuration](configs/dmd_pusht.yaml)
 
 ## Optional latent forecast benchmark
 

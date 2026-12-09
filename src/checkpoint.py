@@ -30,6 +30,7 @@ def save_checkpoint(
     cfg: dict,
     *,
     benchmark: dict | None = None,
+    dmd: dict | None = None,
 ) -> None:
     xla = rt.device_type == "xla"
     if xla:
@@ -67,6 +68,8 @@ def save_checkpoint(
         }
         if benchmark is not None:
             state["benchmark"] = benchmark
+        if dmd is not None:
+            state["dmd"] = dmd
         with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
             temporary = Path(staging) / path.name
             if xla:
