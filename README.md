@@ -135,6 +135,27 @@ The scaler adjusts width in whole attention heads and searches depths from half 
 
 Train a resized model in a fresh run directory. For an active Euler distillation recipe, the generator sets `init_from_teacher: false` when the model shape changes, so training uses the same frozen teacher with a fresh student. In Python, use `scale_model_config(DiTConfig(...), target_params)` and `count_model_parameters(config)`. [Scaling API](src/scaling.py)
 
+### Train with VSA spatial attention
+
+Set `model.spatial_attention: vsa` to enable frame-local trainable sparse attention in every block. The same routing runs during training and sampling. Each head ranks spatial K/V tiles with pooled Q/K scores and computes token-level attention over its selected tiles. A learned zero-initialized gate adds the coarse attention output. Temporal attention retains its causal mask and existing history cache. [VSA paper](https://arxiv.org/abs/2505.13389)
+
+```yaml
+model:
+  spatial_attention: vsa
+  vsa_tile_size: 4
+  vsa_top_k: 2
+  vsa_backend: gather
+```
+
+`vsa_tile_size` is the side of a square in patch tokens and must divide `spatial_size / patch_size`. `vsa_top_k` counts selected K/V tiles per query tile and head. Use `null` to select every tile. A full tile budget with zero-initialized gates matches the dense model. Use `--init-from` to load dense model and EMA weights into a VSA config with a fresh optimizer. To introduce sparsity after warmup, reduce `vsa_top_k` and resume the VSA checkpoint in a fresh output directory. Each checkpoint records its own tile budget.
+
+```bash
+python train.py --config configs/vsa_pusht.yaml \
+  --init-from runs/pusht_cuda/ckpt_002000.pt
+```
+
+The `gather` backend uses standard PyTorch on CPU, MPS, and CUDA. It copies the selected K/V tiles and serves as the numerical reference. On CUDA, `vsa_backend: flex` enables compiled block-sparse FlexAttention for compatible sparse shapes. Use PyTorch 2.13 or newer, an Ampere-or-newer GPU, and a power-of-two tile area of at least 64 patch tokens. The PushT preset uses four 16-token tiles per frame and selects two. Use a larger patch grid to benchmark the compiled backend. Compare complete training steps and hold the checkpoint evaluation protocol fixed when measuring rollout quality. [PushT preset](configs/vsa_pusht.yaml) · [PyTorch FlexAttention](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html)
+
 ### Sampler-aligned noise training
 
 Set `train.df_sampler_match_prob: 0.2` to expose roughly 20% of training clips to the reverse Euler sampler's noise pattern. Selected clips keep their input length, use `t=0` for history, and share one Euler-grid time across the prediction block. Only forecast frames contribute to the loss on those clips, with equal weighting across clips. The other clips use the standard Diffusion Forcing schedule. The option defaults to `0.0` and works with flow matching, velocity distillation, and CFG distillation.

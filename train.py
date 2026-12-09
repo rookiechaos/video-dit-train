@@ -312,10 +312,13 @@ def main(argv=None, *, tpu_worker: bool = False):
     with model_initialization_rng(rt, seed):
         raw_model = CausalVideoDiT(m_cfg)
     if init_state is not None:
-        raw_model.load_state_dict(init_state["model"])
+        from_dense = source_cfg.get("model", {}).get("spatial_attention", "dense") == "dense"
+        raw_model.load_warm_start(init_state["model"], from_dense=from_dense)
     if student_sampling_steps is not None and distillation.init_from_teacher and args.resume is None:
         try:
-            raw_model.load_state_dict(distillation.teacher.state_dict())
+            raw_model.load_warm_start(
+                distillation.teacher.state_dict(), from_dense=distillation.teacher.cfg.spatial_attention == "dense",
+            )
         except RuntimeError as exc:
             raise ValueError("Euler warm-start needs matching teacher and student weights. Set init_from_teacher to false to train a different architecture.") from exc
     if rt.is_main:
@@ -326,6 +329,8 @@ def main(argv=None, *, tpu_worker: bool = False):
         )
         if rt.sequence_parallel_size > 1:
             print(f"[Sequence parallel] {rt.sequence_parallel} | group={rt.sequence_parallel_size} | data replicas={rt.data_world_size}")
+        if m_cfg.spatial_attention == "vsa":
+            print(f"[VSA] backend={m_cfg.vsa_backend} | tile={m_cfg.vsa_tile_size} | top_k={m_cfg.vsa_top_k or 'all'}")
         if distillation is not None:
             guidance = f" | scale={baked_guidance:g}" if baked_guidance is not None else ""
             step_schedule = ""
@@ -346,7 +351,8 @@ def main(argv=None, *, tpu_worker: bool = False):
         update_every=ema_update_every,
     )
     if init_state is not None:
-        ema.load_state_dict(init_state.get("ema") or init_state["model"])
+        if ema.ema_model is not None:
+            ema.ema_model.load_warm_start(init_state.get("ema") or init_state["model"], from_dense=from_dense)
         del init_state
         if rt.is_main:
             print(f"[Warm start] Loaded model and EMA weights from {args.init_from}")

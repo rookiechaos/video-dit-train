@@ -8,6 +8,7 @@ from src.ring_attention import ring_attention
 from src.runtime import RuntimeContext, sdpa_attention_context
 from src.sequence_parallel import gather_frames
 from src.ulysses_attention import ulysses_attention
+from src.vsa import SpatialVSA
 
 
 @dataclass
@@ -23,6 +24,10 @@ class DiTConfig:
     action_dim: int = 4
     action_dropout: float = 0.1
     grad_checkpoint: bool = False
+    spatial_attention: str = "dense"
+    vsa_tile_size: int = 4
+    vsa_top_k: int | None = None
+    vsa_backend: str = "gather"
 
     @classmethod
     def from_mapping(cls, config: dict) -> "DiTConfig":
@@ -43,6 +48,18 @@ class DiTConfig:
         self.grad_checkpoint = bool(self.grad_checkpoint)
         assert self.hidden_dim % self.num_heads == 0, "hidden_dim must be divisible by num_heads"
         assert self.spatial_size % self.patch_size == 0, "spatial_size must be divisible by patch_size"
+        if self.spatial_attention not in ("dense", "vsa"):
+            raise ValueError("model.spatial_attention must be 'dense' or 'vsa'.")
+        if self.spatial_attention == "vsa":
+            patch_grid = self.spatial_size // self.patch_size
+            tile = self.vsa_tile_size
+            if type(tile) is not int or tile < 1 or patch_grid % tile or tile > patch_grid:
+                raise ValueError("model.vsa_tile_size must divide the spatial patch grid side.")
+            tiles = (patch_grid // tile) ** 2
+            if self.vsa_top_k is not None and (type(self.vsa_top_k) is not int or not 1 <= self.vsa_top_k <= tiles):
+                raise ValueError(f"model.vsa_top_k must be null or an integer from 1 to {tiles}.")
+            if self.vsa_backend not in ("gather", "flex"):
+                raise ValueError("model.vsa_backend must be 'gather' or 'flex'.")
 
 
 class RMSNorm(nn.Module):
@@ -132,7 +149,7 @@ def _dense_attention(q, k, v, *, causal: bool, mask: torch.Tensor | None = None)
 
 
 class Attention(nn.Module):
-    def __init__(self, dim: int, num_heads: int, is_causal: bool = False):
+    def __init__(self, dim: int, num_heads: int, is_causal: bool = False, *, vsa: SpatialVSA | None = None):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -141,6 +158,7 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
         self.proj = nn.Linear(dim, dim, bias=False)
+        self.vsa = vsa
 
     def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, N, D = x.shape
@@ -150,7 +168,9 @@ class Attention(nn.Module):
 
     def forward(self, x: torch.Tensor, sequence_parallel: RuntimeContext | None = None) -> torch.Tensor:
         q, k, v = self._project_qkv(x)
-        if sequence_parallel is None:
+        if self.vsa is not None:
+            out = self.vsa(x, q, k, v)
+        elif sequence_parallel is None:
             out = _dense_attention(q, k, v, causal=self.is_causal)
         elif sequence_parallel.sequence_parallel == "ring":
             out = ring_attention(q, k, v, sequence_parallel.sequence_group)
@@ -179,10 +199,12 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
 
 
 class CausalVideoDiTBlock(nn.Module):
-    def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0):
+    def __init__(
+        self, dim: int, num_heads: int, mlp_ratio: float = 4.0, *, spatial_vsa: SpatialVSA | None = None,
+    ):
         super().__init__()
         self.norm_s = RMSNorm(dim)
-        self.attn_s = Attention(dim, num_heads, is_causal=False)
+        self.attn_s = Attention(dim, num_heads, is_causal=False, vsa=spatial_vsa)
 
         self.norm_t = RMSNorm(dim)
         self.attn_t = Attention(dim, num_heads, is_causal=True)
@@ -257,10 +279,14 @@ class CausalVideoDiT(nn.Module):
         self.t_embedder = TimestepEmbedder(cfg.hidden_dim)
         self.a_embedder = ActionEmbedder(cfg.action_dim, cfg.hidden_dim, cfg.action_dropout)
 
-        self.blocks = nn.ModuleList([
-            CausalVideoDiTBlock(cfg.hidden_dim, cfg.num_heads, cfg.mlp_ratio)
-            for _ in range(cfg.depth)
-        ])
+        patch_grid = cfg.spatial_size // p
+        self.blocks = nn.ModuleList()
+        for _ in range(cfg.depth):
+            vsa = None
+            if cfg.spatial_attention == "vsa":
+                top_k = cfg.vsa_top_k if cfg.vsa_top_k is not None else (patch_grid // cfg.vsa_tile_size) ** 2
+                vsa = SpatialVSA(cfg.hidden_dim, cfg.num_heads, patch_grid, cfg.vsa_tile_size, top_k, cfg.vsa_backend)
+            self.blocks.append(CausalVideoDiTBlock(cfg.hidden_dim, cfg.num_heads, cfg.mlp_ratio, spatial_vsa=vsa))
 
         self.final_norm = RMSNorm(cfg.hidden_dim)
         self.final_adaLN = nn.Sequential(nn.SiLU(), nn.Linear(cfg.hidden_dim, 2 * cfg.hidden_dim))
@@ -275,6 +301,16 @@ class CausalVideoDiT(nn.Module):
         if rt.sequence_parallel == "ulysses" and self.cfg.num_heads % rt.sequence_parallel_size:
             raise ValueError("Ulysses requires model.num_heads to be divisible by train.sequence_parallel_size.")
         self.sequence_parallel = rt if rt.sequence_parallel_size > 1 else None
+
+    def load_warm_start(self, state, *, from_dense: bool) -> None:
+        """Allow a dense checkpoint to initialize the new VSA gates at zero."""
+        if from_dense and self.cfg.spatial_attention == "vsa":
+            state = dict(state)
+            for index, block in enumerate(self.blocks):
+                name = f"blocks.{index}.attn_s.vsa.gate.weight"
+                if name not in state:
+                    state[name] = torch.zeros_like(block.attn_s.vsa.gate.weight)
+        self.load_state_dict(state)
 
     def _embed_frames(
         self, x: torch.Tensor, t: torch.Tensor, actions: torch.Tensor, positions: torch.Tensor,
