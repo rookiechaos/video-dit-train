@@ -9,6 +9,9 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
+ULYSSES_QKV_PACK_BACKENDS = ("torch", "triton")
+
+
 @dataclass
 class RuntimeContext:
     device: torch.device
@@ -23,6 +26,7 @@ class RuntimeContext:
     sequence_parallel: str = "none"
     sequence_parallel_size: int = 1
     sequence_group: dist.ProcessGroup | None = None
+    ulysses_qkv_pack: str = "torch"
 
     @property
     def is_main(self) -> bool:
@@ -127,8 +131,13 @@ def setup_runtime(
     *,
     sequence_parallel: str = "none",
     sequence_parallel_size: int = 1,
+    ulysses_qkv_pack: str = "torch",
     accelerator: str = "auto",
 ) -> RuntimeContext:
+    if ulysses_qkv_pack not in ULYSSES_QKV_PACK_BACKENDS:
+        raise ValueError("train.ulysses_qkv_pack must be 'torch' or 'triton'.")
+    if ulysses_qkv_pack == "triton" and sequence_parallel != "ulysses":
+        raise ValueError("Triton QKV packing requires train.sequence_parallel: ulysses.")
     if accelerator == "tpu":
         if dist_strategy != "xla" or sequence_parallel != "none" or sequence_parallel_size != 1 or prefer_fp16:
             raise ValueError("TPU requires dist_strategy='xla', dense attention and bfloat16 precision.")
@@ -159,6 +168,8 @@ def setup_runtime(
         if dist_strategy != "ddp":
             raise ValueError("FSDP requires CUDA. Use DDP to run multiple CPU processes with Gloo.")
         device_type = "cpu"
+    if ulysses_qkv_pack == "triton" and device_type != "cuda":
+        raise ValueError("Triton QKV packing requires NVIDIA CUDA. Use 'torch' for CPU Gloo.")
 
     is_dist = launched and (device_type == "cuda" or world_size > 1) and dist_strategy != "none"
     sequence_group = None
@@ -168,6 +179,10 @@ def setup_runtime(
         if device_type == "cuda":
             torch.cuda.set_device(local_rank)
             device = torch.device("cuda", local_rank)
+            if ulysses_qkv_pack == "triton":
+                from src.ulysses_qkv_triton import validate_triton_qkv_device
+
+                validate_triton_qkv_device(device)
         else:
             device = torch.device("cpu")
         dist.init_process_group(backend="nccl" if device_type == "cuda" else "gloo")
@@ -215,6 +230,7 @@ def setup_runtime(
         sequence_parallel=sequence_parallel,
         sequence_parallel_size=sequence_parallel_size,
         sequence_group=sequence_group,
+        ulysses_qkv_pack=ulysses_qkv_pack,
     )
 
 

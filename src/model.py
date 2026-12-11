@@ -182,7 +182,9 @@ class Attention(nn.Module):
         elif sequence_parallel.sequence_parallel == "ring":
             out = ring_attention(q, k, v, sequence_parallel.sequence_group)
         else:
-            out = ulysses_attention(q, k, v, sequence_parallel.sequence_group)
+            out = ulysses_attention(
+                q, k, v, sequence_parallel.sequence_group, qkv_pack=sequence_parallel.ulysses_qkv_pack,
+            )
 
         return self.proj(out.transpose(1, 2).flatten(2))
 

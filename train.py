@@ -276,6 +276,7 @@ def main(argv=None, *, tpu_worker: bool = False):
         seed=seed,
         sequence_parallel=t_cfg.get("sequence_parallel", "none"),
         sequence_parallel_size=t_cfg.get("sequence_parallel_size", 1),
+        ulysses_qkv_pack=t_cfg.get("ulysses_qkv_pack", "torch"),
         accelerator="tpu" if device == "xla" else "auto",
     )
     use_xla = rt.device_type == "xla"
@@ -338,6 +339,8 @@ def main(argv=None, *, tpu_worker: bool = False):
         )
         if rt.sequence_parallel_size > 1:
             print(f"[Sequence parallel] {rt.sequence_parallel} | group={rt.sequence_parallel_size} | data replicas={rt.data_world_size}")
+        if rt.sequence_parallel == "ulysses":
+            print(f"[Ulysses] QKV packing={rt.ulysses_qkv_pack}")
         if m_cfg.spatial_attention == "vsa":
             print(f"[VSA] backend={m_cfg.vsa_backend} | tile={m_cfg.vsa_tile_size} | top_k={m_cfg.vsa_top_k or 'all'}")
         if m_cfg.quantization != "none":

@@ -52,6 +52,7 @@ def benchmark_record(
             "world_size": rt.world_size,
             "sequence_parallel": rt.sequence_parallel,
             "sequence_parallel_size": rt.sequence_parallel_size,
+            **({"ulysses_qkv_pack": rt.ulysses_qkv_pack} if rt.sequence_parallel == "ulysses" else {}),
             **({"quantization": quantization} if quantization != "none" else {}),
         },
         "metrics": result.metrics,

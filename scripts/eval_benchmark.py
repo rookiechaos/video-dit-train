@@ -15,7 +15,7 @@ from src.distillation import distilled_guidance_scale, distilled_sampling_steps
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.quantization import QUANTIZATION_MODES
-from src.runtime import cleanup_runtime, launch_tpu, setup_runtime, wrap_model
+from src.runtime import ULYSSES_QKV_PACK_BACKENDS, cleanup_runtime, launch_tpu, setup_runtime, wrap_model
 
 
 def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> None:
@@ -97,6 +97,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     parser.add_argument("--kv-cache", action="store_true", help="Cache clean history during each dense Euler window")
     parser.add_argument("--sequence-parallel", choices=("none", "ring", "ulysses"), help="Override the checkpoint's temporal attention backend")
     parser.add_argument("--sequence-parallel-size", type=int, help="Override the checkpoint's sequence group size")
+    parser.add_argument("--ulysses-qkv-pack", choices=ULYSSES_QKV_PACK_BACKENDS,
+                        help="Override the local packing kernel used by Ulysses")
     parser.add_argument("--device", choices=("auto", "xla"), default="auto", help="Use TPU explicitly or select the local accelerator")
     parser.add_argument("--processes", choices=("1", "all"), help="Number of TPU workers for --device xla")
     parser.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
@@ -113,6 +115,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         parser.error("--check requires --split val and --weights model.")
     if args.check and args.quantization is not None:
         parser.error("--check uses the saved quantization mode. Omit --quantization.")
+    if args.check and args.ulysses_qkv_pack is not None:
+        parser.error("--check uses the saved Ulysses packing backend. Omit --ulysses-qkv-pack.")
     if args.check and (args.guidance_mode is not None or args.guidance_scale is not None):
         parser.error("--check uses the saved guidance settings. Omit guidance overrides.")
     if args.sampling_steps is not None:
@@ -238,6 +242,13 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         sequence_size = args.sequence_parallel_size
         if sequence_size is None:
             sequence_size = 1 if use_xla or args.sequence_parallel == "none" else train_cfg.get("sequence_parallel_size", 1)
+        configured_pack = train_cfg.get("ulysses_qkv_pack", "torch") if sequence_backend == "ulysses" else "torch"
+        qkv_pack = args.ulysses_qkv_pack or configured_pack
+        if args.check:
+            check_replay(
+                saved.get("runtime", {}).get("ulysses_qkv_pack", "torch"), qkv_pack,
+                rtol=args.rtol, atol=args.atol, field="runtime.ulysses_qkv_pack",
+            )
         strategy = train_cfg.get("dist_strategy", "ddp")
         if use_xla:
             strategy = "xla"
@@ -248,6 +259,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             dist_strategy=strategy,
             sequence_parallel=sequence_backend,
             sequence_parallel_size=sequence_size,
+            ulysses_qkv_pack=qkv_pack,
             accelerator="tpu" if use_xla else "auto",
         )
         try:

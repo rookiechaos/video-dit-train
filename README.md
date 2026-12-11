@@ -472,6 +472,32 @@ For a local correctness check, apply the same settings to a copy of the syntheti
 
 Benchmark reports record the backend and group size. Launch `scripts/eval_benchmark.py --check` with the saved backend and the same process count for numerical replay. For a single-device evaluation, pass `--sequence-parallel none` to use dense SDPA with the same model weights. Use `--sequence-parallel` and `--sequence-parallel-size` to compare backends on a shared benchmark protocol.
 
+#### Triton Q/K/V packing for Ulysses
+
+Set `train.ulysses_qkv_pack: triton` to use handwritten CUDA kernels for the local layout transforms before and after the Q/K/V exchange. The kernels also apply the inverse transforms to gradients. Use Linux, NVIDIA Ampere or newer GPUs (sm_80+), and a Triton build compatible with the installed PyTorch. The default `torch` works on V100 and CPU Gloo. [Triton compatibility](https://github.com/triton-lang/triton#compatibility)
+
+```yaml
+train:
+  sequence_parallel: ulysses
+  sequence_parallel_size: 2
+  ulysses_qkv_pack: triton
+```
+
+The send buffer places each destination's Q/K/V head shard in one contiguous slice. The receive kernel reconstructs the full timeline in source-rank order. Both packing backends use one Q/K/V all-to-all and one output all-to-all per forward pass, with identical communication payloads. Causal SDPA computes attention in both cases. Checkpoints and benchmark reports record the selected packing backend. Replay with `--check` uses the saved setting.
+
+```bash
+checkpoint=runs/ulysses/ckpt_002000.pt
+torchrun --standalone --nproc-per-node=4 scripts/eval_benchmark.py \
+  --checkpoint "$checkpoint" --sequence-parallel ulysses --sequence-parallel-size 2 \
+  --ulysses-qkv-pack torch --timing --output runs/ulysses/pack_torch.json
+torchrun --standalone --nproc-per-node=4 scripts/eval_benchmark.py \
+  --checkpoint "$checkpoint" --sequence-parallel ulysses --sequence-parallel-size 2 \
+  --ulysses-qkv-pack triton --timing --protocol-from runs/ulysses/pack_torch.json \
+  --output runs/ulysses/pack_triton.json
+```
+
+The evaluator warms up each backend before measuring forecast latency. For training throughput, compare warmed `step_time_ms` with the same checkpoint, batch, accumulation, and rank topology.
+
 ## Cloud TPU with PyTorch/XLA
 
 Use one Linux x86-64 TPU VM with glibc 2.31 or newer, Python 3.11, and the PyTorch/XLA 2.9 runtime. Multi-device training requires one TPU device per process, as on TPU v4. Create a separate environment for the pinned Torch and XLA packages. [PyTorch/XLA 2.9 packages](https://pypi.org/project/torch-xla/2.9.0/)
