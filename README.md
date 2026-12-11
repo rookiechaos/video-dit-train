@@ -147,7 +147,7 @@ model:
   vsa_backend: gather
 ```
 
-`vsa_tile_size` is the side of a square in patch tokens and must divide `spatial_size / patch_size`. `vsa_top_k` counts selected K/V tiles per query tile and head. Use `null` to select every tile. A full tile budget with zero-initialized gates matches the dense model. Use `--init-from` to load dense model and EMA weights into a VSA config with a fresh optimizer. To introduce sparsity after warmup, reduce `vsa_top_k` and resume the VSA checkpoint in a fresh output directory. Each checkpoint records its own tile budget.
+`vsa_tile_size` is the side of a square in patch tokens and must divide `spatial_size / patch_size`. `vsa_top_k` counts selected K/V tiles per query tile and head. Use `null` to select every tile. A full tile budget with zero-initialized gates matches the dense model. Use `--init-from` to load dense model and EMA weights into a VSA config with a fresh optimizer. To introduce sparsity after warmup, reduce `vsa_top_k` and resume the VSA checkpoint in a fresh output directory. Each checkpoint records its own tile budget. Changing the effective VSA routing budget starts a fresh best-checkpoint comparison.
 
 ```bash
 python train.py --config configs/vsa_pusht.yaml \
@@ -260,7 +260,7 @@ python scripts/compare_self_rollout.py \
   --output-dir runs/self_rollout_comparison --steps 100
 ```
 
-The script writes each arm's config, checkpoints, validation and test reports, and `summary.json` with the source SHA-256, paired test errors through h64, action metrics, and timing. `--config` can point to the same model with a different training cache or batch size. Use separate validation and test episodes long enough for the shared rollout protocol on cached data. The training roll-ins and evaluation both use four Euler steps. The held-out rollouts keep the repository's window-relative protocol for all arms.
+The script writes each arm's config, checkpoints, validation and test reports, and `summary.json` with the source SHA-256, paired two-block and sliding rollout errors, action metrics, and timing. `--config` can point to the same model with a different training cache or batch size. Use separate validation and test episodes long enough for the shared rollout protocol on cached data. The training roll-ins and evaluation both use four Euler steps. All arms measure the growing eight-frame history for the second-block forecast and the sliding history for long-horizon errors through h64.
 
 The shared `src.sampling.rollout_latents` handles sliding windows. `rollout_cached_blocks` keeps absolute positions within a model window and appends clean chunks to the existing cache. The cache is bounded by `model.num_frames`. The CPU regression compares appended caches and forecasts with full causal recomputation and checks that second-block gradients stop at the cached history.
 
@@ -277,11 +277,15 @@ The student runs the full four-step Euler sampler for each block and keeps param
 
 Set `distillation.fake_score_lr` separately from `train.lr`. `distillation.t_min` and `t_max` bound the score noise interval and default to `0.02` and `0.98`. Training logs include `dmd_fake_score_loss`. Checkpoints save the fake score, optimizer, precision scaler, and teacher identity. Resume with the original DMD settings and `--resume`. Offline evaluation reads the student weights and keeps the four-step budget. [PushT configuration](configs/dmd_pusht.yaml)
 
+New DMD runs with a benchmark use `benchmark.two_block_rollout: true` by default. Best-checkpoint selection uses the generated-history two-block score. Enable this setting explicitly when resuming an older run that saved a sliding-only protocol.
+
 ## Optional latent forecast benchmark
 
 Set `benchmark.enabled: true` in a copy of the training YAML to run the fixed development benchmark at `benchmark.every` and the final training step. Every benchmark step also saves its model checkpoint and `ckpt_<step>.benchmark.json`. This can increase the number of saved checkpoints when the benchmark cadence is shorter than `train.save_every`.
 
 The protocol fixes the held-out case IDs, initial noise seeds, action pairings, forecast window, and sampler settings. Each forecast holds the history clean and integrates the prediction block from Gaussian noise at `t=1` to `t=0`. The benchmark generates a second forecast with the same history and noise but another case's future actions. Both forecasts are scored against the recorded future. Set `benchmark.rollout_horizon` above `benchmark.prediction_frames` to evaluate multiple windows. One rollout refreshes context from recorded frames, and another feeds previous predictions back into the model. Both follow the recorded actions. `context_frames + prediction_frames` must fit inside `model.num_frames`, and the whole rollout can extend past that window.
+
+Set `benchmark.two_block_rollout: true` or use `--split test --two-block-rollout` for a new offline test protocol to measure a growing prefix. The second forecast retains the full observed prefix and the first block at their original frame positions. The generated-history and recorded-history conditions share the same cases and noise. This policy requires `context_frames + 2 * prediction_frames` to fit inside `model.num_frames`. It can run alongside the sliding rollout.
 
 Protocol version 3 records a SHA-256 fingerprint of the selected latent and action prefixes and records the settings used to generate synthetic trajectories. Evaluation and resume verify the referenced data when building the benchmark. A relocated cache works when its scored tensors match. For synthetic comparisons, use matching `model.num_frames`, latent shape, and action dimension. Keep the cache fixed throughout the run.
 
@@ -293,9 +297,11 @@ Protocol version 3 records a SHA-256 fingerprint of the selected latent and acti
 | `benchmark_action_gap` | Mismatched-action MSE minus recorded-action MSE. A positive value means the recorded actions helped predict the recorded future |
 | `benchmark_rollout_generated_mse` | Mean latent MSE across the rollout using generated history |
 | `benchmark_rollout_real_mse` | Mean latent MSE across the rollout using recorded history |
+| `benchmark_two_block_generated_mse` | Mean latent MSE across two blocks with a growing generated history |
+| `benchmark_two_block_real_mse` | Mean latent MSE across two blocks with a growing recorded history |
 | `*_mse_h{n}` | Per-horizon error in each rollout condition |
 
-The report also includes the number of evaluated cases and the number whose paired action sequences actually differed. A fixed benchmark requires at least two eligible clips or full episodes. For cached rollouts, each evaluated episode needs at least `context_frames + rollout_horizon` frames. For synthetic rollouts, the dataset generates the longer trajectories automatically. [Benchmark implementation](src/benchmark.py)
+The report also includes the number of evaluated cases and the number whose paired action sequences actually differed. A fixed benchmark requires at least two eligible clips or full episodes. For cached rollouts, each evaluated episode needs enough frames for the observed context and the longest enabled rollout. For synthetic rollouts, the dataset generates the longer trajectories automatically. [Benchmark implementation](src/benchmark.py)
 
 ### Score synthetic counterfactual actions
 
@@ -323,7 +329,7 @@ python scripts/eval_benchmark.py \
 
 Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. `--check` supports version 1 and 2 protocols with their original settings. To use an older checkpoint as a pairing reference, evaluate it without `--check` to write a version 3 report with a data fingerprint.
 
-`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses generated-history rollout MSE when rollout is enabled and first-block MSE otherwise. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
+`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses the generated-history two-block score when enabled, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the two-block setting on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
 
 ### Compare sampling budgets
 
@@ -472,7 +478,7 @@ Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
 
-Resuming from an earlier step in the same output directory can replace later checkpoints. The saver removes the benchmark report for replaced weights and clears a best-checkpoint entry if it points to those weights. Use a separate output directory to preserve both runs.
+Resuming from an earlier step in the same output directory truncates metric records after the restored step and can replace later checkpoints. The saver removes the benchmark report for replaced weights and clears a best-checkpoint entry if it points to those weights. Use a separate output directory to preserve both runs.
 
 ```bash
 python train.py --config configs/mps_local.yaml \
@@ -494,6 +500,32 @@ The plotter writes `convergence_and_vspeed.png` and `summary.md`. It summarizes 
 
 Six opt-in research workflows cover causal cache calibration and eviction, orthogonal flow guidance, twin latent editing, paired physics scoring, judge calibration, and hidden-state integration. Each workflow has a small reproducible fixture and a CLI for model or tracker inputs. [Research commands and input formats](docs/causal_research.md)
 
+## Agent engineering benchmarks with Harbor
+
+Run isolated coding tasks with Harbor using a separate Python 3.12 or newer environment and Docker with Compose. The launcher accepts a local task or dataset directory with `--path` and a Harbor registry dataset with `--dataset`. The bundled task adapts this repository's benchmark report writer into a CPU-only repair exercise with a deterministic verifier. [Harbor 0.28.0](https://pypi.org/project/harbor/0.28.0/) · [Task format](https://github.com/harbor-framework/docs/blob/main/guides/creating-tasks.mdx)
+
+```bash
+uv tool install --python 3.12 harbor==0.28.0
+
+# Validate the job, then run the reference solution and untouched starter.
+python scripts/run_harbor.py --dry-run
+python scripts/run_harbor.py --agent oracle --job-name report-oracle
+python scripts/run_harbor.py --agent nop --job-name report-nop
+```
+
+The expected rewards are `1.0` for `oracle` and `0.0` for `nop`. To evaluate Codex or Claude Code, configure the corresponding provider credentials and set `CODEX_MODEL` or `CLAUDE_MODEL` to a model identifier available to your account. The registry command below selects Terminal-Bench 2.0.
+
+```bash
+python scripts/run_harbor.py --agent codex --model "$CODEX_MODEL" --job-name report-codex
+python scripts/run_harbor.py --agent claude-code --model "$CLAUDE_MODEL" --job-name report-claude
+python scripts/run_harbor.py --dataset terminal-bench@2.0 \
+  --agent codex --model "$CODEX_MODEL" --n-concurrent 2
+```
+
+Harbor writes job and trial `result.json` files, verifier output, and agent logs under `runs/harbor/` by default. Codex and Claude Code can also write an ATIF trajectory at `agent/trajectory.json` inside the trial directory. Inspect the runs with `harbor view runs/harbor`. The bundled task transfers the candidate's report writer into a separate verifier container. A restricted worker runs the candidate, and the verifier checks files and publishes the reward outside the worker process. [Harbor trajectory format](https://github.com/harbor-framework/harbor/blob/v0.28.0/docs-mintlify/agents/atif.mdx) · [Separate verification](https://github.com/harbor-framework/harbor/blob/v0.28.0/docs-mintlify/tasks/separate-verifier.mdx)
+
+To add an engineering task, put `instruction.md`, `task.toml`, `environment/`, `tests/test.sh`, and `solution/solve.sh` in its own directory under `agent_bench/tasks/`. Put the starter workspace in the image build context and keep the verifier and reference solution in their separate Harbor directories. Use a single-task `--path` to validate the reference and untouched starter before running an agent. [Bundled task](agent_bench/tasks/atomic-benchmark-report)
+
 ## Repository layout
 
 | Path | Role |
@@ -509,6 +541,7 @@ Six opt-in research workflows cover causal cache calibration and eviction, ortho
 | `src/counterfactual.py`, `src/history_training.py`, `src/sampling.py` | Synthetic action branches, EMA history augmentation, and shared Euler forecasting |
 | `src/runtime.py`, `src/checkpoint.py`, `src/ema.py`, `src/logger.py` | Runtime, training state, EMA, and metrics |
 | `scripts/train_tpu.py`, `requirements-tpu.txt` | PyTorch/XLA launcher and pinned TPU dependencies |
+| `scripts/run_harbor.py`, `agent_bench/tasks/` | Harbor launcher and isolated engineering tasks |
 | `scripts/slurm_v100.sh`, `scripts/plot_metrics.py` | Cluster launch template and metric summaries |
 
 ## References

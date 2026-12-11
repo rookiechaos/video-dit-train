@@ -41,6 +41,45 @@ def simulate_blob(actions: torch.Tensor, spatial_size: int, channels: int) -> to
     return torch.stack(frames, dim=1)
 
 
+def _load_cached_tensors(
+    path: Path, model_cfg: DiTConfig, *, mmap: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    item = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    if not isinstance(item, dict):
+        raise ValueError(f"Cached sample {path} must contain a dictionary of latent and action tensors.")
+    latent, action = item.get("latent"), item.get("action")
+    size = model_cfg.spatial_size
+    if (
+        not isinstance(latent, torch.Tensor)
+        or latent.ndim != 4
+        or latent.shape[0] != model_cfg.in_channels
+        or latent.shape[2:] != (size, size)
+    ):
+        raise ValueError(
+            f"Cached sample {path} has an incompatible latent shape. "
+            f"Expected [{model_cfg.in_channels}, T, {size}, {size}]."
+        )
+    if not isinstance(action, torch.Tensor) or action.shape != (latent.shape[1], model_cfg.action_dim):
+        raise ValueError(
+            f"Cached sample {path} has an incompatible action shape. "
+            f"Expected [{latent.shape[1]}, {model_cfg.action_dim}] to align with the latent frames."
+        )
+    return latent, action
+
+
+def _load_cached_prefix(
+    path: Path, model_cfg: DiTConfig, frames: int, *, mmap: bool = False,
+) -> dict[str, torch.Tensor]:
+    latent, action = _load_cached_tensors(path, model_cfg, mmap=mmap)
+    if latent.shape[1] < frames:
+        raise ValueError(f"Cached sample {path} has {latent.shape[1]} frames. At least {frames} frames are required.")
+    latent = latent[:, :frames].float()
+    action = action[:frames].float()
+    if not torch.isfinite(latent).all() or not torch.isfinite(action).all():
+        raise ValueError(f"Cached sample {path} has nonfinite latent or action values in its first {frames} frames.")
+    return {"latent": latent, "action": action}
+
+
 class CachedVideoActionDataset(Dataset):
     """Loads cached {'latent': (C,T,H,W), 'action': (T,A)} clips; falls back to synthetic physics when data_dir is empty."""
     def __init__(
@@ -84,15 +123,7 @@ class CachedVideoActionDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         T = self.m_cfg.num_frames
         if self.files:
-            item = torch.load(self.files[idx], map_location="cpu", weights_only=True)
-            lat = item["latent"].float()
-            act = item["action"].float()
-            if lat.shape[1] < T or act.shape[0] < T:
-                raise ValueError(
-                    f"Cached clip {self.files[idx]} has {lat.shape[1]} frames (< num_frames={T}). "
-                    f"Re-run preprocess.py with --window_len >= {T}."
-                )
-            return {"latent": lat[:, :T], "action": act[:T]}
+            return _load_cached_prefix(self.files[idx], self.m_cfg, T)
 
         g = torch.Generator().manual_seed(_synthetic_seed(self.split, idx))
         # Fixed-size draws preserve the original clip prefix when a rollout extends it.
@@ -111,6 +142,7 @@ class CachedEpisodeDataset(Dataset):
     def __init__(self, data_dir: str, split: str, frames: int, model_cfg: DiTConfig):
         self.split = split
         self.frames = frames
+        self.m_cfg = model_cfg
         episode_dir = Path(data_dir) / "episodes" / split
         paths = sorted(path for path in episode_dir.glob("episode_*.pt") if path.is_file())
         if not paths:
@@ -120,20 +152,7 @@ class CachedEpisodeDataset(Dataset):
 
         self.files = []
         for path in paths:
-            item = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            if not isinstance(item, dict):
-                raise ValueError(f"Cached episode {path} must contain a dictionary of episode tensors.")
-            latent, action = item.get("latent"), item.get("action")
-            size = model_cfg.spatial_size
-            if (
-                not isinstance(latent, torch.Tensor)
-                or latent.ndim != 4
-                or latent.shape[0] != model_cfg.in_channels
-                or latent.shape[2:] != (size, size)
-                or not isinstance(action, torch.Tensor)
-                or action.shape != (latent.shape[1], model_cfg.action_dim)
-            ):
-                raise ValueError(f"Cached episode {path} has latent or action shapes incompatible with the model.")
+            latent, _ = _load_cached_tensors(path, model_cfg, mmap=True)
             if latent.shape[1] >= frames:
                 self.files.append(path)
 
@@ -147,8 +166,7 @@ class CachedEpisodeDataset(Dataset):
         return f"episodes/{self.split}/{self.files[idx].name}"
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        item = torch.load(self.files[idx], map_location="cpu", weights_only=True, mmap=True)
-        return {"latent": item["latent"][:, :self.frames].float(), "action": item["action"][:self.frames].float()}
+        return _load_cached_prefix(self.files[idx], self.m_cfg, self.frames, mmap=True)
 
 
 def benchmark_data_identity(dataset: Dataset, indices: Sequence[int], frames: int) -> dict:

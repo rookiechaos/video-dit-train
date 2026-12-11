@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
 from src.model import DiTConfig
 from src.runtime import sdpa_attention_context
@@ -93,6 +94,8 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         raise ValueError("The baseline requires a rollout benchmark with a horizon at least one forecast block long.")
     if benchmark["context_frames"] + benchmark["prediction_frames"] > model.num_frames:
         raise ValueError("The benchmark history and forecast must fit in the model window.")
+    if benchmark.get("two_block_rollout") and benchmark["context_frames"] + 2 * benchmark["prediction_frames"] > model.num_frames:
+        raise ValueError("The benchmark history and both forecast blocks must fit in the model window.")
 
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     digest = hashlib.sha256(manifest_bytes)
@@ -129,7 +132,7 @@ def check_cache(cfg: dict, cache: Path) -> dict:
             continue
 
         episode_files = set()
-        required = benchmark["context_frames"] + benchmark["rollout_horizon"]
+        required = benchmark["context_frames"] + benchmark_required_horizon(benchmark)
         eligible = 0
         for path in sorted((cache / "episodes" / split).glob("episode_*.pt")):
             item = _read_cache_file(path, cache, digest)

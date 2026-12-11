@@ -261,12 +261,51 @@ def wrap_model(model: torch.nn.Module, rt: RuntimeContext, block_cls: type) -> t
     raise ValueError(f"Unsupported dist_strategy: {rt.dist_strategy}")
 
 
+class _XlaBatchSource:
+    def __init__(self, loader):
+        self.loader = loader
+        self.error: Exception | None = None
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    def __iter__(self):
+        self.error = None
+        try:
+            yield from self.loader
+        except Exception as exc:
+            # XLA 2.9 does not propagate exceptions from its host loader thread.
+            self.error = exc
+
+
+class _XlaDeviceBatches:
+    def __init__(self, source: _XlaBatchSource, prefetch):
+        self.source = source
+        self.prefetch = prefetch
+
+    def __len__(self) -> int:
+        return len(self.source)
+
+    def __iter__(self):
+        received = 0
+        for batch in self.prefetch:
+            received += 1
+            yield batch
+        if self.source.error is not None:
+            raise self.source.error
+        expected = len(self.source)
+        if received != expected:
+            raise RuntimeError(f"XLA input prefetch returned {received} batches in an epoch with {expected} expected.")
+
+
 def device_batches(loader, rt: RuntimeContext, *, batches_per_execution: int = 1):
     """Prefetch CPU batches onto XLA devices while retaining the original sampler."""
     if rt.device_type == "xla":
         from torch_xla.distributed.parallel_loader import MpDeviceLoader
 
-        return MpDeviceLoader(loader, rt.device, batches_per_execution=batches_per_execution)
+        source = _XlaBatchSource(loader)
+        prefetch = MpDeviceLoader(source, rt.device, batches_per_execution=batches_per_execution)
+        return _XlaDeviceBatches(source, prefetch)
     return loader
 
 

@@ -142,6 +142,26 @@ def rollout_latents(
     return torch.cat(blocks, dim=2)
 
 
+def rollout_two_blocks(
+    forecast: Forecast,
+    latents: torch.Tensor,
+    actions: torch.Tensor,
+    noise: torch.Tensor,
+    first_block: torch.Tensor,
+    context_frames: int,
+    *,
+    generated: bool,
+) -> torch.Tensor:
+    """Forecast a second block with the entire clean prefix at its original positions."""
+    block_frames = first_block.shape[2]
+    second_start = context_frames + block_frames
+    history = latents[:, :, :second_start]
+    if generated:
+        history = torch.cat((history[:, :, :context_frames], first_block), dim=2)
+    second = forecast(history, actions[:, :second_start + block_frames], noise[:, :, block_frames:2 * block_frames])
+    return torch.cat((first_block, second), dim=2)
+
+
 @torch.no_grad()
 def rollout_cached_blocks(
     model: CausalVideoDiT,

@@ -16,6 +16,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
@@ -58,8 +59,14 @@ def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
     num_samples = args.num_samples if args.num_samples is not None else benchmark_config.get("num_samples", 16)
     if type(num_samples) is not int or num_samples < 2:
         raise ValueError("At least two benchmark samples are required.")
+    rollout_options = {
+        "prediction_frames": BLOCK_FRAMES,
+        "rollout_horizon": args.rollout_horizon,
+        "two_block_rollout": True,
+    }
+    required_horizon = benchmark_required_horizon(rollout_options)
     available = [
-        len(build_benchmark_dataset(template, model_cfg, split, args.rollout_horizon, BLOCK_FRAMES))
+        len(build_benchmark_dataset(template, model_cfg, split, required_horizon, BLOCK_FRAMES))
         for split in ("val", "test")
     ]
     num_samples = min(num_samples, *available)
@@ -92,9 +99,8 @@ def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
         "every": args.steps,
         "num_samples": num_samples,
         "context_frames": BLOCK_FRAMES,
-        "prediction_frames": BLOCK_FRAMES,
+        **rollout_options,
         "sampling_steps": SAMPLING_STEPS,
-        "rollout_horizon": args.rollout_horizon,
         "guidance_mode": "conditional" if guidance_scale is None else "distilled",
         "guidance_scale": 1.0 if guidance_scale is None else guidance_scale,
         "counterfactual": not template["data"].get("data_dir") and model_cfg.spatial_size >= 2,
@@ -112,11 +118,12 @@ def _scores(row: dict, horizons: tuple[int, ...], *, per_case: bool) -> dict:
     prefix = "" if per_case else "benchmark_"
     scores = {key: row[prefix + key] for key in ("latent_mse", "mismatched_action_mse", "action_gap")}
     for history in ("generated", "real"):
-        name = f"rollout_{history}_mse"
-        scores[name] = row[prefix + name]
-        for h in horizons:
-            key = f"{name}_h{h}"
-            scores[key] = row[f"{name}_by_frame"][h - 1] if per_case else row[prefix + key]
+        for policy, endpoints in (("rollout", horizons), ("two_block", (2 * BLOCK_FRAMES,))):
+            name = f"{policy}_{history}_mse"
+            scores[name] = row[prefix + name]
+            for h in endpoints:
+                key = f"{name}_h{h}"
+                scores[key] = row[f"{name}_by_frame"][h - 1] if per_case else row[prefix + key]
     scores.update({key[len(prefix):]: value for key, value in row.items() if key.startswith(prefix + "counterfactual_")})
     return scores
 

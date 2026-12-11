@@ -5,11 +5,12 @@ import os
 import time
 from itertools import islice
 from pathlib import Path
+from pickle import UnpicklingError
 import yaml
 import torch
 import torch.nn.functional as F
 
-from src.benchmark import build_quality_benchmark
+from src.benchmark import benchmark_primary_metric, benchmark_required_horizon, build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
 from src.data import build_benchmark_dataset, build_dataloader
@@ -240,6 +241,13 @@ def infinite_batches(loader, sampler):
             yield batch
 
 
+def _vsa_budget(config: DiTConfig) -> tuple[str, int, int] | None:
+    if config.spatial_attention == "dense":
+        return None
+    tiles_per_side = config.spatial_size // config.patch_size // config.vsa_tile_size
+    return config.vsa_backend, config.vsa_tile_size, config.vsa_top_k or tiles_per_side**2
+
+
 def main(argv=None, *, tpu_worker: bool = False):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, required=True)
@@ -381,12 +389,15 @@ def main(argv=None, *, tpu_worker: bool = False):
     start_step = 0
     resumed_benchmark = {}
     resumed_dmd = None
+    resume_model_config = None
     if args.resume:
         checkpoint = read_checkpoint(args.resume)
         start_step = restore_checkpoint(checkpoint, model, ema, optimizer, scheduler, rt)
         resumed_benchmark = checkpoint.get("benchmark") or {}
         resumed_dmd = checkpoint.get("dmd")
-        saved_post_training = checkpoint.get("config", {}).get("post_training")
+        saved_config = checkpoint.get("config", {})
+        resume_model_config = saved_config.get("model")
+        saved_post_training = saved_config.get("post_training")
         if saved_post_training is not None:
             cfg["post_training"] = saved_post_training
         del checkpoint
@@ -414,7 +425,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                 raise ValueError("DMD resume requires matching teacher and score settings. Use --init-from for a new run.")
             dmd.fake_model.load_state_dict(resumed_dmd["fake_model"])
             dmd_optimizer.load_state_dict(resumed_dmd["optimizer"])
-            dmd_scaler.load_state_dict(resumed_dmd["scaler"])
+            if scaler_state := resumed_dmd.get("scaler"):
+                dmd_scaler.load_state_dict(scaler_state)
             del resumed_dmd
         print(f"[DMD] teacher={dmd.checkpoint} | weight={dmd.weight:g} | fake_score_lr={dmd.fake_lr:g}")
     elif resumed_dmd is not None:
@@ -424,6 +436,12 @@ def main(argv=None, *, tpu_worker: bool = False):
     replay_protocol = None
     if isinstance(benchmark_config, dict) and benchmark_config.get("enabled") is True:
         replay_protocol = resumed_benchmark.get("protocol")
+        if replay_protocol is not None and "two_block_rollout" in benchmark_config:
+            if benchmark_config["two_block_rollout"] is not replay_protocol.get("two_block_rollout", False):
+                # Changing the history policy starts a new protocol and checkpoint selection.
+                replay_protocol = None
+        if use_dmd and replay_protocol is None:
+            benchmark_config = {"two_block_rollout": True, **benchmark_config}
         if replay_protocol is not None and "counterfactual" in benchmark_config:
             replay_protocol = {**replay_protocol, "counterfactual": benchmark_config["counterfactual"]}
         if baked_guidance is not None or inference_steps is not None:
@@ -455,7 +473,7 @@ def main(argv=None, *, tpu_worker: bool = False):
             }
         options = replay_protocol if replay_protocol is not None else benchmark_config
         benchmark_data = build_benchmark_dataset(
-            cfg, m_cfg, "val", options.get("rollout_horizon", 0), options.get("context_frames", 4)
+            cfg, m_cfg, "val", benchmark_required_horizon(options), options.get("context_frames", 4)
         )
     benchmark = build_quality_benchmark(
         benchmark_config, benchmark_data, m_cfg, train_loader.batch_size,
@@ -497,6 +515,10 @@ def main(argv=None, *, tpu_worker: bool = False):
     if self_rollout is not None:
         if distillation is not None or inference_steps != 4:
             raise ValueError("Student self-rollout requires flow-matching post-training of a four-step checkpoint.")
+        if benchmark is not None and benchmark.two_block_rollout:
+            if (benchmark.prediction_frames != sampler_noise.prediction_frames
+                    or benchmark.context_frames + benchmark.prediction_frames != sampler_noise.context_frames):
+                raise ValueError("Two-block benchmark history must match the observed prefix and generated block in self-rollout training.")
         if rt.is_main:
             print(f"[Self rollout] block={sampler_noise.prediction_frames} | sampling_steps={inference_steps}")
     if generated_history is not None and rt.is_main:
@@ -505,10 +527,22 @@ def main(argv=None, *, tpu_worker: bool = False):
             f"frames={generated_history.generated_frames} | sampling_steps={generated_history.sampling_steps}"
         )
     best_benchmark = None
-    if benchmark_protocol is not None and benchmark_protocol == resumed_benchmark.get("protocol") and resumed_benchmark.get("best"):
+    if (rt.is_main and benchmark_protocol is not None and benchmark_protocol == resumed_benchmark.get("protocol")
+            and resumed_benchmark.get("best")):
         previous_best = resumed_benchmark["best"]
-        best_path = Path(args.resume).parent / previous_best["checkpoint"]
-        if best_path.is_file():
+        resume_path = Path(args.resume)
+        best_path = resume_path.parent / previous_best["checkpoint"]
+        active_budget = _vsa_budget(m_cfg)
+        resume_budget = _vsa_budget(DiTConfig.from_mapping(resume_model_config or {}))
+        same_budget = active_budget == resume_budget
+        if same_budget and active_budget is not None and best_path.resolve() != resume_path.resolve():
+            try:
+                # Older sparse runs may already have inherited a best checkpoint from another tile budget.
+                best_config = torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["config"]["model"]
+                same_budget = _vsa_budget(DiTConfig.from_mapping(best_config)) == active_budget
+            except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError):
+                same_budget = False
+        if same_budget and best_path.is_file():
             best_benchmark = {**previous_best, "checkpoint": os.path.relpath(best_path, out_dir)}
 
     max_steps = int(t_cfg["max_steps"])
@@ -525,7 +559,7 @@ def main(argv=None, *, tpu_worker: bool = False):
     ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
-    logger = MetricLogger(out_dir, rt)
+    logger = MetricLogger(out_dir, rt, resume_step=start_step if args.resume and max_steps > start_step else None)
 
     training_frames = m_cfg.num_frames
     if dmd is not None:
@@ -723,7 +757,7 @@ def main(argv=None, *, tpu_worker: bool = False):
                 raise ValueError("Student checkpoint would overwrite the teacher. Choose a different train.output_dir.")
 
             if benchmark_result is not None:
-                metric = "benchmark_rollout_generated_mse" if benchmark_protocol["rollout_horizon"] else "benchmark_latent_mse"
+                metric = benchmark_primary_metric(benchmark_protocol)
                 score = benchmark_result.metrics[metric]
                 if math.isfinite(score) and (best_benchmark is None or score < best_benchmark["value"]):
                     best_benchmark = {

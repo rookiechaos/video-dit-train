@@ -14,7 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from src.benchmark import QualityBenchmark, _case_noise, _frame_mse, build_quality_benchmark
+from src.benchmark import (
+    QualityBenchmark,
+    _case_noise,
+    _frame_mse,
+    benchmark_primary_metric,
+    benchmark_required_horizon,
+    build_quality_benchmark,
+)
 from src.benchmark_results import write_json
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
@@ -22,7 +29,6 @@ from src.runtime import cleanup_runtime, setup_runtime
 from src.sampling import forecast_latents, rollout_latents
 
 
-SELECTION_METRIC = "benchmark_rollout_generated_mse"
 VIDEO_PANELS = ("reference", "forecast", "last_frame")
 
 
@@ -35,6 +41,7 @@ def _run_benchmark(
     weights: str,
     protocol_from: Path | None = None,
     rollout_horizon: int | None = None,
+    two_block_rollout: bool | None = None,
 ) -> dict:
     command = [
         sys.executable, str(Path(__file__).with_name("eval_benchmark.py")),
@@ -45,14 +52,17 @@ def _run_benchmark(
         command.extend(("--protocol-from", str(protocol_from)))
     if rollout_horizon is not None:
         command.extend(("--rollout-horizon", str(rollout_horizon)))
+    if two_block_rollout is not None:
+        command.append("--two-block-rollout" if two_block_rollout else "--no-two-block-rollout")
     subprocess.run(command, check=True)
     return json.loads(output.read_text(encoding="utf-8"))
 
 
 def _score(report: dict) -> float:
-    score = report["metrics"].get(SELECTION_METRIC)
+    metric = benchmark_primary_metric(report["protocol"])
+    score = report["metrics"].get(metric)
     if score is None or not math.isfinite(score):
-        raise ValueError(f"{report['checkpoint']} needs a finite {SELECTION_METRIC} on {report['split']}.")
+        raise ValueError(f"{report['checkpoint']} needs a finite {metric} on {report['split']}.")
     return score
 
 
@@ -63,7 +73,7 @@ def _add_persistence_metrics(report: dict, benchmark: QualityBenchmark) -> None:
         if case["case_id"] != benchmark.dataset.case_id(index):
             raise ValueError("Test report and cache cases are out of order.")
         latent = benchmark.dataset[index]["latent"].unsqueeze(0)
-        target = latent[:, :, context_frames:]
+        target = latent[:, :, context_frames:context_frames + benchmark.rollout_horizon]
         error = _frame_mse(latent[:, :, context_frames - 1:context_frames], target).squeeze(0)
         if not torch.isfinite(error).all():
             raise ValueError(f"Nonfinite last-frame baseline for {case['case_id']}.")
@@ -125,6 +135,7 @@ def _export_videos(
         context_frames = benchmark.context_frames
         prediction_frames = benchmark.prediction_frames
         input_frames = context_frames + prediction_frames
+        clip_end = context_frames + benchmark.rollout_horizon
         forecast = partial(
             forecast_latents, model, sampling_steps=benchmark.sampling_steps, dtype=rt.dtype,
             guidance_scale=benchmark.guidance_scale if benchmark.guidance_mode == "cfg" else None,
@@ -133,8 +144,8 @@ def _export_videos(
         for start in range(0, min(num_videos, len(benchmark.case_ids)), benchmark.batch_size):
             stop = min(start + benchmark.batch_size, len(benchmark.case_ids))
             cases = [benchmark.dataset[index] for index in benchmark.clip_indices[start:stop]]
-            latent = torch.stack([case["latent"] for case in cases]).to(rt.device)
-            actions = torch.stack([case["action"] for case in cases]).to(rt.device)
+            latent = torch.stack([case["latent"][:, :clip_end] for case in cases]).to(rt.device)
+            actions = torch.stack([case["action"][:clip_end] for case in cases]).to(rt.device)
             context = latent[:, :, :context_frames]
             noise = torch.stack([
                 _case_noise(seed, latent[:, :, context_frames:].shape[1:], prediction_frames)
@@ -200,12 +211,16 @@ def _run(args: argparse.Namespace) -> None:
         test_path = stage / "test.json"
         test = _run_benchmark(
             checkpoint, data_dir, test_path, split="test", weights=args.weights, rollout_horizon=args.rollout_horizon,
+            two_block_rollout=val_protocol.get("two_block_rollout", False),
         )
         _score(test)
         protocol = test["protocol"]
+        if not protocol["rollout_horizon"]:
+            raise ValueError("PushT persistence and video reports require a positive test --rollout-horizon.")
         state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
         model_cfg = DiTConfig.from_mapping(state["config"]["model"])
-        dataset = CachedEpisodeDataset(str(data_dir), "test", protocol["context_frames"] + protocol["rollout_horizon"], model_cfg)
+        frames = protocol["context_frames"] + benchmark_required_horizon(protocol)
+        dataset = CachedEpisodeDataset(str(data_dir), "test", frames, model_cfg)
         benchmark = build_quality_benchmark({"enabled": True}, dataset, model_cfg, protocol["batch_size"], protocol=protocol)
         assert benchmark is not None
         _add_persistence_metrics(test, benchmark)
@@ -217,7 +232,7 @@ def _run(args: argparse.Namespace) -> None:
         write_json(stage / "selection.json", {
             "schema_version": 1,
             "weights": args.weights,
-            "validation_metric": SELECTION_METRIC,
+            "validation_metric": benchmark_primary_metric(val_protocol),
             "selected": selected,
             "candidates": candidates,
             "test_report": "test.json",

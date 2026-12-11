@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from src.benchmark import BENCHMARK_PROTOCOL_VERSION, build_quality_benchmark
+from src.benchmark import BENCHMARK_PROTOCOL_VERSION, benchmark_required_horizon, build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
@@ -34,6 +34,17 @@ def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> N
     elif type(expected) is type(actual) and expected == actual:
         return
     raise ValueError(f"Replay mismatch at {field}. Saved={expected!r}, replayed={actual!r}.")
+
+
+def _require_finite_scores(value, field: str) -> None:
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        raise ValueError(f"Benchmark produced a nonfinite score at {field}.")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _require_finite_scores(item, f"{field}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _require_finite_scores(item, f"{field}[{index}]")
 
 
 def _resolve_guidance(
@@ -77,6 +88,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     parser.add_argument("--guidance-scale", type=float, help="Override the CFG scale for a teacher checkpoint")
     parser.add_argument("--sampling-steps", type=int, help="Override the number of Euler steps per forecast block")
     parser.add_argument("--rollout-horizon", type=int, help="Set the rollout length for a new held-out test protocol")
+    parser.add_argument("--two-block-rollout", action=argparse.BooleanOptionalAction,
+                        help="Score a growing two-block prefix in a new held-out test protocol")
     parser.add_argument("--counterfactual", action=argparse.BooleanOptionalAction, help="Score synthetic action branches with separate ground truth")
     parser.add_argument("--kv-cache", action="store_true", help="Cache clean history during each dense Euler window")
     parser.add_argument("--sequence-parallel", choices=("none", "ring", "ulysses"), help="Override the checkpoint's temporal attention backend")
@@ -111,6 +124,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             parser.error("--rollout-horizon must be nonnegative.")
         if args.split != "test" or args.protocol_from is not None:
             parser.error("--rollout-horizon requires a new test protocol. Use --split test without --protocol-from.")
+    if args.two_block_rollout is not None and (args.split != "test" or args.protocol_from is not None):
+        parser.error("--two-block-rollout requires a new test protocol. Use --split test without --protocol-from.")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("Replay tolerances must be finite and nonnegative.")
 
@@ -152,12 +167,15 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
             benchmark_cfg["guidance_scale"] = saved_protocol.get("guidance_scale", 1.0)
             benchmark_cfg["counterfactual"] = saved_protocol.get("counterfactual", False)
+            benchmark_cfg["two_block_rollout"] = saved_protocol.get("two_block_rollout", False)
             if args.split == "test":
                 benchmark_cfg["num_samples"] = len(saved_protocol["case_ids"])
         elif (student_steps := distilled_sampling_steps(cfg)) is not None:
             benchmark_cfg["sampling_steps"] = student_steps
         if args.rollout_horizon is not None:
             benchmark_cfg["rollout_horizon"] = args.rollout_horizon
+        if args.two_block_rollout is not None:
+            benchmark_cfg["two_block_rollout"] = args.two_block_rollout
         protocol = saved_protocol if args.split == "val" else None
         if args.protocol_from is not None:
             reference = json.loads(args.protocol_from.read_text(encoding="utf-8"))
@@ -192,7 +210,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         options = protocol if protocol is not None else benchmark_cfg
 
         dataset = build_benchmark_dataset(
-            cfg, model_cfg, args.split, options.get("rollout_horizon", 0), options.get("context_frames", 4)
+            cfg, model_cfg, args.split, benchmark_required_horizon(options), options.get("context_frames", 4)
         )
         benchmark = build_quality_benchmark(
             benchmark_cfg, dataset, model_cfg, cfg["train"]["batch_size"],
@@ -234,6 +252,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         report = benchmark_record(
             checkpoint_path, state["step"], benchmark, result, rt, weights=args.weights, split=args.split
         )
+        _require_finite_scores(report["metrics"], "metrics")
+        _require_finite_scores(report["cases"], "cases")
         if args.kv_cache:
             report["runtime"]["kv_cache"] = True
         if result.timing is not None:

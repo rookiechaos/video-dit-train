@@ -58,6 +58,7 @@ benchmark:
   prediction_frames: 4
   sampling_steps: 4
   rollout_horizon: 64
+  two_block_rollout: true
   seed: 2026
 
 distillation:

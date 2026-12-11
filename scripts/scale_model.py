@@ -34,8 +34,9 @@ def main() -> None:
         config["model"].update(hidden_dim=scaled.hidden_dim, depth=scaled.depth, num_heads=scaled.num_heads)
         train_cfg["output_dir"] = str(args.run_dir)
 
-        # Euler warm starts require the exact teacher parameter shapes.
-        disable_warm_start = scaled != base and distilled_sampling_steps(config) is not None
+        # Only active Euler training warm-starts from a shape-matched teacher.
+        training_distillation = {"distillation": config.get("distillation")}
+        disable_warm_start = scaled != base and distilled_sampling_steps(training_distillation) is not None
         if disable_warm_start:
             config["distillation"]["init_from_teacher"] = False
 
