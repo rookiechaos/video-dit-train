@@ -14,6 +14,7 @@ from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
+from src.quantization import QUANTIZATION_MODES
 from src.runtime import cleanup_runtime, launch_tpu, setup_runtime, wrap_model
 
 
@@ -84,6 +85,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--weights", choices=("model", "ema"), default="model")
+    parser.add_argument("--quantization", choices=QUANTIZATION_MODES,
+                        help="Override the checkpoint's fake quantization mode")
     parser.add_argument("--guidance-mode", choices=("conditional", "cfg", "distilled"))
     parser.add_argument("--guidance-scale", type=float, help="Override the CFG scale for a teacher checkpoint")
     parser.add_argument("--sampling-steps", type=int, help="Override the number of Euler steps per forecast block")
@@ -108,6 +111,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
 
     if args.check and (args.split != "val" or args.weights != "model"):
         parser.error("--check requires --split val and --weights model.")
+    if args.check and args.quantization is not None:
+        parser.error("--check uses the saved quantization mode. Omit --quantization.")
     if args.check and (args.guidance_mode is not None or args.guidance_scale is not None):
         parser.error("--check uses the saved guidance settings. Omit guidance overrides.")
     if args.sampling_steps is not None:
@@ -156,11 +161,20 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         if args.data_dir is not None:
             cfg["data"] = {**cfg["data"], "data_dir": args.data_dir}
 
-        model_cfg = DiTConfig.from_mapping(cfg["model"])
+        model_options = cfg["model"]
+        if args.quantization is not None:
+            model_options = {**model_options, "quantization": args.quantization}
+        model_cfg = DiTConfig.from_mapping(model_options)
         benchmark_cfg = {**(cfg.get("benchmark") or {}), "enabled": True}
         saved_protocol = (state.get("benchmark") or {}).get("protocol")
-        if args.check and saved_protocol is None:
-            raise ValueError(f"Checkpoint {checkpoint_path} does not contain a replay protocol.")
+        if args.check:
+            if saved_protocol is None:
+                raise ValueError(f"Checkpoint {checkpoint_path} does not contain a replay protocol.")
+            saved = json.loads(report_path.read_text(encoding="utf-8"))
+            check_replay(
+                saved.get("runtime", {}).get("quantization", "none"), model_cfg.quantization,
+                rtol=args.rtol, atol=args.atol, field="runtime.quantization",
+            )
         if saved_protocol is not None:
             fields = ("context_frames", "prediction_frames", "sampling_steps", "rollout_horizon", "batch_size", "seed")
             benchmark_cfg.update({field: saved_protocol[field] for field in fields if field in saved_protocol})
@@ -250,7 +264,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         if not rt.is_main:
             return
         report = benchmark_record(
-            checkpoint_path, state["step"], benchmark, result, rt, weights=args.weights, split=args.split
+            checkpoint_path, state["step"], benchmark, result, rt, weights=args.weights, split=args.split,
+            quantization=model_cfg.quantization,
         )
         _require_finite_scores(report["metrics"], "metrics")
         _require_finite_scores(report["cases"], "cases")
@@ -259,7 +274,6 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         if result.timing is not None:
             report["timing"] = result.timing
         if args.check:
-            saved = json.loads(report_path.read_text(encoding="utf-8"))
             for field in ("schema_version", "step", "weights", "split", "protocol", "metrics", "cases"):
                 check_replay(saved[field], report[field], rtol=args.rtol, atol=args.atol, field=field)
             print(f"Replay verified against {report_path}.", file=sys.stderr)

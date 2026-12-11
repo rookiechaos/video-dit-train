@@ -4,7 +4,7 @@ Train and evaluate an action-conditioned video Diffusion Transformer in latent s
 
 The evaluation tools forecast held-out latent frames, test action conditioning, and measure drift across rollout windows. A saved benchmark protocol lets you replay a checkpoint or compare different samplers on the same cases and noise.
 
-[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [Single-GPU PushT baseline](#single-gpu-pusht-baseline) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention) · [Cloud TPU](#cloud-tpu-with-pytorchxla)
+[Apple Silicon quickstart](#quickstart-on-apple-silicon) · [Single-GPU PushT baseline](#single-gpu-pusht-baseline) · [PushT and custom data](#prepare-video-latents) · [Model scaling](#scale-the-model) · [Quantization](#quantization-aware-fine-tuning) · [Distillation](#distillation-modes) · [Benchmarks](#optional-latent-forecast-benchmark) · [Measured 8-to-4 comparison](#measured-8-to-4-comparison) · [V100 and distributed training](#nvidia-v100-and-distributed-training) · [Sequence parallelism](#sequence-parallel-temporal-attention) · [Cloud TPU](#cloud-tpu-with-pytorchxla)
 
 ## Quickstart on Apple Silicon
 
@@ -155,6 +155,31 @@ python train.py --config configs/vsa_pusht.yaml \
 ```
 
 The `gather` backend uses standard PyTorch on CPU, MPS, and CUDA. It copies the selected K/V tiles and serves as the numerical reference. On CUDA, `vsa_backend: flex` enables compiled block-sparse FlexAttention for compatible sparse shapes. Use PyTorch 2.13 or newer, an Ampere-or-newer GPU, and a power-of-two tile area of at least 64 patch tokens. The PushT preset uses four 16-token tiles per frame and selects two. Use a larger patch grid to benchmark the compiled backend. Compare complete training steps and hold the checkpoint evaluation protocol fixed when measuring rollout quality. [PushT preset](configs/vsa_pusht.yaml) · [PyTorch FlexAttention](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html)
+
+### Quantization-aware fine-tuning
+
+Set `model.quantization: w8a8` to simulate symmetric INT8 weights per output channel and dynamic INT8 activations per token. Set `w4a16` to simulate symmetric INT4 weights per output channel while keeping activations at the runtime's floating-point precision. The default `none` uses regular linear layers. Quantization covers Q/K/V, attention output projections, and feed-forward linear layers in each DiT block. Embeddings, adaptive norms, the final projection, and the K/V cache use the usual floating-point computation and storage.
+
+The forward pass rounds and dequantizes each targeted tensor, and the backward pass uses a straight-through gradient. Training and evaluation apply the same operation to model and EMA weights. Checkpoints keep floating-point master weights and the existing parameter names. These modes measure simulated quantization quality with floating-point kernels. [PyTorch QAT](https://docs.pytorch.org/ao/stable/workflows/qat.html)
+
+The [PushT QAT preset](configs/qat_pusht.yaml) reuses the baseline latent cache. It runs for 500 steps with a fresh optimizer and writes to `runs/qat_pusht`. Warm-start from the baseline checkpoint to load its model and EMA weights. Resume with the QAT recipe to restore the optimizer as well. Changing the quantization mode on resume starts a new best-checkpoint comparison.
+
+```bash
+source_ckpt=runs/pusht_cuda/ckpt_002000.pt
+qat_dir=runs/qat_pusht
+python train.py --config configs/qat_pusht.yaml --init-from "$source_ckpt"
+qat_ckpt="$qat_dir/ckpt_000500.pt"
+
+python scripts/eval_benchmark.py --checkpoint "$source_ckpt" --split test --weights ema \
+  --quantization none --output "$qat_dir/source_fp_test.json"
+python scripts/eval_benchmark.py --checkpoint "$source_ckpt" --split test --weights ema \
+  --quantization w8a8 --protocol-from "$qat_dir/source_fp_test.json" \
+  --output "$qat_dir/source_w8a8_test.json"
+python scripts/eval_benchmark.py --checkpoint "$qat_ckpt" --split test --weights ema \
+  --protocol-from "$qat_dir/source_fp_test.json" --output "$qat_dir/qat_w8a8_test.json"
+```
+
+On the same backend, compare the first two reports to measure the effect of rounding on identical weights. Compare the last two to measure fine-tuning under the same simulated precision. Use action gap and rollout MSE at h16, h32, and h64. For a training control, fine-tune with `model.quantization: none` using the same seed and schedule, then score its weights with `--quantization w8a8` on the same protocol. The evaluator uses the checkpoint mode by default. `--check` replays that mode, and this mode appears in the report's runtime settings when fake quantization is active.
 
 ### Sampler-aligned noise training
 

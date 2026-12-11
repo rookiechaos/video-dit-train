@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
+from src.quantization import QUANTIZATION_MODES, make_linear
 from src.ring_attention import ring_attention
 from src.runtime import RuntimeContext, sdpa_attention_context
 from src.sequence_parallel import gather_frames
@@ -28,6 +29,7 @@ class DiTConfig:
     vsa_tile_size: int = 4
     vsa_top_k: int | None = None
     vsa_backend: str = "gather"
+    quantization: str = "none"
 
     @classmethod
     def from_mapping(cls, config: dict) -> "DiTConfig":
@@ -50,6 +52,8 @@ class DiTConfig:
         assert self.spatial_size % self.patch_size == 0, "spatial_size must be divisible by patch_size"
         if self.spatial_attention not in ("dense", "vsa"):
             raise ValueError("model.spatial_attention must be 'dense' or 'vsa'.")
+        if self.quantization not in QUANTIZATION_MODES:
+            raise ValueError("model.quantization must be 'none', 'w8a8', or 'w4a16'.")
         if self.spatial_attention == "vsa":
             patch_grid = self.spatial_size // self.patch_size
             tile = self.vsa_tile_size
@@ -149,15 +153,18 @@ def _dense_attention(q, k, v, *, causal: bool, mask: torch.Tensor | None = None)
 
 
 class Attention(nn.Module):
-    def __init__(self, dim: int, num_heads: int, is_causal: bool = False, *, vsa: SpatialVSA | None = None):
+    def __init__(
+        self, dim: int, num_heads: int, is_causal: bool = False, *,
+        vsa: SpatialVSA | None = None, quantization: str = "none",
+    ):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.is_causal = is_causal
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.qkv = make_linear(dim, dim * 3, bias=False, mode=quantization)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
-        self.proj = nn.Linear(dim, dim, bias=False)
+        self.proj = make_linear(dim, dim, bias=False, mode=quantization)
         self.vsa = vsa
 
     def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -200,21 +207,22 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
 
 class CausalVideoDiTBlock(nn.Module):
     def __init__(
-        self, dim: int, num_heads: int, mlp_ratio: float = 4.0, *, spatial_vsa: SpatialVSA | None = None,
+        self, dim: int, num_heads: int, mlp_ratio: float = 4.0, *,
+        spatial_vsa: SpatialVSA | None = None, quantization: str = "none",
     ):
         super().__init__()
         self.norm_s = RMSNorm(dim)
-        self.attn_s = Attention(dim, num_heads, is_causal=False, vsa=spatial_vsa)
+        self.attn_s = Attention(dim, num_heads, vsa=spatial_vsa, quantization=quantization)
 
         self.norm_t = RMSNorm(dim)
-        self.attn_t = Attention(dim, num_heads, is_causal=True)
+        self.attn_t = Attention(dim, num_heads, is_causal=True, quantization=quantization)
 
         self.norm_m = RMSNorm(dim)
         mlp_hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(
-            nn.Linear(dim, mlp_hidden),
+            make_linear(dim, mlp_hidden, mode=quantization),
             nn.GELU(approximate="tanh"),
-            nn.Linear(mlp_hidden, dim),
+            make_linear(mlp_hidden, dim, mode=quantization),
         )
 
         self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(dim, 9 * dim))
@@ -286,7 +294,9 @@ class CausalVideoDiT(nn.Module):
             if cfg.spatial_attention == "vsa":
                 top_k = cfg.vsa_top_k if cfg.vsa_top_k is not None else (patch_grid // cfg.vsa_tile_size) ** 2
                 vsa = SpatialVSA(cfg.hidden_dim, cfg.num_heads, patch_grid, cfg.vsa_tile_size, top_k, cfg.vsa_backend)
-            self.blocks.append(CausalVideoDiTBlock(cfg.hidden_dim, cfg.num_heads, cfg.mlp_ratio, spatial_vsa=vsa))
+            self.blocks.append(CausalVideoDiTBlock(
+                cfg.hidden_dim, cfg.num_heads, cfg.mlp_ratio, spatial_vsa=vsa, quantization=cfg.quantization,
+            ))
 
         self.final_norm = RMSNorm(cfg.hidden_dim)
         self.final_adaLN = nn.Sequential(nn.SiLU(), nn.Linear(cfg.hidden_dim, 2 * cfg.hidden_dim))

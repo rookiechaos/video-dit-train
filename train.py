@@ -241,11 +241,12 @@ def infinite_batches(loader, sampler):
             yield batch
 
 
-def _vsa_budget(config: DiTConfig) -> tuple[str, int, int] | None:
+def _benchmark_model_settings(config: DiTConfig) -> tuple[str, tuple[str, int, int] | None]:
     if config.spatial_attention == "dense":
-        return None
+        return config.quantization, None
     tiles_per_side = config.spatial_size // config.patch_size // config.vsa_tile_size
-    return config.vsa_backend, config.vsa_tile_size, config.vsa_top_k or tiles_per_side**2
+    vsa_budget = (config.vsa_backend, config.vsa_tile_size, config.vsa_top_k or tiles_per_side**2)
+    return config.quantization, vsa_budget
 
 
 def main(argv=None, *, tpu_worker: bool = False):
@@ -339,6 +340,8 @@ def main(argv=None, *, tpu_worker: bool = False):
             print(f"[Sequence parallel] {rt.sequence_parallel} | group={rt.sequence_parallel_size} | data replicas={rt.data_world_size}")
         if m_cfg.spatial_attention == "vsa":
             print(f"[VSA] backend={m_cfg.vsa_backend} | tile={m_cfg.vsa_tile_size} | top_k={m_cfg.vsa_top_k or 'all'}")
+        if m_cfg.quantization != "none":
+            print(f"[QAT] fake quantization={m_cfg.quantization}")
         if distillation is not None:
             guidance = f" | scale={baked_guidance:g}" if baked_guidance is not None else ""
             step_schedule = ""
@@ -532,17 +535,17 @@ def main(argv=None, *, tpu_worker: bool = False):
         previous_best = resumed_benchmark["best"]
         resume_path = Path(args.resume)
         best_path = resume_path.parent / previous_best["checkpoint"]
-        active_budget = _vsa_budget(m_cfg)
-        resume_budget = _vsa_budget(DiTConfig.from_mapping(resume_model_config or {}))
-        same_budget = active_budget == resume_budget
-        if same_budget and active_budget is not None and best_path.resolve() != resume_path.resolve():
+        active_settings = _benchmark_model_settings(m_cfg)
+        resume_settings = _benchmark_model_settings(DiTConfig.from_mapping(resume_model_config or {}))
+        same_settings = active_settings == resume_settings
+        if same_settings and active_settings != ("none", None) and best_path.resolve() != resume_path.resolve():
             try:
-                # Older sparse runs may already have inherited a best checkpoint from another tile budget.
+                # A best checkpoint may come from an earlier stage with different model settings.
                 best_config = torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["config"]["model"]
-                same_budget = _vsa_budget(DiTConfig.from_mapping(best_config)) == active_budget
+                same_settings = _benchmark_model_settings(DiTConfig.from_mapping(best_config)) == active_settings
             except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError):
-                same_budget = False
-        if same_budget and best_path.is_file():
+                same_settings = False
+        if same_settings and best_path.is_file():
             best_benchmark = {**previous_best, "checkpoint": os.path.relpath(best_path, out_dir)}
 
     max_steps = int(t_cfg["max_steps"])
@@ -784,7 +787,9 @@ def main(argv=None, *, tpu_worker: bool = False):
                 if benchmark_result is not None:
                     write_json(
                         checkpoint_path.with_suffix(".benchmark.json"),
-                        benchmark_record(checkpoint_path, step, benchmark, benchmark_result, rt),
+                        benchmark_record(
+                            checkpoint_path, step, benchmark, benchmark_result, rt, quantization=m_cfg.quantization,
+                        ),
                     )
                 if benchmark_protocol is not None:
                     write_json(out_dir / "best_benchmark.json", best_benchmark)

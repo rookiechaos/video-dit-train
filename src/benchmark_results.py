@@ -36,7 +36,9 @@ def benchmark_record(
     *,
     weights: str = "model",
     split: str = "val",
+    quantization: str = "none",
 ) -> dict:
+    """Record fake quantization in runtime metadata, with absence meaning none."""
     return _json_value({
         "schema_version": 1,
         "step": step,
@@ -50,6 +52,7 @@ def benchmark_record(
             "world_size": rt.world_size,
             "sequence_parallel": rt.sequence_parallel,
             "sequence_parallel_size": rt.sequence_parallel_size,
+            **({"quantization": quantization} if quantization != "none" else {}),
         },
         "metrics": result.metrics,
         "cases": result.cases,
