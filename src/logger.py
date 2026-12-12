@@ -7,7 +7,7 @@ from src.runtime import RuntimeContext
 
 
 class MetricLogger:
-    def __init__(self, log_dir: Path, rt: RuntimeContext, *, resume_step: int | None = None):
+    def __init__(self, log_dir: Path, rt: RuntimeContext, *, resume_step: int | None = None, new_run: bool = False):
         self.enabled = rt.is_main
         self.file = None
         if self.enabled:
@@ -30,7 +30,8 @@ class MetricLogger:
                             if step <= resume_step:
                                 new.write(line.rstrip("\r\n") + "\n")
                     retained.replace(path)
-            self.file = path.open("a", encoding="utf-8")
+            # A fresh run owns the log before it can publish any checkpoints.
+            self.file = path.open("x" if new_run else "a", encoding="utf-8")
 
     def log(self, step: int, metrics: dict) -> None:
         if not self.enabled or self.file is None:

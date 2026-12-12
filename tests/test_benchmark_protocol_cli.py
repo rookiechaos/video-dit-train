@@ -110,16 +110,28 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
 
     def make_pusht_cache(self):
         data_dir = self.root / "cache"
+        records = {"train": {"episode_count": 1, "episodes": [{"episode_index": 100}]}}
         for seed, split in enumerate(("val", "test")):
             directory = data_dir / "episodes" / split
             directory.mkdir(parents=True)
             generator = torch.Generator().manual_seed(seed)
-            for index in range(3):
+            entries = []
+            for index, frames in enumerate((22, 22, 22, 3)):
+                episode_id = 10 * seed + index
+                first_frame = 5
+                entries.append({
+                    "episode_index": episode_id, "frames": frames,
+                    "first_frame_index": first_frame, "last_frame_index": first_frame + frames - 1,
+                })
                 torch.save({
-                    "latent": torch.randn(2, 22, 4, 4, generator=generator),
-                    "action": torch.randn(22, 2, generator=generator),
-                }, directory / f"episode_{index:06d}.pt")
-        manifest = {"vae": {"repo_id": "unused/test", "revision": "0" * 40, "scaling_factor": 1.0}}
+                    "episode_index": episode_id,
+                    "latent": torch.randn(2, frames, 4, 4, generator=generator),
+                    "action": torch.randn(frames, 2, generator=generator),
+                    "frame_index": torch.arange(first_frame, first_frame + frames),
+                }, directory / f"episode_{episode_id:06d}.pt")
+            records[split] = {"episode_count": len(entries), "episodes": entries}
+        manifest = {"schema_version": 1, "splits": records,
+                    "vae": {"repo_id": "unused/test", "revision": "0" * 40, "scaling_factor": 1.0}}
         (data_dir / "cache_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         return data_dir
 
@@ -157,6 +169,7 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
                          {key: value for key, value in val.items() if key not in independent})
         self.assertEqual(len(test["case_ids"]), len(val["case_ids"]))
         self.assertTrue(all(case.startswith("episodes/test/") for case in test["case_ids"]))
+        self.assertNotIn("episodes/test/episode_000013.pt", test["case_ids"])
         self.assertTrue(set(test["noise_seeds"]).isdisjoint(val["noise_seeds"]))
         self.assertNotEqual(test["data_identity"], val["data_identity"])
         self.assertEqual(test["rollout_horizon"], 5)
@@ -191,6 +204,57 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
             self.run_pusht(checkpoint=[first, second], data_dir=data_dir, output_dir=self.root / "conflict")
         self.run_pusht(checkpoint=[first, second], data_dir=data_dir, output_dir=self.root / "overridden",
                        weights="ema", selection_metric=metric)
+
+    def test_pusht_rejects_validation_episode_copied_into_test_split(self):
+        data_dir = self.make_pusht_cache()
+        checkpoint = self.save_checkpoint("student.pt", 1, self.options, data_dir=data_dir)
+        output_dir = self.root / "reports"
+        val = data_dir / "episodes" / "val" / "episode_000000.pt"
+        test = data_dir / "episodes" / "test" / "episode_000010.pt"
+
+        duplicate = test.with_name(val.name)
+        duplicate.write_bytes(val.read_bytes())
+        with self.assertRaisesRegex(ValueError, "Held-out test episode files do not match"):
+            self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=output_dir)
+        duplicate.unlink()
+
+        test.write_bytes(val.read_bytes())
+        with self.assertRaisesRegex(ValueError, "episode_index .* differs from the manifest"):
+            self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=output_dir)
+        self.assertFalse(output_dir.exists())
+
+    def test_pusht_rejects_overlapping_manifest_splits(self):
+        data_dir = self.make_pusht_cache()
+        checkpoint = self.save_checkpoint("student.pt", 1, self.options, data_dir=data_dir)
+        path = data_dir / "cache_manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["splits"]["train"]["episodes"][0]["episode_index"] = 10
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "Episode 10 appears more than once"):
+            self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
+
+    def test_pusht_rejects_truncated_episode_and_misplaced_optional_clips(self):
+        data_dir = self.make_pusht_cache()
+        checkpoint = self.save_checkpoint("student.pt", 1, self.options, data_dir=data_dir)
+        path = data_dir / "episodes" / "test" / "episode_000010.pt"
+        original = path.read_bytes()
+        episode = torch.load(path, weights_only=True)
+        episode["frame_index"][0] -= 1
+        torch.save(episode, path)
+        with self.assertRaisesRegex(ValueError, "does not contain the complete frame range"):
+            self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
+
+        path.write_bytes(original)
+        episode_dir = data_dir / "train"
+        episode_dir.mkdir()
+        clip = episode_dir / "clip_000000.pt"
+        clip.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "Cached train clip .* outside its manifest split"):
+            self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
+        episode.update(episode_index=100)
+        torch.save(episode, clip)
+        self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
 
 
 if __name__ == "__main__":

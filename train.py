@@ -15,7 +15,9 @@ from src.benchmark import (
     build_quality_benchmark, resolve_benchmark_selection,
 )
 from src.benchmark_results import benchmark_record, write_json
-from src.checkpoint import archive_resume_tail, read_checkpoint, restore_checkpoint, save_checkpoint
+from src.checkpoint import (
+    archive_resume_tail, read_checkpoint, restore_checkpoint, save_checkpoint, validate_fresh_training_output,
+)
 from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import (
@@ -386,8 +388,12 @@ def main(argv=None, *, tpu_worker: bool = False):
     if args.init_from and distillation is not None:
         parser.error("--init-from supports flow matching or DMD. Use --resume for velocity, CFG or Euler distillation.")
     out_dir = Path(t_cfg["output_dir"])
-    if args.init_from and out_dir.resolve() == Path(args.init_from).resolve().parent:
+    resolved_output = out_dir.resolve()
+    if args.init_from and resolved_output == Path(args.init_from).resolve().parent:
         parser.error("Choose a new output directory when warm-starting weights.")
+    in_place_resume = args.resume is not None and Path(args.resume).resolve().parent == resolved_output
+    if rt.is_main and not in_place_resume:
+        validate_fresh_training_output(resolved_output)
     init_state = read_checkpoint(args.init_from) if args.init_from else None
     if init_state is not None:
         source_cfg = init_state["config"]
@@ -724,13 +730,16 @@ def main(argv=None, *, tpu_worker: bool = False):
                 identity=exact_identity, consumed_batches=consumed_batches,
             )
 
-    if args.resume and rt.is_main:
+    if in_place_resume and rt.is_main:
         archive, best_benchmark = archive_resume_tail(
             out_dir, Path(args.resume), start_step=start_step, max_steps=max_steps, best_benchmark=best_benchmark,
         )
         if archive is not None:
             print(f"[Resume] Archived checkpoints after step {start_step} -> {archive}")
-    logger = MetricLogger(out_dir, rt, resume_step=start_step if args.resume and max_steps > start_step else None)
+    logger = MetricLogger(
+        out_dir, rt, resume_step=start_step if in_place_resume and max_steps > start_step else None,
+        new_run=not in_place_resume,
+    )
 
     training_frames = m_cfg.num_frames
     if dmd is not None:

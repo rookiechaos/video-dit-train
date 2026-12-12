@@ -13,6 +13,23 @@ from src.runtime import RuntimeContext, sync_device
 _CHECKPOINT_ARTIFACT = re.compile(r"ckpt_(\d+)\.(pt|benchmark\.json)")
 
 
+def validate_fresh_training_output(out_dir: Path) -> None:
+    """Keep existing training artifacts out of a fresh run or a fork."""
+    if not out_dir.exists():
+        return
+    if not out_dir.is_dir():
+        raise ValueError(f"train.output_dir must be a directory: {out_dir}.")
+    for path in out_dir.iterdir():
+        if (
+            path.name in {"metrics.jsonl", "best_benchmark.json", "archived_checkpoints"}
+            or _CHECKPOINT_ARTIFACT.fullmatch(path.name)
+        ):
+            raise ValueError(
+                f"Training artifact {path} already exists. Choose a fresh train.output_dir "
+                "or resume a checkpoint in that directory."
+            )
+
+
 def archive_resume_tail(
     out_dir: Path,
     resume_path: str | Path | None,

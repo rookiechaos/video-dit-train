@@ -35,6 +35,86 @@ from src.sampling import forecast_latents, rollout_latents
 VIDEO_PANELS = ("reference", "forecast", "last_frame")
 
 
+def _load_cache_item(path: Path) -> dict:
+    try:
+        item = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except RuntimeError as exc:
+        if not str(exc).startswith("mmap can only be used with files saved with"):
+            raise
+        item = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(item, dict):
+        raise ValueError(f"Cached sample {path} must contain episode metadata.")
+    return item
+
+
+def _validate_complete_episode(path: Path, episode: dict) -> None:
+    item = _load_cache_item(path)
+    episode_id = item.get("episode_index")
+    if type(episode_id) is not int or episode_id != episode["episode_index"]:
+        raise ValueError(f"Held-out episode {path} has an episode_index that differs from the manifest.")
+    latent, actions, indices = item.get("latent"), item.get("action"), item.get("frame_index")
+    frames = episode["frames"]
+    first = episode["first_frame_index"]
+    last = episode["last_frame_index"]
+    if (
+        not isinstance(latent, torch.Tensor) or latent.ndim != 4 or latent.shape[1] != frames
+        or not isinstance(actions, torch.Tensor) or actions.ndim != 2 or actions.shape[0] != frames
+        or not isinstance(indices, torch.Tensor) or indices.shape != (frames,) or indices.dtype != torch.long
+        or indices[0].item() != first or indices[-1].item() != last
+        or not torch.all(indices[1:] - indices[:-1] == 1)
+    ):
+        raise ValueError(f"Held-out episode {path} does not contain the complete frame range in the manifest.")
+
+
+def _validate_cache_splits(data_dir: Path, manifest: dict) -> None:
+    if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+        raise ValueError("Unsupported cache manifest version.")
+    splits = manifest.get("splits")
+    if not isinstance(splits, dict):
+        raise ValueError("The cache manifest must record train, val, and test episode membership.")
+    episodes = {}
+    seen = set()
+    for split in ("train", "val", "test"):
+        record = splits.get(split)
+        if not isinstance(record, dict):
+            raise ValueError(f"The cache manifest must record the {split} split.")
+        entries = record.get("episodes")
+        count = record.get("episode_count")
+        if not isinstance(entries, list) or not entries or type(count) is not int or count != len(entries):
+            raise ValueError(f"Invalid episode membership count in the manifest's {split} split.")
+        episodes[split] = {}
+        for episode in entries:
+            episode_id = episode.get("episode_index") if isinstance(episode, dict) else None
+            if type(episode_id) is not int or episode_id < 0:
+                raise ValueError(f"Invalid episode_index in the manifest's {split} split.")
+            if episode_id in seen:
+                raise ValueError(f"Episode {episode_id} appears more than once across the cache manifest splits.")
+            seen.add(episode_id)
+            episodes[split][episode_id] = episode
+
+    for split in ("val", "test"):
+        directory = data_dir / "episodes" / split
+        names = {path.name for path in directory.glob("episode_*.pt") if path.is_file()}
+        expected = {f"episode_{episode_id:06d}.pt": episode for episode_id, episode in episodes[split].items()}
+        if names != expected.keys():
+            raise ValueError(f"Held-out {split} episode files do not match the cache manifest.")
+        for name, episode in sorted(expected.items()):
+            frames, first, last = (episode.get(key) for key in ("frames", "first_frame_index", "last_frame_index"))
+            if (any(type(value) is not int for value in (frames, first, last))
+                    or frames < 1 or last != first + frames - 1):
+                raise ValueError(f"Invalid frame range for {split} episode {name} in the cache manifest.")
+            _validate_complete_episode(directory / name, episode)
+
+    # An evaluation-only cache may omit sliding clips. Check their provenance when present.
+    for split in episodes:
+        for path in sorted((data_dir / split).glob("clip_*.pt")):
+            if not path.is_file():
+                continue
+            episode_id = _load_cache_item(path).get("episode_index")
+            if type(episode_id) is not int or episode_id not in episodes[split]:
+                raise ValueError(f"Cached {split} clip {path} belongs to an episode outside its manifest split.")
+
+
 def _run_benchmark(
     checkpoint: Path,
     data_dir: Path,
@@ -178,7 +258,10 @@ def _run(args: argparse.Namespace) -> None:
     data_dir = args.data_dir.resolve()
     manifest_bytes = (data_dir / "cache_manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
-    vae_cfg = manifest["vae"]
+    _validate_cache_splits(data_dir, manifest)
+    vae_cfg = manifest.get("vae")
+    if not isinstance(vae_cfg, dict):
+        raise ValueError("The cache manifest must record its VAE.")
     revision = vae_cfg.get("revision")
     scale = vae_cfg.get("scaling_factor")
     if not vae_cfg.get("repo_id") or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):

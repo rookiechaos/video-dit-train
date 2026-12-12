@@ -183,14 +183,28 @@ def _git(*args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def _checkpoint_run_dir(checkpoint: Path) -> Path:
+    """Find the original run for a checkpoint inside a completed rollback archive."""
+    parent = checkpoint.parent
+    archive_root = parent.parent
+    if archive_root.name == "archived_checkpoints":
+        archive = re.fullmatch(r"after_([0-9]{6,})_[0-9a-f]{32}", parent.name)
+        step = re.fullmatch(r"ckpt_([0-9]+)\.pt", checkpoint.name)
+        if archive and step and int(step[1]) > int(archive[1]):
+            return archive_root.parent
+    return parent
+
+
 def _train(cfg: dict, config_path: Path, cache_info: dict, resume: Path | None) -> None:
     output = (ROOT / cfg["train"]["output_dir"]).resolve()
+    same_run = False
     if resume is not None:
         resume = (ROOT / resume).resolve(strict=True)
-        previous = json.loads((resume.parent / "run_manifest.json").read_text(encoding="utf-8"))
+        source_run = _checkpoint_run_dir(resume)
+        previous = json.loads((source_run / "run_manifest.json").read_text(encoding="utf-8"))
         if previous["cache"]["cache_sha256"] != cache_info["cache_sha256"]:
             raise ValueError("The resume checkpoint belongs to a different PushT cache.")
-    same_run = resume is not None and output == resume.parent
+        same_run = output == source_run == resume.parent
     if not same_run and output.exists():
         if not output.is_dir() or any(path.name != "run_manifest.json" for path in output.iterdir()):
             raise ValueError("Choose a fresh train.output_dir for a new baseline run.")

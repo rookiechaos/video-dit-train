@@ -74,6 +74,38 @@ class TrainingResumeTest(TestCase):
             current_best = json.loads((output / "best_benchmark.json").read_text(encoding="utf-8"))
             self.assertLessEqual(current_best["step"], 2)
 
+    def test_new_and_forked_training_leave_existing_run_artifacts_intact(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "run"
+            output.mkdir()
+            config = _tiny_config(output)
+            recipe = output / "config.yaml"
+            manifest = output / "run_manifest.json"
+            manifest.write_text('{"schema_version": 1}\n', encoding="utf-8")
+            recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+            arguments = ["--config", str(recipe)]
+            with patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
+                main(arguments)
+                original = {path.name: path.read_bytes() for path in output.iterdir()}
+                fork_source = root / "fork_source.pt"
+                fork_source.write_bytes(original["ckpt_000001.pt"])
+                for extra in ([], ["--init-from", str(fork_source)], ["--resume", str(fork_source)]):
+                    with self.subTest(extra=extra):
+                        with self.assertRaisesRegex(ValueError, "Choose a fresh train.output_dir"):
+                            main(arguments + extra)
+                        self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, original)
+
+    def test_new_log_writer_cannot_append_to_another_run(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            writer = MetricLogger(output, _cpu_runtime(), new_run=True)
+            try:
+                with self.assertRaises(FileExistsError):
+                    MetricLogger(output, _cpu_runtime(), new_run=True)
+            finally:
+                writer.close()
+
     def test_counterfactual_forward_tokens_are_separate_from_data_throughput(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

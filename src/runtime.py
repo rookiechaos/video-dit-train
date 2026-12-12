@@ -124,6 +124,22 @@ def _setup_tpu_runtime(seed: int) -> RuntimeContext:
     )
 
 
+def _validate_mps_bfloat16(device: torch.device) -> None:
+    """Check that MPS autocast actually runs a matrix multiply in bfloat16."""
+    try:
+        with torch.no_grad(), torch.amp.autocast(device_type="mps", dtype=torch.bfloat16):
+            probe = torch.ones((1, 1), dtype=torch.float32, device=device)
+            result = probe @ probe
+        if result.dtype != torch.bfloat16:
+            raise RuntimeError(f"MPS autocast returned {result.dtype} instead of torch.bfloat16.")
+        torch.mps.synchronize()
+    except (RuntimeError, TypeError) as exc:
+        raise RuntimeError(
+            "MPS requires working bfloat16 autocast. Use a compatible build of PyTorch 2.6 or newer "
+            "on macOS 14 or newer."
+        ) from exc
+
+
 def setup_runtime(
     prefer_fp16: bool = False,
     dist_strategy: str = "ddp",
@@ -209,6 +225,8 @@ def setup_runtime(
             scaler = torch.amp.GradScaler("cuda", enabled=True)
     else:
         dtype = torch.bfloat16 if device_type in ("cuda", "mps") else torch.float32
+        if device_type == "mps":
+            _validate_mps_bfloat16(device)
         scaler = NoOpScaler()
 
     # Each sequence group processes shards of the same examples and noise.

@@ -8,7 +8,7 @@ The evaluation tools forecast held-out latent frames, test action conditioning, 
 
 ## Quickstart on Apple Silicon
 
-Use Python 3.11 or 3.12 and a PyTorch build with MPS bfloat16 support. Run the commands from the repository root after cloning. [PyTorch installation guide](https://pytorch.org/get-started/locally/)
+Use Python 3.11 or 3.12, macOS 14 or newer, and a compatible PyTorch 2.6 or newer build. The runtime verifies MPS bfloat16 autocast with a device operation at startup. Run the commands from the repository root after cloning. [PyTorch installation guide](https://pytorch.org/get-started/locally/)
 
 ```bash
 git clone https://github.com/rookiechaos/video-dit-train.git
@@ -17,7 +17,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 
-python -c "import torch; print('MPS available:', torch.backends.mps.is_available())"
+python -c "from src.runtime import setup_runtime; runtime = setup_runtime(); print(runtime.device, runtime.dtype)"
 python train.py --config configs/mps_local.yaml
 ```
 
@@ -56,7 +56,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/eval_pusht.py \
   --data-dir data/pusht_baseline --output-dir runs/pusht_cuda_eval
 ```
 
-The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The held-out test uses the validation sampler settings, draws its own test cases and noise, and accepts an explicit sliding rollout horizon override. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. Set the same benchmark selection policy in training and offline evaluation when comparing experiments. [PushT evaluator](scripts/eval_pusht.py)
+The evaluator checks that the train, validation, and test episode IDs in the manifest are disjoint and that the held-out episode files match their declared split and frame ranges. The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The held-out test uses the validation sampler settings, draws its own test cases and noise, and accepts an explicit sliding rollout horizon override. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. Set the same benchmark selection policy in training and offline evaluation when comparing experiments. [PushT evaluator](scripts/eval_pusht.py)
 
 ## Prepare video latents
 
@@ -612,7 +612,7 @@ Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
 
-Resuming from an earlier checkpoint in the same output directory truncates metric records after the restored step. Later checkpoints and their reports move into `archived_checkpoints/` so the top-level `ckpt_*.pt` glob selects the active branch. The archived checkpoints remain available by explicit path.
+Use a fresh output directory for a new run, a warm start, or a resume from another directory. The trainer checks for existing checkpoints, reports, logs, and rollback archives. Resuming from an earlier checkpoint in its own output directory truncates metric records after the restored step. Later checkpoints and their reports move into `archived_checkpoints/` so the top-level `ckpt_*.pt` glob selects the active branch. To resume from an archived PushT checkpoint, pass its explicit path and choose a fresh output directory. The launcher verifies the original run's cache fingerprint.
 
 ```bash
 python train.py --config configs/mps_local.yaml \
