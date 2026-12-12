@@ -62,6 +62,8 @@ The baseline checker requires each episode's sliding windows to cover the config
 
 Keep the original `run_manifest.json` alongside legacy baseline checkpoints. If training evidence is unavailable, `--allow-unverified-splits` permits exploratory scoring. Inspect `training_split_verified` in each report and `all_training_splits_verified` in `selection.json` before comparing runs. A conflicting manifest or known overlap always stops evaluation.
 
+The launcher, direct training, and PushT evaluator share the same split and window checks. They use the original preprocessing window length, even when a smaller model crops each clip. An evaluation-only copy may omit the sliding clips if it contains the full validation and test episodes.
+
 ## Prepare video latents
 
 ### Encode PushT
@@ -306,6 +308,8 @@ Set `distillation.teacher_checkpoint` to a repository checkpoint to enable disti
 In velocity, CFG, and Euler modes, `distillation.weight` blends the teacher target with the original flow-matching objective. `0.0` skips the teacher, and `1.0` uses the teacher target alone. The default weight is `0.5` for velocity mode and `1.0` for CFG and Euler modes. In DMD, a positive `weight` scales only the student objective.
 
 The trainer derives `post_training` from the weights loaded by `--init-from` or `--resume`. A fresh training YAML that sets this reserved field is rejected. The scaling script strips it when writing a new recipe. For self-rollout or DMD, supply a checkpoint that actually carries the four-step sampler.
+
+When a legacy checkpoint contains conflicting sampler settings, active CFG or Euler distillation takes precedence over inherited metadata. Both load paths use this rule. Fresh CFG evaluations at a scale other than one require a checkpoint trained with action dropout. Use `--check` to reproduce a historical report with its original settings.
 
 ### Distill velocity into a smaller model
 
@@ -567,7 +571,7 @@ For a local correctness check, apply the same settings to a copy of the syntheti
 
 Benchmark reports record the backend and group size. Launch `scripts/eval_benchmark.py --check` with the saved backend and the same process count for numerical replay. For a single-device evaluation, pass `--sequence-parallel none` to use dense SDPA with the same model weights. Use `--sequence-parallel` and `--sequence-parallel-size` to compare backends on a shared benchmark protocol.
 
-When launched with multiple workers, the evaluator uses DDP for a checkpoint trained with `dist_strategy: none`. This lets you compare Ring and Ulysses without changing the saved training configuration.
+When launched with multiple workers, the evaluator uses DDP for a checkpoint trained with `dist_strategy: none`. On a CPU host it can also replay full FSDP checkpoints with DDP and Gloo. This lets you compare Ring and Ulysses without changing the saved training configuration. FSDP training still requires CUDA.
 
 #### Triton Q/K/V packing for Ulysses
 
@@ -678,11 +682,32 @@ Harbor writes job and trial `result.json` files, verifier output, and agent logs
 
 To add an engineering task, put `instruction.md`, `task.toml`, `environment/`, `tests/test.sh`, and `solution/solve.sh` in its own directory under `agent_bench/tasks/`. Put the starter workspace in the image build context and keep the verifier and reference solution in their separate Harbor directories. Use a single-task `--path` to validate the reference and untouched starter before running an agent. [Bundled task](agent_bench/tasks/atomic-benchmark-report)
 
+## Tests and continuous integration
+
+[GitHub Actions](https://github.com/rookiechaos/video-dit-train/actions/workflows/ci.yml) runs the CPU test suite for pushes to `main`, pull requests, and manual runs. Each job checks Python sources and the Slurm script, verifies Gloo and loopback access, then runs the suite on Python 3.11 or 3.12. The tests use synthetic data and temporary caches. No PushT download or pretrained checkpoint is required.
+
+Run the same checks from the repository root in a Linux environment with a CPU build of PyTorch.
+
+```bash
+python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements.txt ruff==0.15.18
+python -m pip check
+ruff check --select F,E9 train.py src scripts tests
+python -m compileall -q train.py src scripts tests
+bash -n scripts/slurm_v100.sh
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 GLOO_SOCKET_IFNAME=lo python -m unittest discover -s tests -v
+```
+
+On macOS use `lo0` for loopback and install PyTorch as described in the quickstart. The distributed tests use two local workers to compare AdamW and EMA across checkpoint conversions and to replay dense, Ring, and Ulysses forecasts. Other tests cover PushT recovery after moving a cache, CFG eligibility, sparse causal forecasts, and exact resume with compression schedules. CUDA, Triton, and TPU performance still need device-specific checks.
+
 ## Repository layout
 
 | Path | Role |
 | --- | --- |
-| `train.py` | Training loop, objectives, validation, and checkpoint selection |
+| `train.py` | CLI, runtime lifecycle, gradient accumulation and student updates |
+| `src/training_setup.py`, `src/training_loss.py` | Model and EMA initialization, learning rate schedule, training losses and validation |
+| `src/training_benchmark.py`, `src/pusht_provenance.py` | Training protocols, best checkpoint selection, split and cache checks |
+| `src/dmd_training.py`, `src/dmd.py` | DMD score optimization, rollout supervision and score checkpoint state |
 | `configs/` | Local MPS, CUDA, and TPU presets |
 | `src/model.py` | Causal DiT, time embedding, and action conditioning |
 | `src/ring_attention.py`, `src/ulysses_attention.py`, `src/sequence_parallel.py` | Causal sequence-parallel attention and output gathering |
