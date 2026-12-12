@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 import yaml
 
+from src.benchmark_results import write_json
 from src.checkpoint import (
     archive_resume_tail, preserve_best_checkpoint, read_checkpoint, record_training_run, restore_checkpoint,
     save_checkpoint, training_run_id, validate_fresh_training_output,
@@ -15,17 +16,17 @@ from src.checkpoint import (
 from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_dataloader
 from src.distillation import (
-    distilled_guidance_scale, distilled_sampling_steps, inherited_sampler, load_velocity_distillation,
+    checkpoint_action_dropout, distilled_guidance_scale, distilled_sampling_steps, inherited_sampler, load_velocity_distillation,
     on_policy_euler_probability, validate_distillation_resume,
 )
 from src.dmd import build_dmd
 from src.dmd_training import DMDTraining
-from src.guidance import validate_guidance_scale
+from src.guidance import validate_guidance_branches, validate_guidance_scale
 from src.history_training import build_generated_history, build_student_rollout, generated_history_enabled
 from src.logger import MetricLogger, format_training_progress
 from src.model import DiTConfig
 from src.noise import EULER_STEP_SAMPLERS, build_sampler_aligned_noise
-from src.pusht_provenance import training_cache_provenance
+from src.pusht_provenance import capture_checkpoint_sources, training_cache_provenance
 from src.runtime import (
     RuntimeContext,
     all_reduce_sum,
@@ -45,6 +46,8 @@ from src.training_resume import (
     capture_exact_training, exact_schedule_steps, exact_training_identity, restore_exact_training,
 )
 from src.training_setup import build_warmup_cosine_scheduler, initialize_models
+from src.xla_optimizer import XlaAdamW, XlaLRSchedule
+from src.xla_profile import XLAProfile
 
 
 def infinite_batches(loader, sampler, *, consumed_batches: int = 0):
@@ -63,7 +66,17 @@ def main(argv=None, *, tpu_worker: bool = False):
     checkpoint_input = parser.add_mutually_exclusive_group()
     checkpoint_input.add_argument("--resume", type=str, help="Restore a training run including optimizer state")
     checkpoint_input.add_argument("--init-from", type=str, help="Warm-start model and EMA weights with a new optimizer")
+    parser.add_argument("--microbatch", choices=("4x2", "8x1"))
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--gradient-check", choices=("host", "device"))
+    parser.add_argument("--profile-warmup-steps", type=int)
+    parser.add_argument("--profile-steps", type=int)
     args = parser.parse_args(argv)
+    # Resolve aliases once so legacy manifests and loaded weights share the same parent.
+    if args.init_from:
+        args.init_from = str(Path(args.init_from).resolve())
+    if args.resume:
+        args.resume = str(Path(args.resume).resolve())
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -80,11 +93,33 @@ def main(argv=None, *, tpu_worker: bool = False):
     device = t_cfg.get("device", "auto")
     if device not in ("auto", "xla"):
         parser.error("train.device must be 'auto' or 'xla'.")
+    gradient_check = args.gradient_check or t_cfg.get("xla_gradient_check", "host")
+    if gradient_check not in ("host", "device"):
+        parser.error("train.xla_gradient_check must be 'host' or 'device'.")
+    if device != "xla" and (any(value is not None for value in (
+        args.microbatch, args.gradient_check, args.profile_warmup_steps, args.profile_steps,
+    )) or gradient_check == "device"):
+        parser.error("Microbatch presets, gradient-check options, and XLA profiling require a TPU config.")
+    if args.profile_warmup_steps is not None and (args.profile_steps is None or args.profile_warmup_steps < 0):
+        parser.error("--profile-warmup-steps must be non-negative and requires --profile-steps.")
+    if args.profile_steps is not None and args.profile_steps < 1:
+        parser.error("--profile-steps must be positive.")
     if device == "xla":
         if not tpu_worker:
             parser.error("Start TPU training with scripts/train_tpu.py.")
         if generated_history_enabled(t_cfg):
             parser.error("TPU training does not support EMA generated history.")
+        t_cfg["xla_gradient_check"] = gradient_check
+    if args.microbatch is not None:
+        t_cfg.setdefault("val_batch_size", t_cfg["batch_size"])
+        t_cfg["batch_size"], t_cfg["grad_accum"] = map(int, args.microbatch.split("x"))
+        # Use the same per-update clip stream as the TPU timing matrix.
+        cfg["data"].setdefault("loader_seed", seed)
+        cfg["data"]["epoch_clip_multiple"] = t_cfg["batch_size"] * t_cfg["grad_accum"]
+        output_dir = Path(t_cfg["output_dir"])
+        t_cfg["output_dir"] = str(output_dir.with_name(f"{output_dir.name}_{args.microbatch}"))
+    if args.output_dir is not None:
+        t_cfg["output_dir"] = str(args.output_dir)
     rt = setup_runtime(
         prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
         dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
@@ -107,6 +142,7 @@ def _train(
     seed = int(t_cfg.get("seed", 42))
     use_generated_history = generated_history_enabled(t_cfg)
     exact_resume = t_cfg.get("resume_mode") == "exact"
+    gradient_check = t_cfg.get("xla_gradient_check", "host")
     use_xla = rt.device_type == "xla"
     if exact_resume and (rt.is_dist or rt.world_size != 1 or rt.device_type not in ("cpu", "cuda", "mps")):
         parser.error("Exact resume currently requires single-device CPU, CUDA or MPS training.")
@@ -152,8 +188,11 @@ def _train(
     if rt.is_main and not in_place_resume:
         validate_fresh_training_output(resolved_output)
     init_state = read_checkpoint(args.init_from) if args.init_from else None
+    parent_sources = None
     if init_state is not None:
         validate_distillation_resume(init_state, None)
+        if rt.is_main:
+            parent_sources = capture_checkpoint_sources(args.init_from, init_state)
         if (inherited := inherited_sampler(init_state["config"])) is not None:
             cfg["post_training"] = inherited
     student_sampling_steps = distillation.student_sampling_steps if distillation is not None else None
@@ -178,6 +217,7 @@ def _train(
         distillation=distillation,
     )
     if init_state is not None:
+        ema.initial_dropout = checkpoint_action_dropout(init_state, "ema" if init_state.get("ema") else "model")
         del init_state
         if rt.is_main:
             print(f"[Warm start] Loaded model and EMA weights from {args.init_from}")
@@ -185,7 +225,8 @@ def _train(
     if use_xla and (not math.isfinite(learning_rate) or learning_rate <= 0):
         raise ValueError("TPU training requires a finite, positive train.lr.")
     optimizer_options = {"capturable": True, "foreach": False} if use_xla else {}
-    optimizer = torch.optim.AdamW(
+    optimizer_cls = XlaAdamW if gradient_check == "device" else torch.optim.AdamW
+    optimizer = optimizer_cls(
         model.parameters(),
         lr=learning_rate,
         betas=(0.9, 0.95),
@@ -212,9 +253,13 @@ def _train(
     saved_config = None
     if checkpoint is not None:
         validate_distillation_resume(checkpoint, distillation)
+        if rt.is_main:
+            parent_sources = capture_checkpoint_sources(args.resume, checkpoint)
         start_step = restore_checkpoint(
             checkpoint, model, ema, optimizer, scheduler, rt, inherit_ema_interval="ema_update_every" not in t_cfg,
         )
+        if checkpoint.get("ema"):
+            ema.initial_dropout = checkpoint_action_dropout(checkpoint, "ema")
         resumed_benchmark = checkpoint.get("benchmark") or {}
         resumed_dmd = checkpoint.get("dmd")
         saved_config = checkpoint.get("config", {})
@@ -226,6 +271,9 @@ def _train(
         del checkpoint
         if rt.is_main:
             print(f"[Resume] Restored model, EMA & optimizer at step {start_step}")
+
+    if max_steps <= start_step:
+        raise ValueError(f"train.max_steps must exceed the starting step ({start_step}).")
 
     inference_steps = student_sampling_steps
     if distillation is None:
@@ -248,10 +296,13 @@ def _train(
     elif resumed_dmd is not None:
         raise ValueError("Resume a DMD checkpoint with its DMD config, or use --init-from to start a new run.")
 
+    effective_dropout = 0.0 if dmd is not None else m_cfg.action_dropout
+    if distillation is not None:
+        effective_dropout = distillation.effective_action_dropout
     evaluation = build_training_benchmark(
-        cfg, m_cfg, train_loader.batch_size, rt, ema, replay=resumed_benchmark.get("protocol"),
+        cfg, m_cfg, val_loader.batch_size, rt, ema, replay=resumed_benchmark.get("protocol"),
         three_block_training=three_block_training, use_dmd=use_dmd,
-        inference_steps=inference_steps, baked_guidance=baked_guidance,
+        inference_steps=inference_steps, baked_guidance=baked_guidance, effective_dropout=effective_dropout,
     )
     benchmark = evaluation.benchmark if evaluation is not None else None
     sampler_options = benchmark.protocol if benchmark is not None else cfg.get("benchmark")
@@ -318,8 +369,19 @@ def _train(
             f"frames={generated_history.generated_frames} | sampling_steps={generated_history.sampling_steps}"
         )
 
-    if exact_resume and max_steps < 1:
-        raise ValueError("Exact resume requires train.max_steps of at least 1.")
+    device_schedule = None
+    if gradient_check == "device":
+        device_schedule = XlaLRSchedule(scheduler, max_steps - start_step, rt.device)
+    profile = None
+    profile_warmup = args.profile_warmup_steps if args.profile_warmup_steps is not None else 10
+    if args.profile_steps is not None:
+        if profile_warmup + args.profile_steps > max_steps - start_step:
+            parser.error("The profiling warmup and measurement must fit in the remaining training steps.")
+
+        def count_updates() -> int:
+            return int(device_schedule.updates.item()) if device_schedule is not None else scheduler.last_epoch
+
+        profile = XLAProfile(profile_warmup, args.profile_steps, rt, count_updates)
     consumed_batches = start_step * grad_accum if exact_resume else 0
     batch_iter = infinite_batches(
         device_batches(train_loader, rt, batches_per_execution=grad_accum), train_sampler,
@@ -337,19 +399,15 @@ def _train(
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
     teacher = dmd if dmd is not None else distillation
-    teacher_path = teacher.checkpoint if teacher is not None else None
-    effective_dropout = 0.0 if dmd is not None else m_cfg.action_dropout
-    if distillation is not None:
-        effective_dropout = distillation.effective_action_dropout
     cache_provenance = None
     if rt.is_main:
         cache_provenance = training_cache_provenance(
-            train_loader.dataset, parents=(args.resume, args.init_from, teacher_path),
+            train_loader.dataset, parents=(parent_sources, teacher.sources if teacher is not None else None),
             benchmark_enabled=evaluation is not None,
         )
     if exact_resume:
         exact_identity = exact_training_identity(
-            rt, (train_loader.dataset, val_loader.dataset), teacher_path,
+            rt, (train_loader.dataset, val_loader.dataset), teacher.teacher_sha256 if teacher is not None else None,
         )
         exact_generators = {
             name: rollout.generator for name, rollout in (("ema_history", generated_history), ("student_history", self_rollout))
@@ -361,7 +419,7 @@ def _train(
                 identity=exact_identity, consumed_batches=consumed_batches,
             )
 
-    if rt.is_main and max_steps > start_step and args.resume:
+    if rt.is_main and args.resume:
         best = None
         if evaluation is not None:
             evaluation.restore_best(
@@ -378,7 +436,7 @@ def _train(
         if evaluation is not None:
             evaluation.best = best
     logger = MetricLogger(
-        out_dir, rt, resume_step=start_step if in_place_resume and max_steps > start_step else None,
+        out_dir, rt, resume_step=start_step if in_place_resume else None,
         new_run=not in_place_resume,
     )
     resources.callback(logger.close)
@@ -421,6 +479,9 @@ def _train(
                 active_compression = stage
         run_validation = step % val_every == 0 or step == max_steps
         run_benchmark = benchmark is not None and (step % benchmark.every == 0 or step == max_steps)
+        save_step = run_benchmark or step % save_every == 0 or step == max_steps
+        if profile is not None:
+            profile.begin_step()
         log_train_step = step % log_every == 0 or step == start_step + 1
         measure_step = not use_xla or log_train_step
         if measure_step:
@@ -483,6 +544,9 @@ def _train(
                     frame_mask = prepared_noise[1]
                     aligned_clips += (~frame_mask[:, 0]).sum()
                 if generated_history is not None:
+                    if (dropout := ema.inherited_dropout()) is not None and generated_history.probability_at(step) > 0:
+                        scale = generated_history.guidance_scale
+                        validate_guidance_branches(dropout, 1.0 if scale is None else scale, "Inherited EMA history")
                     generated_context = generated_history.generate(x0, actions, prepared_noise[1], step=step)
                     if generated_context is not None:
                         generated_clips += generated_context.indices.numel()
@@ -537,18 +601,24 @@ def _train(
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-        # Materialize the reduced, clipped gradients together with the norm on XLA.
-        dispatch_xla_step(rt)
-        gnorm_val = float(grad_norm)
-        finite_grad = math.isfinite(gnorm_val)
-        scale_before = rt.scaler.get_scale()
-        if finite_grad:
-            optimizer_step(optimizer, rt)
-        rt.scaler.update()
+        if device_schedule is not None:
+            finite = torch.isfinite(grad_norm)
+            optimizer.step_if_finite(finite, device_schedule.rate())
+            device_schedule.advance(finite)
+            ema.update(model, step, rt, finite=finite, global_batch_clips=global_batch_clips)
+        else:
+            # Materialize the reduced, clipped gradients together with the norm on XLA.
+            dispatch_xla_step(rt)
+            gnorm_val = profile.float_grad_norm(grad_norm) if profile is not None else float(grad_norm)
+            finite_grad = math.isfinite(gnorm_val)
+            scale_before = rt.scaler.get_scale()
+            if finite_grad:
+                optimizer_step(optimizer, rt)
+            rt.scaler.update()
 
-        if finite_grad and rt.scaler.get_scale() >= scale_before:
-            scheduler.step()
-            ema.update(model, step, rt, global_batch_clips=global_batch_clips)
+            if finite_grad and rt.scaler.get_scale() >= scale_before:
+                scheduler.step()
+                ema.update(model, step, rt, global_batch_clips=global_batch_clips)
 
         if measure_step:
             sync_device(rt)
@@ -558,6 +628,10 @@ def _train(
 
         metrics = {}
         if log_train_step:
+            if device_schedule is not None:
+                gnorm_val = float(grad_norm)
+                finite_grad = math.isfinite(gnorm_val)
+                device_schedule.sync_host()
             elapsed = max(dt, 1e-6)
             data_tok_s = round(global_batch_tokens / elapsed, 1)
             num_paired = sum(paired_micros) if paired_micros is not None else 0
@@ -609,12 +683,30 @@ def _train(
             if dmd is not None:
                 metrics.update(dmd_metrics)
 
+        if profile is not None:
+            profile.end_step(synchronize=run_validation or save_step)
+            profile_result = profile.report(tokens_per_update=global_batch_tokens)
+            if profile_result is not None:
+                if rt.is_main:
+                    profile_result.update({
+                        "step_first": step - args.profile_steps + 1,
+                        "step_last": step,
+                        "gradient_check": gradient_check,
+                        "batch_size": train_loader.batch_size,
+                        "grad_accum": grad_accum,
+                        "effective_batch_size": local_batch_clips * rt.data_world_size,
+                    })
+                    write_json(out_dir / "xla_profile.json", profile_result)
+                    print(f"[XLA Profile] Saved {out_dir / 'xla_profile.json'}")
+                profile = None
+
         benchmark_result = None
         if run_validation or run_benchmark:
             with compression.benchmark(step, raw_model, ema.ema_model):
                 if run_validation:
                     val_loss, val_ema_loss = evaluate_val_loss(
-                        model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches
+                        model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches,
+                        unconditional=effective_dropout == 1.0,
                     )
                     metrics["val_loss"] = round(val_loss, 6)
                     if val_ema_loss is not None:
@@ -628,7 +720,9 @@ def _train(
             if rt.is_main:
                 print(format_training_progress(step, max_steps, metrics))
 
-        if benchmark_result is not None or step % save_every == 0 or step == max_steps:
+        if save_step:
+            if device_schedule is not None and not log_train_step:
+                device_schedule.sync_host()
             checkpoint_path = out_dir / f"ckpt_{step:06d}.pt"
             if distillation is not None and checkpoint_path.resolve() == distillation.checkpoint:
                 raise ValueError("Student checkpoint would overwrite the teacher. Choose a different train.output_dir.")

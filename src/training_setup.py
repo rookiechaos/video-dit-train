@@ -5,7 +5,7 @@ import math
 import torch
 
 from src.distillation import VelocityDistillation
-from src.ema import EMAModel
+from src.ema import EMAModel, ema_history
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.runtime import RuntimeContext, model_initialization_rng, wrap_model
 
@@ -78,6 +78,13 @@ def initialize_models(
     )
     if init_state is not None and ema.ema_model is not None:
         ema.ema_model.load_warm_start(init_state.get("ema") or init_state["model"], from_dense=from_dense)
+        if init_state.get("ema"):
+            updates, origin = ema_history(init_state)
+            ema.initialization = "random" if updates == 0 and origin == "random" else "ema"
+        else:
+            ema.initialization = "model"
+    elif student_sampling_steps is not None and distillation.init_from_teacher and not resuming:
+        ema.initialization = "teacher"
 
     raw_model.set_sequence_parallel(rt)
     if ema.ema_model is not None and rt.dist_strategy != "fsdp":

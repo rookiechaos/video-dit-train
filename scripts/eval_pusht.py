@@ -26,6 +26,7 @@ from src.benchmark import (
     resolve_benchmark_selection,
 )
 from src.benchmark_results import write_json
+from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
 from src.pusht_provenance import (
@@ -213,8 +214,9 @@ def _run(args: argparse.Namespace) -> None:
         raise ValueError("Each checkpoint must be an existing file.")
 
     # Check every source before pairing any candidate with the reference protocol.
-    verified, policies = {}, {}
+    verified, policies, identities = {}, {}, {}
     for checkpoint in checkpoints:
+        identities[checkpoint] = checkpoint.stat()
         state = load_cache_item(checkpoint)
         verified[checkpoint] = verify_training_split(
             checkpoint, state, manifest_sha256, held_out, allow_unverified=args.allow_unverified_splits,
@@ -230,6 +232,7 @@ def _run(args: argparse.Namespace) -> None:
         validation.mkdir(parents=True)
         candidates = []
         reference, val_protocol, val_selection = None, None, None
+        selected, selected_snapshot, best_key = None, None, None
         for index, checkpoint in enumerate(checkpoints):
             output = validation / f"{index:03d}_{checkpoint.stem}.json"
             settings, saved_selection = policies[checkpoint]
@@ -243,8 +246,11 @@ def _run(args: argparse.Namespace) -> None:
             weights = benchmark_selection_weights(settings, default_weights=default_weights)
             if val_selection is not None and weights != val_selection["weights"]:
                 raise ValueError("All validation candidates must use the same selection weights. Set --weights to override.")
+            directory = Path(work) / f"candidate_{index}"
+            directory.mkdir()
+            snapshot, digest = snapshot_checkpoint(checkpoint, directory, expected=identities[checkpoint])
             val = _run_benchmark(
-                checkpoint, data_dir, output, split="val", weights=weights, protocol_from=reference,
+                snapshot, data_dir, output, split="val", weights=weights, protocol_from=reference,
                 allow_unverified_splits=args.allow_unverified_splits,
             )
             if val.get("cache_manifest_sha256") != manifest_sha256 or val.get("training_split_verified") is not verified[checkpoint]:
@@ -256,28 +262,41 @@ def _run(args: argparse.Namespace) -> None:
                 raise ValueError("All validation candidates must use the same generation and data protocol.")
             elif selection != val_selection:
                 raise ValueError("All validation candidates must use the same selection metric. Set --selection-metric to override.")
-            candidates.append({
-                "checkpoint": str(checkpoint), "step": val["step"],
+            val["checkpoint_sha256"] = digest
+            write_json(output, val)
+            candidate = {
+                "checkpoint": str(checkpoint), "checkpoint_sha256": digest, "step": val["step"],
                 "training_split_verified": verified[checkpoint],
                 "value": _score(val, selection["metric"]), "report": str(output.relative_to(stage)),
-            })
+            }
+            candidates.append(candidate)
+            # Retain at most the current winner and one challenger on disk.
+            key = candidate["value"], candidate["step"], candidate["checkpoint"]
+            if best_key is None or key < best_key:
+                if selected_snapshot is not None:
+                    selected_snapshot.unlink()
+                selected, selected_snapshot, best_key = candidate, snapshot, key
+            else:
+                snapshot.unlink()
 
-        selected = min(candidates, key=lambda item: (item["value"], item["step"], item["checkpoint"]))
+        if selected is None:
+            raise ValueError("Supply at least one checkpoint to evaluate.")
         checkpoint = Path(selected["checkpoint"])
         test_path = stage / "test.json"
         weights = val_selection["weights"]
         test = _run_benchmark(
-            checkpoint, data_dir, test_path, split="test", weights=weights,
+            selected_snapshot, data_dir, test_path, split="test", weights=weights,
             test_settings_from=reference, rollout_horizon=args.rollout_horizon,
             allow_unverified_splits=args.allow_unverified_splits,
         )
         if test.get("cache_manifest_sha256") != manifest_sha256 or test.get("training_split_verified") is not verified[checkpoint]:
             raise ValueError("The training or evaluation split changed after validation selection.")
+        test["checkpoint_sha256"] = selected["checkpoint_sha256"]
         protocol = test["protocol"]
         _score(test, benchmark_primary_metric(protocol))
         if not protocol["rollout_horizon"]:
             raise ValueError("PushT persistence and video reports require a positive test --rollout-horizon.")
-        state = load_cache_item(checkpoint)
+        state = load_cache_item(selected_snapshot)
         model_cfg = DiTConfig.from_mapping(state["config"]["model"])
         frames = protocol["context_frames"] + benchmark_required_horizon(protocol)
         dataset = CachedEpisodeDataset(str(data_dir), "test", frames, model_cfg)

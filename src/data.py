@@ -1,9 +1,10 @@
 from collections.abc import Sequence
 import hashlib
+from itertools import islice
 import math
 from pathlib import Path
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.data.distributed import DistributedSampler
 from src.model import DiTConfig
 from src.runtime import RuntimeContext
@@ -305,6 +306,20 @@ def build_benchmark_dataset(
     )
 
 
+class _EpochPrefix(Sampler[int]):
+    """Keep a whole number of updates from the per-replica shuffled sample order."""
+
+    def __init__(self, sampler: DistributedSampler, multiple: int):
+        self.sampler = sampler
+        self.length = len(sampler) // multiple * multiple
+
+    def __iter__(self):
+        return islice(self.sampler, self.length)
+
+    def __len__(self):
+        return self.length
+
+
 def build_dataloader(
     cfg: dict, m_cfg: DiTConfig, rt: RuntimeContext, split: str = "train", *, exact_resume: bool = False,
 ) -> tuple[DataLoader, DistributedSampler | None]:
@@ -326,35 +341,48 @@ def build_dataloader(
         num_samples=default_samples,
         m_cfg=m_cfg,
     )
+    multiple = data.get("epoch_clip_multiple", 1) if is_train else 1
+    if type(multiple) is not int or multiple < 1:
+        raise ValueError("data.epoch_clip_multiple must be a positive integer.")
+    if multiple > 1 and multiple % train["batch_size"]:
+        raise ValueError("data.epoch_clip_multiple must be divisible by train.batch_size.")
+    independent_loader = exact_resume or "loader_seed" in data or multiple > 1
+    if "loader_seed" in data and type(data["loader_seed"]) is not int:
+        raise ValueError("data.loader_seed must be an integer.")
+    seed = int(data.get("loader_seed", train.get("seed", 42)))
     sampler = None
     if is_train and sampler_mode == "episode_balanced":
         sampler = EpisodeBalancedSampler(
-            ds, num_replicas=rt.data_world_size, rank=rt.data_rank, seed=int(train.get("seed", 42)),
+            ds, num_replicas=rt.data_world_size, rank=rt.data_rank, seed=seed,
             motion_sample_fraction=motion_sample_fraction,
         )
-    elif rt.is_dist or (is_train and exact_resume):
+    elif rt.is_dist or (is_train and independent_loader):
         sampler = DistributedSampler(
             ds, num_replicas=rt.data_world_size, rank=rt.data_rank, shuffle=is_train,
-            seed=int(train.get("seed", 42)) % (1 << 64) if exact_resume else 0,
+            seed=seed % (1 << 64) if independent_loader else 0,
         )
-    batch_size = train["batch_size"]
-    samples_per_rank = len(sampler) if sampler is not None else len(ds)
+    batch_size = train["batch_size"] if is_train else train.get("val_batch_size", train["batch_size"])
+    # Keep setting the epoch on the original sampler so each epoch gets a fresh permutation.
+    if multiple > 1 and len(sampler) < multiple:
+        raise ValueError(f"Training needs at least {multiple} clips per replica for data.epoch_clip_multiple.")
+    loader_sampler = _EpochPrefix(sampler, multiple) if multiple > 1 else sampler
+    samples_per_rank = len(loader_sampler) if loader_sampler is not None else len(ds)
     if is_train and samples_per_rank < batch_size:
         raise ValueError(
             f"Training split has {samples_per_rank} samples per data replica, fewer than batch_size={batch_size}. "
             "Reduce train.batch_size or add training samples."
         )
     loader_generator = None
-    if exact_resume:
-        # Iterator startup must not advance the model's RNG when resuming midway through an epoch.
+    if independent_loader:
+        # Separate iterator startup from model initialization, noise and dropout draws.
         split_offset = {"train": 0, "val": 1, "test": 2}[split]
-        loader_seed = (int(train.get("seed", 42)) + 7_924 * split_offset + rt.data_rank) % (1 << 64)
+        loader_seed = (seed + 7_924 * split_offset + rt.data_rank) % (1 << 64)
         loader_generator = torch.Generator().manual_seed(loader_seed)
     loader = DataLoader(
         ds,
         batch_size=batch_size,
         shuffle=(is_train and sampler is None),
-        sampler=sampler,
+        sampler=loader_sampler,
         num_workers=data.get("num_workers", 0),
         pin_memory=(rt.device_type == "cuda"),
         drop_last=is_train,

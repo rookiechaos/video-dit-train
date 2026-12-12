@@ -14,7 +14,7 @@ def load_model(
     validate_distillation_resume(state, None)
     cfg = state["config"]
     model_cfg = DiTConfig.from_mapping(cfg["model"])
-    if require_cfg and not supports_cfg_teacher(state, model_cfg):
+    if require_cfg and not supports_cfg_teacher(state, model_cfg, weights):
         raise ValueError("This experiment requires separate conditional and null-action branches. Use a baseline with action dropout.")
     model = CausalVideoDiT(model_cfg)
     model.load_state_dict(state[weights])

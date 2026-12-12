@@ -64,6 +64,10 @@ Keep the original `run_manifest.json` alongside legacy baseline checkpoints. If 
 
 The same checks apply to `scripts/eval_benchmark.py` and `scripts/compare_self_rollout.py`. Pairing a protocol or reusing validation settings for test still checks each checkpoint's training sources and the reference cache digest when recorded. A new checkpoint without training evidence cannot borrow a legacy manifest from its directory. Historical reports without split evidence remain replayable with `--check`. Custom caches without split manifests produce unverified scores. Training with a PushT benchmark also rejects known conflicts in the parent checkpoints before selecting a validation best.
 
+The trainer captures split evidence from the same checkpoint state that supplied the weights. Without a split manifest, it still checks known training episode IDs against validation and test files before selecting a best checkpoint. Use consistent episode IDs across the splits. When the cache declares action normalization, its `fit_split` must be `train`.
+
+PushT evaluation uses one temporary snapshot per candidate. It retains the current winner while evaluating the next candidate, then uses the winning snapshot for test scores and video export. Reports include `checkpoint_sha256`. Allow space beside the output directory for up to two checkpoint copies. The three-arm self-rollout comparison takes one temporary snapshot of the initial checkpoint and records its digest in `summary.json`.
+
 The launcher, direct training, and PushT evaluator share the same split and window checks. They use the original preprocessing window length, even when a smaller model crops each clip. An evaluation-only copy may omit the sliding clips if it contains the full validation and test episodes.
 
 ## Prepare video latents
@@ -309,13 +313,15 @@ Set `distillation.teacher_checkpoint` to a repository checkpoint to enable disti
 
 In velocity, CFG, and Euler modes, `distillation.weight` blends the teacher target with the original flow-matching objective. `0.0` skips the teacher, and `1.0` uses the teacher target alone. The default weight is `0.5` for velocity mode and `1.0` for CFG and Euler modes. In DMD, a positive `weight` scales only the student objective.
 
-Teacher loading checks the selected tensors for finite values and rejects a recorded training step below one. Velocity distillation requires a standard flow teacher. If the student drops actions, the teacher needs a trained null-action branch. Euler and DMD require a conditional branch. CFG training and guided EMA history generation require both branches when mixing conditional and unconditional predictions.
+Teacher loading checks the selected tensors for finite values and rejects a recorded training step below one. New checkpoints record the EMA initialization source and successful update count. An EMA still at random initialization cannot serve as a teacher. Wait for a successful EMA update or use `teacher_weights: model` with a trained model. A warm start can inherit trained EMA weights before the next update. Legacy checkpoints have limited evidence about skipped updates.
+
+Velocity distillation requires a standard flow teacher trained on the branches sampled by the student. Euler uses the conditional prediction. For CFG, guided DMD, EMA history and evaluation, scale zero uses only the null-action branch, scale one uses only the conditional branch, and other scales require both. For models trained with `action_dropout: 1.0`, set `benchmark.guidance_mode: cfg` and `benchmark.guidance_scale: 0.0` for unconditional evaluation.
 
 New velocity, CFG, and Euler checkpoints bind the teacher file's SHA-256, weight choice, guidance and step budget to the objective. Continuing the same mode with `--resume` rejects a replaced teacher even if the path is unchanged. With `restart_stream`, moving an identical teacher file is safe. Exact resume also checks the saved configuration. DMD retains its own teacher and optimizer state checks. Older checkpoints without a digest cannot establish which teacher bytes were used.
 
 The trainer derives `post_training` from the weights loaded by `--init-from` or `--resume`. A fresh training YAML that sets this reserved field is rejected. The scaling script strips it when writing a new recipe. For self-rollout or DMD, supply a checkpoint that actually carries the four-step sampler.
 
-When a legacy checkpoint contains conflicting sampler settings, active CFG or Euler distillation takes precedence over inherited metadata. Both load paths use this rule. Fresh CFG evaluations at a scale other than one require a checkpoint trained with action dropout. Use `--check` to reproduce a historical report with its original settings.
+When a legacy checkpoint contains conflicting sampler settings, active CFG or Euler distillation takes precedence over inherited metadata. Both load paths use this rule. Use `--check` to reproduce a historical report with its original settings.
 
 ### Distill velocity into a smaller model
 
@@ -627,7 +633,9 @@ Each job launches the regular trainer from scratch. The harness takes the model 
 
 The TPU jobs use dense BF16 and compare microbatch × accumulation of `4×2` and `8×1` at eight clips per replica. Choose `--processes 1`, `all` or `both`. With both and multiple visible devices, `scaling_efficiency` divides the all-device token rate by the matched single-device rate times the replica count. Use `configs/tpu_synthetic.yaml` for a data-free check.
 
-The default window excludes 10 warmup steps and measures 20 synchronized updates, including data fetch and gradient checks. Validation and checkpoint writes occur after the timed window. `summary.json` reports median and p95 step time, total tokens and clips per elapsed training second, runtime metadata and CUDA peak allocated memory where available. `throughput_ratio` uses dense unquantized training or the matching TPU `4×2` job as the baseline. Missing steps, skipped optimizer updates and nonfinite metrics invalidate the comparison. Each job retains its resolved YAML, log and final checkpoint. [Timing harness](scripts/benchmark_training.py)
+The harness sets `data.loader_seed` from the training seed unless supplied explicitly. This keeps the sample order independent of model initialization. TPU timing jobs also use `data.epoch_clip_multiple: 8` so both microbatch layouts discard the same incomplete update at each epoch boundary. Each replica needs at least eight training clips.
+
+The default window excludes 10 warmup steps and measures 20 synchronized updates, including data fetch and gradient checks. Validation and checkpoint writes occur after the timed window. `summary.json` reports median and p95 step time, total tokens and clips per elapsed training second, runtime metadata and CUDA peak allocated memory where available. `throughput_ratio` uses dense unquantized training or the matching TPU `4×2` job as the baseline. Missing steps, skipped optimizer updates, nonfinite training or validation metrics, and nonfinite model or EMA weights invalidate the comparison. Each job retains its resolved YAML, log and final checkpoint. [Timing harness](scripts/benchmark_training.py)
 
 ## Cloud TPU with PyTorch/XLA
 
@@ -655,6 +663,26 @@ python scripts/train_tpu.py --config configs/tpu_pusht.yaml --processes all
 The trainer uses BF16 autocast, dense attention, and XLA device prefetch. Each device receives its own data shard. Gradients are averaged after accumulation and before clipping. The effective batch size is `train.batch_size × train.grad_accum × TPU devices`. Use `train.device: xla`, `train.dist_strategy: xla`, `train.sequence_parallel: none`, and `train.generated_history_prob: 0`. This replica layout keeps a complete model on each device. First-use XLA compilation and finite-gradient checks contribute to step time. Use warmed-up steps for throughput comparisons. [XLA execution and data loading](https://github.com/pytorch/xla/blob/v2.9.0/docs/source/learn/xla-advanced.md)
 
 Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/train_tpu.py --resume <checkpoint>` and the original run's config and process count. Use `scripts/eval_benchmark.py --device xla --check` with the same `--processes` setting to replay training metrics.
+
+### Compare TPU training throughput
+
+Compare microbatch sizes on the same TPU VM and with the same device count. Both presets process eight clips per device per update and drop the same incomplete final update each epoch. They preserve the original validation batch size and benchmark protocol. The profile starts after the warmup and runs for the specified number of training steps. Training then continues to `train.max_steps`.
+
+```bash
+python scripts/train_tpu.py --config configs/tpu_pusht.yaml --processes 1 \
+  --microbatch 4x2 --gradient-check host --profile-warmup-steps 10 --profile-steps 20
+python scripts/train_tpu.py --config configs/tpu_pusht.yaml --processes 1 \
+  --microbatch 8x1 --gradient-check host --profile-warmup-steps 10 --profile-steps 20
+python scripts/train_tpu.py --config configs/tpu_pusht.yaml --processes 1 \
+  --microbatch 8x1 --gradient-check device --profile-warmup-steps 10 --profile-steps 20 \
+  --output-dir runs/tpu_pusht_8x1_device
+```
+
+`xla_profile.json` records rank-zero timings and XLA metric deltas for the measured window. Check `successful_updates` and `skipped_updates` first. The profiler counts only successful updates in `effective_tokens_per_sec`. Any skip sets `valid_for_comparison` to false and `training_tokens_per_sec` to null. `window_wall_ms` and the compilation and transfer counters also include validation or saves that fall within the window.
+
+`grad_norm_read_ms` measures the host scalar read used by the standard gradient guard. Device checking is opt-in and keeps the finite-gradient decision on-device. A skipped step preserves model weights, AdamW moments and step, the learning-rate schedule, and EMA. Compare TPU performance against the host guard on the same hardware. [XLA performance counters](https://github.com/pytorch/xla/blob/v2.9.0/docs/source/learn/troubleshoot.md)
+
+For a separate scaling run, repeat the comparison with `--processes all` and a fresh `--output-dir`. The global batch rises with the device count. When resuming, repeat the microbatch and gradient-check flags used for the run.
 
 ## Checkpoints, validation, and logs
 

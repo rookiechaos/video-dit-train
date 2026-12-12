@@ -21,7 +21,7 @@ from src.benchmark import (
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
 from src.distillation import (
-    distilled_guidance_scale, distilled_sampling_steps, supports_cfg_teacher, validate_distillation_resume,
+    distilled_guidance_scale, distilled_sampling_steps, validate_checkpoint_guidance, validate_distillation_resume,
 )
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
@@ -308,8 +308,10 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         mode, scale = _resolve_guidance(
             benchmark_cfg, distilled_guidance_scale(cfg), guidance_mode, guidance_scale
         )
-        if not args.check and mode == "cfg" and scale != 1.0 and not supports_cfg_teacher(state, model_cfg):
-            raise ValueError("CFG evaluation requires a standard checkpoint trained with action dropout.")
+        if not args.check:
+            validate_checkpoint_guidance(
+                state, model_cfg, scale if mode == "cfg" else 1.0, "Benchmark evaluation", weights_key=weight_source,
+            )
         benchmark_cfg.update(guidance_mode=mode, guidance_scale=scale)
         if protocol is not None and (
             mode != protocol.get("guidance_mode", "conditional") or scale != protocol.get("guidance_scale", 1.0)

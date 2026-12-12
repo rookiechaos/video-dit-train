@@ -253,6 +253,8 @@ def save_checkpoint(
             "model": model_state,
             "ema": ema.state_dict(),
             "ema_update_every": ema.update_every,
+            "ema_updates": int(ema.updates),
+            "ema_initialization": ema.initialization,
             "optimizer": optim_state,
             "scheduler": scheduler.state_dict(),
             "scaler": rt.scaler.state_dict(),
@@ -270,6 +272,9 @@ def save_checkpoint(
             state["cache_provenance"] = cache_provenance
         if effective_action_dropout is not None:
             state["effective_action_dropout"] = effective_action_dropout
+            inherited_dropout = ema.inherited_dropout()
+            if inherited_dropout is not None and inherited_dropout != effective_action_dropout:
+                state["ema_effective_action_dropout"] = inherited_dropout
         if distillation_identity is not None:
             state["distillation_identity"] = distillation_identity
         if run_id is not None:
@@ -404,8 +409,9 @@ def restore_checkpoint(
         raw_model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(optim_state)
 
-    if "ema" in ckpt:
+    if ckpt.get("ema"):
         ema.load_state_dict(ckpt["ema"])
+        ema.restore_history(ckpt)
     scheduler.load_state_dict(ckpt["scheduler"])
     scaler_state = ckpt.get("scaler")
     if scaler_state:

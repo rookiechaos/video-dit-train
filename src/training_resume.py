@@ -1,7 +1,6 @@
 import hashlib
 import random
 from collections.abc import Mapping
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -9,7 +8,7 @@ import torch
 from src.runtime import RuntimeContext
 
 
-def exact_training_identity(rt: RuntimeContext, datasets, teacher: Path | None) -> dict:
+def exact_training_identity(rt: RuntimeContext, datasets, teacher_sha256: str | None) -> dict:
     """Identify the runtime and file contents that an exact resume may reuse."""
     digest = hashlib.sha256()
     for dataset in datasets:
@@ -18,9 +17,9 @@ def exact_training_identity(rt: RuntimeContext, datasets, teacher: Path | None) 
             digest.update(path.name.encode())
             with path.open("rb") as handle:
                 digest.update(hashlib.file_digest(handle, "sha256").digest())
-    if teacher is not None:
-        with teacher.open("rb") as handle:
-            digest.update(hashlib.file_digest(handle, "sha256").digest())
+    if teacher_sha256 is not None:
+        # Match the legacy digest format without reopening the teacher path.
+        digest.update(bytes.fromhex(teacher_sha256))
     return {
         "device": rt.device_type, "dtype": str(rt.dtype), "torch_version": str(torch.__version__),
         "inputs_sha256": digest.hexdigest(),

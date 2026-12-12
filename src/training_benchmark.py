@@ -16,7 +16,7 @@ from src.benchmark import (
 from src.benchmark_results import benchmark_record, benchmark_runtime, write_json
 from src.data import build_benchmark_dataset
 from src.ema import EMAModel
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
 from src.model import DiTConfig
 from src.pusht_provenance import checkpoint_run_dir
 from src.runtime import RuntimeContext
@@ -97,6 +97,9 @@ class TrainingBenchmark:
             self.best["weights"] = self.selection["weights"]
 
     def evaluate(self, model: torch.nn.Module, ema: EMAModel, rt: RuntimeContext) -> BenchmarkResult:
+        if self.selection["weights"] == "ema" and (dropout := ema.inherited_dropout()) is not None:
+            scale = self.benchmark.guidance_scale if self.benchmark.guidance_mode == "cfg" else 1.0
+            validate_guidance_branches(dropout, scale, "Inherited EMA benchmark")
         selected = ema.ema_model if self.selection["weights"] == "ema" else model
         return self.benchmark.evaluate_cases(selected, rt)
 
@@ -165,7 +168,7 @@ def _resolve_sampler(
 def build_training_benchmark(
     cfg: dict, model_cfg: DiTConfig, batch_size: int, rt: RuntimeContext, ema: EMAModel, *,
     replay: dict | None, three_block_training: bool, use_dmd: bool,
-    inference_steps: int | None, baked_guidance: float | None,
+    inference_steps: int | None, baked_guidance: float | None, effective_dropout: float,
 ) -> TrainingBenchmark | None:
     options = cfg.get("benchmark")
     if options is None:
@@ -195,9 +198,10 @@ def build_training_benchmark(
     )
     benchmark = build_quality_benchmark(options, dataset, model_cfg, batch_size, protocol=replay, upgrade_protocol=True)
     assert benchmark is not None
-    if (benchmark.guidance_mode == "cfg" and benchmark.guidance_scale != 1.0
-            and not 0.0 < model_cfg.action_dropout < 1.0):
-        raise ValueError("Training-time CFG requires model.action_dropout strictly between 0 and 1.")
+    validate_guidance_branches(
+        effective_dropout, benchmark.guidance_scale if benchmark.guidance_mode == "cfg" else 1.0,
+        "Training benchmark",
+    )
     selection = resolve_benchmark_selection(options, benchmark.protocol)
     if selection["weights"] == "ema" and (
         rt.world_size != 1 or rt.dist_strategy == "fsdp" or ema.ema_model is None

@@ -29,6 +29,16 @@ class GeneratedHistoryScheduleTest(unittest.TestCase):
                 build_generated_history(
                     {"generated_history_prob": 0.2}, self.sampler, options, ema, self.runtime, 42, single_pass=False,
                 )
+        ema.cfg = DiTConfig(action_dropout=1.0)
+        history = build_generated_history(
+            {"generated_history_prob": 0.2}, self.sampler, {**options, "guidance_scale": 0.0}, ema,
+            self.runtime, 42, single_pass=False,
+        )
+        self.assertEqual(history.guidance_scale, 0.0)
+        with self.assertRaisesRegex(ValueError, "conditional branch"):
+            build_generated_history(
+                {"generated_history_prob": 0.2}, self.sampler, None, ema, self.runtime, 42, single_pass=False,
+            )
 
     def test_interpolates_between_schedule_knots_and_holds_final_value(self):
         history = self.build_history({"generated_history_prob_schedule": [

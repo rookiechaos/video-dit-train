@@ -4,6 +4,28 @@ import torch
 from src.runtime import RuntimeContext
 
 
+def ema_history(checkpoint: dict) -> tuple[int, str]:
+    """Return successful EMA updates and the source of the initial EMA weights."""
+    if "ema_updates" in checkpoint or "ema_initialization" in checkpoint:
+        updates = checkpoint.get("ema_updates")
+        origin = checkpoint.get("ema_initialization")
+        if (type(updates) is not int or updates < 0 or origin not in ("random", "ema", "model", "teacher", "legacy")):
+            raise ValueError("Invalid EMA update history in the checkpoint.")
+        return updates, origin
+
+    # Old warm starts can already have a trained EMA before the first scheduled update.
+    # Reject an early legacy EMA only with evidence of the zero-initialized output head.
+    train = (checkpoint.get("config") or {}).get("train") or {}
+    interval = checkpoint.get("ema_update_every", train.get("ema_update_every"))
+    step = checkpoint.get("step")
+    if type(step) is int and type(interval) is int and step < interval:
+        weights = checkpoint.get("ema") or {}
+        head = (weights.get("unpatch.weight"), weights.get("unpatch.bias"))
+        if all(torch.is_tensor(tensor) and not torch.count_nonzero(tensor) for tensor in head):
+            return 0, "random"
+    return 0, "legacy"
+
+
 class EMAModel:
     def __init__(
         self,
@@ -23,10 +45,17 @@ class EMAModel:
                 raise ValueError("train.ema_half_life_clips must be a finite positive number.")
         if type(update_every) is not int or update_every < 1:
             raise ValueError("train.ema_update_every must be a positive integer.")
+        if half_life_clips is None and not 0.0 <= decay < 1.0:
+            raise ValueError("train.ema_decay must be finite and in [0, 1).")
         self.decay = decay
         self.warmup_steps = warmup_steps
         self.update_every = update_every
         self.half_life_clips = half_life_clips
+        self.initialization = "random"
+        self.initial_dropout: float | None = None
+        self.updates_at_load = 0
+        # Keep the finite-gradient gate on device until a checkpoint is written.
+        self.updates = torch.zeros((), device=rt.device, dtype=torch.long) if rt.device_type == "xla" else 0
         self.pending_clips = (
             torch.zeros((), device=rt.device, dtype=torch.long)
             if half_life_clips is not None and rt.device_type == "xla" else 0
@@ -57,6 +86,12 @@ class EMAModel:
                     return
                 self.pending_clips += global_batch_clips
         if step % self.update_every != 0:
+            return
+        if isinstance(self.updates, torch.Tensor):
+            self.updates.add_(1 if finite is None else finite.to(torch.long))
+        elif finite is None or bool(finite):
+            self.updates += 1
+        else:
             return
 
         if self.half_life_clips is None:
@@ -107,6 +142,20 @@ class EMAModel:
     def load_state_dict(self, state_dict: dict) -> None:
         if self.ema_model is not None and state_dict:
             self.ema_model.load_state_dict(state_dict)
+
+    def restore_history(self, checkpoint: dict) -> None:
+        updates, self.initialization = ema_history(checkpoint)
+        self.updates_at_load = updates
+        if isinstance(self.updates, torch.Tensor):
+            self.updates.fill_(updates)
+        else:
+            self.updates = updates
+
+    def inherited_dropout(self) -> float | None:
+        """An unchanged EMA retains the action branches of its original checkpoint."""
+        if self.initial_dropout is not None and int(self.updates) == self.updates_at_load:
+            return self.initial_dropout
+        return None
 
     def schedule_state_dict(self) -> dict | None:
         """Serialize sample-based decay separately from the EMA weights."""

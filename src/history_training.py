@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import torch
 
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
 from src.model import CausalVideoDiT, TemporalKVCache, sample_action_drop_mask
 from src.noise import SamplerAlignedNoise
 from src.runtime import RuntimeContext
@@ -213,10 +213,11 @@ def build_generated_history(
             guidance_scale = validate_guidance_scale(
                 options.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE), "benchmark.guidance_scale"
             )
-            if guidance_scale != 1.0 and not 0.0 < ema_model.cfg.action_dropout < 1.0:
-                raise ValueError("CFG history generation requires model.action_dropout strictly between 0 and 1.")
         elif mode != "conditional" or options.get("guidance_scale", 1.0) != 1.0:
             raise ValueError("Generated history requires valid conditional or CFG benchmark guidance settings.")
+        validate_guidance_branches(
+            ema_model.cfg.action_dropout, guidance_scale if guidance_scale is not None else 1.0, "EMA history generation",
+        )
 
     # Sequence peers share the data rank and therefore make identical roll-in draws.
     generator = torch.Generator(device="cpu").manual_seed((seed + rt.data_rank + 1234567) % (1 << 64))

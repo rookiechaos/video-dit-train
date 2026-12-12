@@ -1,13 +1,13 @@
 """Compare clean, EMA-generated, and student-generated training histories."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 from pickle import UnpicklingError
 from statistics import fmean
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import torch
@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
+from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
 from src.model import DiTConfig
@@ -30,7 +31,7 @@ HORIZONS = (16, 32, 64)
 ARMS = ("flow_matching", "ema_history", "self_rollout")
 
 
-def _build_config(source_config: dict, args: argparse.Namespace, *, source: dict | None = None) -> dict:
+def _build_config(source_config: dict, args: argparse.Namespace, *, source: tuple[Path, dict] | None = None) -> dict:
     template = source_config if args.config is None else yaml.safe_load(args.config.read_text(encoding="utf-8"))
     if not isinstance(template, dict) or any(
         not isinstance(template.get(key), dict) for key in ("model", "train", "data")
@@ -73,7 +74,7 @@ def _build_config(source_config: dict, args: argparse.Namespace, *, source: dict
         if source is not None:
             # Avoid training three arms before discovering an unusable held-out split.
             benchmark_split_metadata(
-                args.checkpoint.resolve(), source, template["data"].get("data_dir", ""), dataset,
+                *source, template["data"].get("data_dir", ""), dataset,
                 allow_unverified=args.allow_unverified_splits,
             )
         available.append(len(dataset))
@@ -148,7 +149,15 @@ def _deltas(scores: dict, baseline: dict) -> dict:
 
 def _compare(args: argparse.Namespace) -> Path:
     source = args.checkpoint.resolve()
-    state = torch.load(source, map_location="cpu", weights_only=True, mmap=True)
+    output = args.output_dir.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".comparison-", dir=output.parent) as work:
+        snapshot, digest = snapshot_checkpoint(source, Path(work))
+        return _compare_snapshot(args, source, snapshot, digest, output)
+
+
+def _compare_snapshot(args: argparse.Namespace, source: Path, snapshot: Path, digest: str, output: Path) -> Path:
+    state = torch.load(snapshot, map_location="cpu", weights_only=True, mmap=True)
     config = state["config"]
     step = state["step"]
     if type(step) is not int or step < 1:
@@ -157,12 +166,8 @@ def _compare(args: argparse.Namespace) -> Path:
         raise ValueError("The source checkpoint must have metadata for four-step Euler distillation.")
     if any(not isinstance(state.get(key), dict) or not state[key] for key in ("model", "ema")):
         raise ValueError("The source checkpoint must contain both model and EMA weights.")
-    base = _build_config(config, args, source=state)
+    base = _build_config(config, args, source=(snapshot, state))
     del state
-    with source.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-
-    output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=False)
     horizons = tuple(h for h in HORIZONS if h <= args.rollout_horizon)
     suite = {
@@ -189,7 +194,7 @@ def _compare(args: argparse.Namespace) -> Path:
         config_path.write_text(yaml.safe_dump({**base, "train": train_config}, sort_keys=False), encoding="utf-8")
 
         print(f"[Comparison] Training {arm}", flush=True)
-        training_seconds = _run(ROOT / "train.py", "--config", str(config_path), "--init-from", str(source))
+        training_seconds = _run(ROOT / "train.py", "--config", str(config_path), "--init-from", str(snapshot))
         checkpoint = run_dir / f"ckpt_{args.steps:06d}.pt"
         report_path = run_dir / "test.benchmark.json"
         if reference is None:

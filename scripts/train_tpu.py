@@ -20,10 +20,35 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--resume", type=Path)
     parser.add_argument(
+        "--output-dir", type=Path, help="Write checkpoints and reports to this run directory",
+    )
+    parser.add_argument(
         "--processes", choices=("1", "all"), default="1",
         help="Use one device for a smoke run or all devices visible to the TPU VM",
     )
+    parser.add_argument(
+        "--microbatch", choices=("4x2", "8x1"),
+        help="Override the per-device batch size and gradient accumulation steps",
+    )
+    parser.add_argument(
+        "--gradient-check", choices=("host", "device"),
+        help="Choose where to check whether gradients are finite",
+    )
+    parser.add_argument(
+        "--profile-warmup-steps", type=int, metavar="N",
+        help="Skip N optimizer steps before profiling (default: 10 when profiling is enabled)",
+    )
+    parser.add_argument(
+        "--profile-steps", type=int, metavar="N",
+        help="Measure training performance for N optimizer steps",
+    )
     args = parser.parse_args(argv)
+    if args.profile_warmup_steps is not None and args.profile_steps is None:
+        parser.error("--profile-warmup-steps requires --profile-steps.")
+    if args.profile_warmup_steps is not None and args.profile_warmup_steps < 0:
+        parser.error("--profile-warmup-steps must be non-negative.")
+    if args.profile_steps is not None and args.profile_steps < 1:
+        parser.error("--profile-steps must be positive.")
 
     config_path = args.config.resolve()
     try:
@@ -40,6 +65,15 @@ def main(argv: list[str] | None = None) -> None:
         if not resume.is_file():
             parser.error(f"Checkpoint does not exist: {resume}")
         train_args.extend(["--resume", str(resume)])
+    for flag, value in (
+        ("--output-dir", args.output_dir.resolve() if args.output_dir is not None else None),
+        ("--microbatch", args.microbatch),
+        ("--gradient-check", args.gradient_check),
+        ("--profile-warmup-steps", args.profile_warmup_steps),
+        ("--profile-steps", args.profile_steps),
+    ):
+        if value is not None:
+            train_args.extend([flag, str(value)])
 
     try:
         launch_tpu(_train_worker, (tuple(train_args),), args.processes)

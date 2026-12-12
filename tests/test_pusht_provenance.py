@@ -16,7 +16,9 @@ from scripts.eval_pusht import _run as evaluate_pusht, _validate_cache_splits
 from scripts.pusht_baseline import _cache_options, check_cache
 from src.data import CachedVideoActionDataset
 from src.model import DiTConfig
-from src.pusht_provenance import training_cache_provenance, verify_training_split
+from src.pusht_provenance import (
+    benchmark_split_metadata, capture_checkpoint_sources, training_cache_provenance, verify_training_split,
+)
 from src.runtime import NoOpScaler, RuntimeContext
 from train import main
 
@@ -114,6 +116,105 @@ class PushTProvenanceTest(TestCase):
                             training_cache_provenance(train)
             torch.save(sample, path)
 
+    def test_all_cache_entry_points_reject_action_normalization_fitted_on_test(self):
+        cache = self.make_cache("bad_fit")
+        config = DiTConfig.from_mapping(self.config["model"])
+        train = CachedVideoActionDataset(str(cache), "train", 0, config)
+        val = CachedVideoActionDataset(str(cache), "val", 0, config)
+        path = cache / "cache_manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["action_normalization"]["fit_split"] = "test"
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "normalize actions using the training split"):
+            check_cache(self.config, cache)
+        with self.assertRaisesRegex(ValueError, "normalize actions using the training split"):
+            training_cache_provenance(train)
+        with self.assertRaisesRegex(ValueError, "normalize actions using the training split"):
+            _validate_cache_splits(cache, manifest)
+        with self.assertRaisesRegex(ValueError, "normalize actions using the training split"):
+            benchmark_split_metadata(self.root / "model.pt", {}, str(cache), val, allow_unverified=True)
+        del manifest["splits"]
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "normalize actions using the training split"):
+            training_cache_provenance(train)
+
+    def test_manifestless_training_retains_ids_and_checks_both_clips_and_rollouts(self):
+        config = DiTConfig.from_mapping(self.config["model"])
+        source = self.make_cache("source", train_count=4)
+        (source / "cache_manifest.json").unlink()
+        parent = training_cache_provenance(CachedVideoActionDataset(str(source), "train", 0, config))
+        self.assertFalse(parent["verified"])
+        self.assertEqual(parent["manifest_sha256s"], [])
+        self.assertEqual(parent["train_episode_ids"], [0, 1, 2, 3])
+        frozen = capture_checkpoint_sources(self.root / "source.pt", {"cache_provenance": parent})
+        parent["train_episode_ids"].clear()
+        for kept in ("clips", "rollouts"):
+            with self.subTest(kept=kept):
+                cache = self.make_cache(kept)
+                (cache / "cache_manifest.json").unlink()
+                unused = cache / "episodes" / "val" if kept == "clips" else cache / "val"
+                unused.rename(cache / "unused")
+                train = CachedVideoActionDataset(str(cache), "train", 0, config)
+                clean = training_cache_provenance(train, benchmark_enabled=True)
+                self.assertFalse(clean["verified"])
+                with self.assertRaisesRegex(ValueError, r"trained on held-out episodes \[2, 3\]"):
+                    training_cache_provenance(train, parents=(frozen,), benchmark_enabled=True)
+                carried = training_cache_provenance(train, parents=(frozen,))
+                self.assertEqual(carried["train_episode_ids"], [0, 1, 2, 3])
+                with self.assertRaisesRegex(ValueError, "trained on held-out"):
+                    verify_training_split(self.root / "child.pt", {"cache_provenance": carried},
+                                          "a" * 64, {2, 3}, allow_unverified=True)
+
+    def test_manifestless_cache_cannot_select_on_its_own_training_episodes(self):
+        cache = self.make_cache("overlap")
+        (cache / "cache_manifest.json").unlink()
+        train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
+        train.files[0].write_bytes((cache / "val" / "clip_000000.pt").read_bytes())
+        with self.assertRaisesRegex(ValueError, "contains held-out episodes"):
+            training_cache_provenance(train, benchmark_enabled=True)
+
+    def test_checkpoint_replacement_cannot_substitute_clean_provenance_after_weight_load(self):
+        cache, source = self.make_cache("clean"), self.make_cache("overlap", train_count=6)
+        runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+        recipe = self.root / "recipe.yaml"
+        parent = self.root / "parent" / "ckpt_000001.pt"
+        self.config["data"] = {"data_dir": str(source)}
+        self.config["train"]["output_dir"] = str(parent.parent)
+        self.config["benchmark"]["enabled"] = False
+        recipe.write_text(yaml.safe_dump(self.config))
+        with patch("train.setup_runtime", return_value=runtime), redirect_stdout(StringIO()):
+            main(["--config", str(recipe)])
+        config = DiTConfig.from_mapping(self.config["model"])
+        clean = training_cache_provenance(CachedVideoActionDataset(str(cache), "train", 0, config))
+        self.config["data"]["data_dir"] = str(cache)
+        self.config["train"]["max_steps"] = 2
+        self.config["benchmark"]["enabled"] = True
+        for route in ("init-from", "resume", "teacher"):
+            path = self.root / f"{route}.pt"
+            path.write_bytes(parent.read_bytes())
+            output = self.root / route
+            self.config["train"]["output_dir"] = str(output)
+            args = ["--config", str(recipe)]
+            if route == "teacher":
+                self.config["distillation"] = {"mode": "velocity", "teacher_checkpoint": str(path)}
+            else:
+                args.extend((f"--{route}", str(path)))
+            recipe.write_text(yaml.safe_dump(self.config))
+
+            def replace_parent(*args, **kwargs):
+                replacement = self.root / "replacement.pt"
+                torch.save({"cache_provenance": clean}, replacement)
+                replacement.replace(path)
+                return training_cache_provenance(*args, **kwargs)
+
+            with (
+                self.subTest(route=route), patch("train.setup_runtime", return_value=runtime),
+                patch("train.training_cache_provenance", side_effect=replace_parent), redirect_stdout(StringIO()),
+                self.assertRaisesRegex(ValueError, "trained on held-out"),
+            ):
+                main(args)
+            self.assertFalse(output.exists())
+
     def test_training_checkpoint_keeps_original_split_across_warm_start(self):
         a, b = self.make_cache("a"), self.make_cache("b", train_count=6)
         digest = check_cache(self.config, a)["cache_manifest_sha256"]
@@ -131,6 +232,11 @@ class PushTProvenanceTest(TestCase):
                 with patch("train.setup_runtime", return_value=rt), redirect_stdout(StringIO()):
                     with self.assertRaisesRegex(ValueError, "trained on held-out"):
                         main(args)
+                    manifest = cache / "cache_manifest.json"
+                    moved = manifest.rename(cache / "detached.json")
+                    with self.assertRaisesRegex(ValueError, "trained on held-out"):
+                        main(args)
+                    moved.rename(manifest)
                 self.assertFalse(output.exists())
                 # Mixing training sources without checkpoint selection still retains all evidence.
                 self.config["benchmark"]["enabled"] = False

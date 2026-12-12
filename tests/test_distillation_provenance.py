@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import hashlib
 from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -49,6 +50,97 @@ class DistillationProvenanceTest(TestCase):
         euler = {"mode": "euler", "teacher_checkpoint": "teacher.pt", "teacher_sampling_steps": 8}
         saved = {"post_training": metadata, "distillation": euler}
         self.assertEqual(inherited_sampler(saved), {"sampling_steps": 4, "guidance_scale": None})
+
+    def test_never_updated_ema_cannot_teach_but_trained_inherited_weights_can(self):
+        self.config["train"]["ema_update_every"] = 3
+        early = self.train("teacher", 1)
+        model_cfg = DiTConfig.from_mapping(self.config["model"])
+        student = CausalVideoDiT(model_cfg)
+        options = {"teacher_checkpoint": early}
+        state = torch.load(early, weights_only=True)
+        self.assertEqual((state["ema_updates"], state["ema_initialization"]), (0, "random"))
+        self.assertTrue(state["model"]["unpatch.weight"].count_nonzero())
+        for mode in ("velocity", "cfg", "euler", "dmd"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "EMA.*never been updated"):
+                if mode == "dmd":
+                    build_dmd({**options, "mode": mode}, student, self.runtime, guidance_scale=None)
+                else:
+                    load_velocity_distillation({**options, "mode": mode}, model_cfg, self.runtime)
+        self.assertIsNotNone(load_velocity_distillation({**options, "teacher_weights": "model"}, model_cfg, self.runtime))
+        legacy = self.root / "legacy.pt"
+        torch.save({k: v for k, v in state.items() if k not in ("ema_updates", "ema_initialization")}, legacy)
+        with self.assertRaisesRegex(ValueError, "never been updated"):
+            load_velocity_distillation({"teacher_checkpoint": legacy}, model_cfg, self.runtime)
+
+        cold = self.train("cold", 1, "--init-from", str(early))
+        with self.assertRaisesRegex(ValueError, "never been updated"):
+            load_velocity_distillation({"teacher_checkpoint": cold}, model_cfg, self.runtime)
+        ready = self.train("teacher", 3, "--resume", str(early))
+        resumed = self.train("teacher", 4, "--resume", str(ready))
+        self.assertEqual(torch.load(resumed, weights_only=True)["ema_updates"], 1)
+        warm = self.train("warm", 1, "--init-from", str(resumed))
+        inherited = torch.load(warm, weights_only=True)
+        self.assertEqual((inherited["ema_updates"], inherited["ema_initialization"]), (0, "ema"))
+        self.assertIsNotNone(load_velocity_distillation({"teacher_checkpoint": warm}, model_cfg, self.runtime))
+
+    def test_unchanged_ema_retains_its_own_action_branches_until_the_next_update(self):
+        self.config["model"]["action_dropout"] = 0.0
+        parent = self.train("original", 1)
+        original = torch.load(parent, weights_only=True)["ema"]
+        self.config["model"]["action_dropout"] = 0.3
+        self.config["train"]["ema_update_every"] = 3
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        for flag, steps in (("--init-from", 1), ("--resume", 2)):
+            with self.subTest(flag=flag):
+                child = self.train(flag, steps, flag, str(parent))
+                state = torch.load(child, weights_only=True)
+                torch.testing.assert_close(state["ema"], original, rtol=0, atol=0)
+                self.assertEqual(state["ema_effective_action_dropout"], 0.0)
+                self.assertEqual(state["effective_action_dropout"], 0.3)
+                options = {"teacher_checkpoint": child, "mode": "cfg"}
+                with self.assertRaisesRegex(ValueError, "null-action"):
+                    load_velocity_distillation(options, cfg, self.runtime)
+                self.assertIsNotNone(load_velocity_distillation({**options, "teacher_weights": "model"}, cfg, self.runtime))
+                updated = self.train(flag, 3, "--resume", str(child))
+                self.assertIsNotNone(load_velocity_distillation({**options, "teacher_checkpoint": updated}, cfg, self.runtime))
+
+    def test_skipped_update_on_ema_boundary_does_not_qualify_a_teacher(self):
+        self.config["train"]["ema_update_every"] = 2
+        with patch("train.torch.nn.utils.clip_grad_norm_", side_effect=[1.0, float("nan")]):
+            path = self.train("teacher", 2)
+        state = torch.load(path, weights_only=True)
+        self.assertEqual(state["scheduler"]["last_epoch"], 1)
+        self.assertEqual(state["ema_updates"], 0)
+        with self.assertRaisesRegex(ValueError, "never been updated"):
+            load_velocity_distillation({"teacher_checkpoint": path}, DiTConfig.from_mapping(self.config["model"]), self.runtime)
+
+    def test_single_branch_guidance_for_training_and_offline_evaluation(self):
+        self.config["model"]["action_dropout"] = 1.0
+        with self.assertRaisesRegex(ValueError, "conditional branch"):
+            self.train("wrong_branch", 1)
+        self.config["benchmark"].update(guidance_mode="cfg", guidance_scale=0.0)
+        path = self.train("unconditional", 2)
+        args = ["--checkpoint", str(path)]
+        with patch("scripts.eval_benchmark.setup_runtime", return_value=self.runtime), redirect_stderr(StringIO()):
+            output = StringIO()
+            with redirect_stdout(output):
+                evaluate([*args, "--guidance-scale", "0"])
+            self.assertEqual(json.loads(output.getvalue())["metrics"]["benchmark_action_gap"], 0.0)
+            for override in (["--guidance-mode", "conditional"], ["--guidance-scale", "1"], ["--guidance-scale", "2"]):
+                with self.subTest(override=override), self.assertRaises(SystemExit), redirect_stdout(StringIO()):
+                    evaluate([*args, *override])
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        options = {"teacher_checkpoint": path}
+        self.assertIsNotNone(load_velocity_distillation({**options, "mode": "cfg", "guidance_scale": 0.0}, cfg, self.runtime))
+        self.assertIsNotNone(build_dmd({**options, "mode": "dmd"}, CausalVideoDiT(cfg), self.runtime, guidance_scale=0.0))
+        with self.assertRaisesRegex(ValueError, "dropped every action"):
+            load_velocity_distillation({**options, "mode": "cfg", "guidance_scale": 1.0}, cfg, self.runtime)
+        self.config["model"]["action_dropout"] = 0.0
+        self.config["benchmark"]["guidance_scale"] = 1.0
+        path = self.train("conditional", 1)
+        self.assertIsNotNone(load_velocity_distillation(
+            {"teacher_checkpoint": path, "mode": "cfg", "guidance_scale": 1.0}, cfg, self.runtime,
+        ))
 
     def test_active_cfg_beats_stale_sampler_metadata_on_both_load_paths(self):
         teacher = self.train("teacher", 1)

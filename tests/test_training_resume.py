@@ -42,6 +42,27 @@ def _tiny_config(output_dir: Path) -> dict:
 
 
 class TrainingResumeTest(TestCase):
+    def test_empty_fork_is_rejected_before_creating_run_artifacts_and_can_retry(self):
+        with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
+            root = Path(directory)
+            recipe, source, fork = root / "train.yaml", root / "source", root / "fork"
+            config = _tiny_config(source)
+            recipe.write_text(yaml.safe_dump(config))
+            args = ["--config", str(recipe)]
+            main(args)
+            args.extend(["--resume", str(source / "ckpt_000001.pt")])
+            config["train"]["output_dir"] = str(fork)
+            for steps in (0, 1):
+                config["train"]["max_steps"] = steps
+                recipe.write_text(yaml.safe_dump(config))
+                with self.assertRaisesRegex(ValueError, "max_steps"):
+                    main(args)
+                self.assertFalse(fork.exists())
+            config["train"]["max_steps"] = 2
+            recipe.write_text(yaml.safe_dump(config))
+            main(args)
+            self.assertTrue((fork / "ckpt_000002.pt").is_file())
+
     def test_foreign_checkpoint_cannot_roll_back_an_existing_run(self):
         with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
             root = Path(directory)

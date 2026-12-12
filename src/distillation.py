@@ -7,9 +7,11 @@ import re
 
 import torch
 
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
+from src.ema import ema_history
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
 from src.model import CausalVideoDiT, DiTConfig
 from src.noise import euler_timesteps
+from src.pusht_provenance import CheckpointSources, capture_checkpoint_sources
 from src.runtime import RuntimeContext
 
 
@@ -29,6 +31,7 @@ class VelocityDistillation:
     init_from_teacher: bool = False
     on_policy_euler_prob: float = 0.0
     teacher_sha256: str | None = None
+    sources: CheckpointSources | None = None
 
     @property
     def identity(self) -> dict:
@@ -171,10 +174,32 @@ def is_standard_teacher(checkpoint: Mapping) -> bool:
     return checkpoint.get("dmd") is None and not (isinstance(recipe, Mapping) and recipe.get("mode") == "dmd")
 
 
-def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig) -> bool:
+def checkpoint_action_dropout(checkpoint: Mapping, weights_key: str, model_cfg: DiTConfig | None = None) -> float:
+    """Resolve the selected weights' actual branch policy, including unchanged inherited EMA weights."""
+    if weights_key == "ema" and "ema_effective_action_dropout" in checkpoint:
+        return checkpoint["ema_effective_action_dropout"]
+    if "effective_action_dropout" in checkpoint:
+        return checkpoint["effective_action_dropout"]
+    if not is_standard_teacher(checkpoint):
+        return 0.0
+    return (model_cfg or DiTConfig.from_mapping(checkpoint["config"]["model"])).action_dropout
+
+
+def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig, weights_key: str = "ema") -> bool:
     """Check the actual training objective before using separate CFG branches."""
-    dropout = checkpoint.get("effective_action_dropout", model_cfg.action_dropout)
+    dropout = checkpoint_action_dropout(checkpoint, weights_key, model_cfg)
     return is_standard_teacher(checkpoint) and type(dropout) in (int, float) and 0.0 < dropout < 1.0
+
+
+def validate_checkpoint_guidance(
+    checkpoint: Mapping, model_cfg: DiTConfig, scale: float, context: str, *, weights_key: str, require_standard: bool = False,
+) -> None:
+    """Legacy single-pass students can have an obsolete dropout in their recipe."""
+    standard = is_standard_teacher(checkpoint)
+    if not standard and (require_standard or scale != 1.0):
+        raise ValueError(f"{context} requires a standard teacher with action_dropout and no baked sampling policy.")
+    dropout = checkpoint_action_dropout(checkpoint, weights_key, model_cfg)
+    validate_guidance_branches(dropout, scale, context)
 
 
 @torch.no_grad()
@@ -281,15 +306,18 @@ def load_frozen_teacher(
     teacher_weights = state.get(weights_key)
     if not isinstance(teacher_weights, Mapping) or not teacher_weights:
         raise ValueError(f"Teacher checkpoint {checkpoint} has no {weights_key!r} weights.")
+    if weights_key == "ema" and ema_history(state) == (0, "random"):
+        raise ValueError(
+            f"The EMA in {checkpoint} has never been updated. Choose a later checkpoint "
+            "or select teacher_weights: model for trained model weights."
+        )
 
     try:
         teacher_cfg = DiTConfig.from_mapping(model_config)
     except (AssertionError, TypeError, ValueError, ArithmeticError) as exc:
         raise ValueError(f"Invalid model configuration in teacher checkpoint {checkpoint}.") from exc
 
-    # Older CFG and Euler checkpoints saved the recipe's dropout even though training disabled it.
-    default_dropout = teacher_cfg.action_dropout if is_standard_teacher(state) else 0.0
-    dropout = state.get("effective_action_dropout", default_dropout)
+    dropout = checkpoint_action_dropout(state, weights_key, teacher_cfg)
     if type(dropout) not in (int, float) or not 0.0 <= dropout <= 1.0:
         raise ValueError(f"Invalid effective action_dropout in teacher checkpoint {checkpoint}.")
     if require_conditional and dropout == 1.0:
@@ -372,18 +400,16 @@ def load_velocity_distillation(
 
     teacher, state, digest = load_frozen_teacher(
         checkpoint, weights_key, student_cfg,
-        require_conditional=mode != "velocity" or student_cfg.action_dropout < 1.0,
+        require_conditional=student_cfg.action_dropout < 1.0 if mode == "velocity" else guidance_scale != 0.0,
         require_null=mode == "velocity" and student_cfg.action_dropout > 0.0,
     )
     saved_config = state["config"]
     if mode == "velocity" and not is_standard_teacher(state):
         raise ValueError("Velocity distillation requires a standard flow teacher without a baked sampling policy.")
     if mode == "cfg":
-        if not supports_cfg_teacher(state, teacher.cfg):
-            raise ValueError(
-                f"CFG distillation requires a standard teacher with effective action_dropout strictly between "
-                f"0 and 1, without distilled guidance or Euler steps: {checkpoint}."
-            )
+        validate_checkpoint_guidance(
+            state, teacher.cfg, guidance_scale, "CFG distillation", weights_key=weights_key, require_standard=True,
+        )
     elif mode == "euler":
         guidance_scale = distilled_guidance_scale(saved_config)
         if "guidance_scale" in config and _euler_guidance_scale(config) != guidance_scale:
@@ -398,4 +424,5 @@ def load_velocity_distillation(
     return VelocityDistillation(
         teacher.to(rt.device), weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale,
         teacher_sampling_steps, init_from_teacher, on_policy_probability, teacher_sha256=digest,
+        sources=capture_checkpoint_sources(checkpoint, state),
     )

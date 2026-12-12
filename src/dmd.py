@@ -6,9 +6,10 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from src.distillation import is_standard_teacher, load_frozen_teacher, supports_cfg_teacher
+from src.distillation import is_standard_teacher, load_frozen_teacher, validate_checkpoint_guidance
 from src.guidance import cfg_velocity, validate_guidance_scale
 from src.model import CausalVideoDiT
+from src.pusht_provenance import CheckpointSources, capture_checkpoint_sources
 from src.runtime import RuntimeContext
 
 
@@ -26,6 +27,7 @@ class DMD:
     t_max: float
     dtype: torch.dtype
     fake_updates_per_student_step: int = 1
+    sources: CheckpointSources | None = None
 
     @property
     def identity(self) -> dict:
@@ -151,13 +153,13 @@ def build_dmd(
     if not t_min < t_max <= 1.0:
         raise ValueError("DMD requires 0 <= distillation.t_min < distillation.t_max <= 1.")
 
-    real, state, digest = load_frozen_teacher(checkpoint, weights_key, student.cfg)
+    real, state, digest = load_frozen_teacher(checkpoint, weights_key, student.cfg, require_conditional=scale != 0.0)
     if not is_standard_teacher(state):
         raise ValueError("DMD requires a standard flow-matching teacher without baked guidance or Euler distillation.")
-    if scale != 1.0 and not supports_cfg_teacher(state, real.cfg):
-        raise ValueError("DMD teacher CFG requires model.action_dropout strictly between 0 and 1 in the teacher checkpoint.")
+    validate_checkpoint_guidance(state, real.cfg, scale, "DMD teacher CFG", weights_key=weights_key)
+    sources = capture_checkpoint_sources(checkpoint, state)
     del state
 
     fake = deepcopy(student).requires_grad_(True).train().to(rt.device)
     return DMD(real.to(rt.device), fake, checkpoint, digest, weights_key, scale, weight, fake_lr, t_min, t_max, rt.dtype,
-               fake_updates_per_student_step=fake_updates)
+               fake_updates_per_student_step=fake_updates, sources=sources)

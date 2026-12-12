@@ -36,15 +36,20 @@ def build_plan(source, output, warmup, steps, processes="1", flex=False):
     shared.update(device="xla" if xla else "auto", dist_strategy="xla" if xla else "none",
                   log_every=1, val_every=total, val_batches=1, save_every=total,
                   max_steps=total, warmup_steps=warmup, ema_update_every=1)
+    # Different model constructors consume different amounts of randomness.
+    data = dict(source["data"])
+    data.setdefault("loader_seed", int(train.get("seed", 42)))
     base = dict(source["model"], spatial_attention="dense", quantization="none", vsa_backend="gather")
     plan = {}
 
     def add(name, model, batch, accumulation, workers="1"):
         DiTConfig.from_mapping(model)
         settings = dict(shared, batch_size=batch, grad_accum=accumulation, output_dir=str(output / name))
-        plan[name] = {"processes": workers, "config": {"model": model, "train": settings, "data": source["data"]}}
+        plan[name] = {"processes": workers, "config": {"model": model, "train": settings, "data": data}}
 
     if xla:
+        # Both microbatch layouts must start the next epoch at the same update.
+        data["epoch_clip_multiple"] = 8
         for workers in (("1", "all") if processes == "both" else (processes,)):
             for batch in (4, 8):
                 add(f"xla_{workers}_{batch}x{8 // batch}", base, batch, 8 // batch, workers)
@@ -90,6 +95,17 @@ def measure(job, run, records, checkpoint):
                        for key in ("step_time_ms", "train_loss", "grad_norm"))
                 or row["grad_norm"] < 0 or row["step_time_ms"] <= 0):
             raise ValueError(f"Invalid training measurement at step {row['step']}.")
+    # The last training loss was computed before the final optimizer update.
+    for key in ("val_loss", "val_ema_loss"):
+        value = records[-1].get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Missing or nonfinite final {key}.")
+    for key in ("model", "ema"):
+        state = checkpoint.get(key)
+        if not isinstance(state, dict) or not state or any(
+            not torch.is_tensor(tensor) or not torch.isfinite(tensor).all() for tensor in state.values()
+        ):
+            raise ValueError(f"Missing or nonfinite final {key} weights.")
     times = [row["step_time_ms"] for row in records[train["warmup_steps"]:]]
     rate = 1000 / statistics.mean(times)
     return {

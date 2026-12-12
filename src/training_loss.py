@@ -1,5 +1,6 @@
 """Flow and distillation losses shared by training and deterministic validation."""
 
+from functools import partial
 from itertools import islice
 
 import torch
@@ -186,6 +187,7 @@ def evaluate_val_loss(
     ctx_aug_prob: float,
     max_ctx_noise: float,
     max_batches: int = 8,
+    *, unconditional: bool = False,
 ) -> tuple[float, float | None]:
     if max_batches < 1:
         raise ValueError("train.val_batches must be at least 1.")
@@ -194,6 +196,8 @@ def evaluate_val_loss(
     try:
         gen = torch.Generator(device="cpu").manual_seed(2026 + rt.data_rank)
         evaluate_ema = ema.ema_model is not None and rt.dist_strategy != "fsdp"
+        inherited = ema.inherited_dropout() if evaluate_ema else None
+        ema_unconditional = unconditional if inherited is None else inherited == 1.0
 
         total_loss = 0.0
         total_ema_loss = 0.0
@@ -209,15 +213,21 @@ def evaluate_val_loss(
                 valid_samples = min(valid_samples, local_sample_count - num_samples)
 
             gen_state = gen.get_state()
+            # Evaluation mode disables automatic dropout. Keep null-only models on their trained branch.
+            mask = None
+            if unconditional or ema_unconditional:
+                mask = torch.ones((x0.shape[0], 1, 1), dtype=torch.bool, device=rt.device)
             loss = compute_loss(
-                model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen, reduction="none"
+                partial(model, action_drop_mask=mask) if unconditional else model,
+                x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen, reduction="none"
             )
             total_loss += loss[:valid_samples].flatten(1).mean(1).sum().item()
 
             if evaluate_ema:
                 gen.set_state(gen_state)
                 ema_loss = compute_loss(
-                    ema.ema_model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen, reduction="none"
+                    partial(ema.ema_model, action_drop_mask=mask) if ema_unconditional else ema.ema_model,
+                    x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise, generator=gen, reduction="none"
                 )
                 total_ema_loss += ema_loss[:valid_samples].flatten(1).mean(1).sum().item()
 

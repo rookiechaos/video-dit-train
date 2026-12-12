@@ -1,7 +1,8 @@
 """Track the training split independently of the paths used to stage PushT caches."""
 
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -37,10 +38,19 @@ def load_cache_item(path: Path) -> dict:
     return item
 
 
+def _check_normalization(manifest: dict) -> None:
+    # Older caches may omit the normalization record entirely.
+    if "action_normalization" in manifest:
+        normalization = manifest["action_normalization"]
+        if not isinstance(normalization, dict) or normalization.get("fit_split") != "train":
+            raise ValueError("The cache must normalize actions using the training split (action_normalization.fit_split=train).")
+
+
 def manifest_episodes(manifest: dict, *, require_test: bool = True) -> dict[str, dict[int, dict]]:
     """Validate disjoint episode membership before inspecting individual windows."""
     if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
         raise ValueError("Unsupported cache manifest version.")
+    _check_normalization(manifest)
     splits = manifest.get("splits")
     if not isinstance(splits, dict):
         raise ValueError("The cache manifest must record train, val, and test episode membership.")
@@ -143,8 +153,25 @@ def validate_episode_files(
             raise ValueError(f"Held-out episode {path} does not contain the complete frame range in the manifest.")
 
 
-def _checkpoint_sources(path: Path, state: dict) -> tuple[list[str], list[int], bool]:
-    """Use frozen checkpoint metadata or the original launcher record for legacy weights."""
+@dataclass(frozen=True)
+class CheckpointSources:
+    """Keep the evidence associated with loaded weights after releasing their checkpoint."""
+
+    path: Path
+    manifest_sha256s: frozenset[str] = frozenset()
+    train_episode_ids: frozenset[int] = frozenset()
+    verified: bool = False
+
+    def check(self, manifest_sha256: str | None, held_out: set[int]) -> None:
+        if overlap := held_out.intersection(self.train_episode_ids):
+            raise ValueError(f"Checkpoint {self.path} trained on held-out episodes {sorted(overlap)}.")
+        if manifest_sha256 is not None and self.manifest_sha256s - {manifest_sha256}:
+            raise ValueError(f"Checkpoint {self.path} was trained with a different PushT cache manifest.")
+
+
+def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSources:
+    """Use the state already loaded for training, or the launcher record for legacy weights."""
+    path = Path(path).resolve()
     if "cache_provenance" in state:
         record = state["cache_provenance"]
         if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1:
@@ -159,16 +186,17 @@ def _checkpoint_sources(path: Path, state: dict) -> tuple[list[str], list[int], 
         # A relocated or replaced data_dir says nothing about what these weights saw.
         manifest = checkpoint_run_dir(path) / "run_manifest.json"
         if "run_id" in state or not manifest.is_file():
-            return [], [], False
+            return CheckpointSources(path)
         run = json.loads(manifest.read_bytes())
         cache = run.get("cache") if isinstance(run, dict) else None
         if not isinstance(cache, dict) or "cache_manifest_sha256" not in cache:
-            return [], [], False
+            return CheckpointSources(path)
         digests, episodes, verified = [cache["cache_manifest_sha256"]], [], True
-    if (not isinstance(digests, list) or not digests
+    # A custom cache can record observed training IDs without a manifest or verified split.
+    if (not isinstance(digests, list) or (not digests and (verified or not episodes))
             or any(not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d) for d in digests)):
         raise ValueError(f"Invalid cache manifest digest in the training record for {path}.")
-    return digests, episodes, verified
+    return CheckpointSources(path, frozenset(digests), frozenset(episodes), verified)
 
 
 def _held_out(membership: dict[str, dict[int, dict]]) -> set[int]:
@@ -182,17 +210,41 @@ def _split_manifest(cache: Path) -> tuple[dict, str] | None:
     raw = manifest_path.read_bytes()
     manifest = json.loads(raw)
     if not isinstance(manifest, dict) or "splits" not in manifest:
+        if isinstance(manifest, dict):
+            _check_normalization(manifest)
         return None  # An unrelated custom cache manifest cannot attest to PushT membership.
     return manifest, hashlib.sha256(raw).hexdigest()
 
 
-def _training_split(dataset: CachedVideoActionDataset) -> tuple[str, set[int], set[int]] | None:
+def _observed_episodes(files: Iterable[Path]) -> set[int]:
+    """A missing manifest cannot hide known episode IDs, even in an exploratory run."""
+    observed = set()
+    for path in files:
+        episode = load_cache_item(path).get("episode_index")
+        if episode is not None:
+            if type(episode) is not int or episode < 0:
+                raise ValueError(f"Invalid episode_index in {path}.")
+            observed.add(episode)
+    return observed
+
+
+def _training_split(
+    dataset: CachedVideoActionDataset, benchmark_enabled: bool,
+) -> tuple[str | None, set[int], set[int]]:
     if not dataset.files:
-        return None
+        return None, set(), set()
     cache = dataset.files[0].parent.parent
     record = _split_manifest(cache)
     if record is None:
-        return None
+        episodes = _observed_episodes(dataset.files)
+        held_out = set()
+        if benchmark_enabled:
+            for split in ("val", "test"):
+                for directory, pattern in ((cache / split, "clip_*.pt"), (cache / "episodes" / split, "episode_*.pt")):
+                    held_out.update(_observed_episodes(p for p in directory.glob(pattern) if p.is_file()))
+            if overlap := episodes & held_out:
+                raise ValueError(f"Training cache {cache} contains held-out episodes {sorted(overlap)}.")
+        return None, episodes, held_out
     manifest, digest = record
     membership = manifest_episodes(manifest, require_test=False)
     episodes = validate_clip_windows(dataset.files, "train", manifest, membership["train"])
@@ -204,25 +256,30 @@ def _training_split(dataset: CachedVideoActionDataset) -> tuple[str, set[int], s
 
 
 def training_cache_provenance(
-    dataset: CachedVideoActionDataset, *, parents: Iterable[str | Path | None] = (), benchmark_enabled: bool = False,
+    dataset: CachedVideoActionDataset, *, parents: Iterable[CheckpointSources | str | Path | None] = (),
+    benchmark_enabled: bool = False,
 ) -> dict | None:
     """Capture actual training episodes, including sources of resumed, initialized or teacher weights."""
-    split = _training_split(dataset)
-    current_digest, episodes, held_out = split if split else (None, set(), set())
-    digests = {current_digest} if current_digest is not None else set()
-    verified = split is not None
-    # Even an intermediate run without a manifest must retain known conflicts from its parents.
+    # Standalone provenance checks can take paths. Training passes sources captured at weight load.
+    sources = []
     for parent in parents:
-        if parent is not None:
+        if isinstance(parent, (str, Path)):
             path = Path(parent).resolve()
-            sources, ids, known = _checkpoint_sources(path, load_cache_item(path))
-            if benchmark_enabled and split is not None:
-                # Do not select a best checkpoint on trajectories already seen by a parent.
-                _check_sources(path, sources, ids, current_digest, held_out)
-            digests.update(sources)
-            episodes.update(ids)
-            verified = verified and known
-    if not digests:
+            parent = capture_checkpoint_sources(path, load_cache_item(path))
+        if parent is not None:
+            sources.append(parent)
+    current_digest, episodes, held_out = _training_split(dataset, benchmark_enabled)
+    digests = {current_digest} if current_digest is not None else set()
+    verified = current_digest is not None
+    # Even an intermediate run without a manifest must retain known conflicts from its parents.
+    for parent in sources:
+        if benchmark_enabled:
+            # Do not select a best checkpoint on trajectories already seen by a parent.
+            parent.check(current_digest, held_out)
+        digests.update(parent.manifest_sha256s)
+        episodes.update(parent.train_episode_ids)
+        verified = verified and parent.verified
+    if not digests and not episodes:
         return None
     return {
         "version": 1,
@@ -233,27 +290,18 @@ def training_cache_provenance(
     }
 
 
-def _check_sources(
-    checkpoint: Path, digests: list[str], episodes: list[int], manifest_sha256: str | None, held_out: set[int],
-) -> None:
-    if overlap := held_out.intersection(episodes):
-        raise ValueError(f"Checkpoint {checkpoint} trained on held-out episodes {sorted(overlap)}.")
-    if manifest_sha256 is not None and any(digest != manifest_sha256 for digest in digests):
-        raise ValueError(f"Checkpoint {checkpoint} was trained with a different PushT cache manifest.")
-
-
 def verify_training_split(
     checkpoint: Path, state: dict, manifest_sha256: str, held_out: set[int], *, allow_unverified: bool,
 ) -> bool:
     """Reject known conflicts even when legacy weights without evidence are allowed."""
-    digests, episodes, verified = _checkpoint_sources(checkpoint, state)
-    _check_sources(checkpoint, digests, episodes, manifest_sha256, held_out)
-    if not verified and not allow_unverified:
+    sources = capture_checkpoint_sources(checkpoint, state)
+    sources.check(manifest_sha256, held_out)
+    if not sources.verified and not allow_unverified:
         raise ValueError(
             f"Cannot verify the training split of {checkpoint}. Supply the original run_manifest.json "
             "for legacy baseline checkpoints or use --allow-unverified-splits to record an unverified evaluation."
         )
-    return verified
+    return sources.verified
 
 
 def benchmark_split_metadata(
@@ -266,19 +314,11 @@ def benchmark_split_metadata(
     cache = Path(data_dir)
     record = _split_manifest(cache)
     if record is None:
-        digests, episodes, _ = _checkpoint_sources(checkpoint, state)
-        if digests and not allow_unverified:
+        sources = capture_checkpoint_sources(checkpoint, state)
+        if sources.train_episode_ids:
+            sources.check(None, _observed_episodes(dataset.files))
+        if sources.manifest_sha256s and not allow_unverified:
             raise ValueError("A checkpoint with cache provenance requires the evaluation cache_manifest.json.")
-        if episodes:
-            # A missing manifest cannot conceal a known overlap, even in an exploratory run.
-            observed = set()
-            for path in dataset.files:
-                episode = load_cache_item(path).get("episode_index")
-                if episode is not None:
-                    if type(episode) is not int or episode < 0:
-                        raise ValueError(f"Invalid episode_index in {path}.")
-                    observed.add(episode)
-            _check_sources(checkpoint, digests, episodes, None, observed)
         return {"training_split_verified": False}
 
     manifest, digest = record
