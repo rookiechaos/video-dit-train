@@ -16,6 +16,11 @@ from src.runtime import NoOpScaler, RuntimeContext
 from train import compute_loss, main
 
 
+_REPLAY_FIELDS = (
+    "model", "ema", "ema_updates", "ema_initialization", "action_branch_counts", "optimizer", "scheduler", "exact_training",
+)
+
+
 def _cpu_runtime(*, seed, **_options) -> RuntimeContext:
     random.seed(seed)
     np.random.seed(seed)
@@ -106,7 +111,7 @@ class ExactTrainingResumeTest(TestCase):
             with self.subTest(step=step):
                 expected = self.read_checkpoint(uninterrupted, step)
                 actual = self.read_checkpoint(fork, step)
-                for key in ("model", "ema", "optimizer", "scheduler", "exact_training"):
+                for key in _REPLAY_FIELDS:
                     self.assert_state_equal(actual[key], expected[key])
                 filename = f"ckpt_{step:06d}.benchmark.json"
                 actual_report = json.loads((fork / filename).read_text(encoding="utf-8"))
@@ -136,7 +141,7 @@ class ExactTrainingResumeTest(TestCase):
             self.assertEqual(row["train_quantization"], "w8a8")
             self.assertEqual(row["euler_step_counts"], [2, 2])
             expected, actual = self.read_checkpoint(original, step), self.read_checkpoint(fork, step)
-            for key in ("model", "ema", "ema_schedule", "optimizer", "scheduler", "exact_training"):
+            for key in (*_REPLAY_FIELDS, "ema_schedule"):
                 self.assert_state_equal(actual[key], expected[key])
             self.assertEqual(actual["benchmark"]["selection"]["weights"], "ema")
             with (
@@ -161,3 +166,65 @@ class ExactTrainingResumeTest(TestCase):
         self.config["train"].update(lr=0.01, output_dir=str(self.root / "fork"))
         with self.assertRaisesRegex(ValueError, "Exact resume needs the original training settings"):
             self.run_training(resume=checkpoint)
+
+    def test_exact_resume_rejects_changed_runtime_and_blob_trajectories_without_a_benchmark(self):
+        self.config["train"]["max_steps"] = 2
+        self.config["benchmark"]["enabled"] = False
+        self.run_training()
+        checkpoint = self.root / "uninterrupted" / "ckpt_000001.pt"
+        fork = self.root / "fork"
+        self.config["train"]["output_dir"] = str(fork)
+        with patch("src.data._SYNTHETIC_TRAIN_SEED_START", 1001), self.assertRaisesRegex(ValueError, "synthetic"):
+            self.run_training(resume=checkpoint)
+        with (
+            patch("src.training_resume.torch.get_num_threads", return_value=torch.get_num_threads() + 1),
+            self.assertRaisesRegex(ValueError, "runtime settings"),
+        ):
+            self.run_training(resume=checkpoint)
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float64)
+        with self.assertRaisesRegex(ValueError, "runtime settings"):
+            self.run_training(resume=checkpoint)
+        self.assertFalse(fork.exists())
+
+    def test_exact_resume_requires_complete_teacher_ema_and_fp16_state(self):
+        self.config["train"].update(max_steps=2, ema_half_life_clips=8, ema_update_every=2)
+        self.run_training()
+        fork = self.root / "fork"
+        self.config["train"]["output_dir"] = str(fork)
+        for field, message in (
+            ("ema", "EMA weights"), ("ema_schedule", "EMA schedule"), ("scaler", "gradient scaler"),
+            ("action_branch_counts", "action_branch_counts"), ("ema_updates", "ema_updates"),
+            ("ema_initialization", "ema_initialization"),
+        ):
+            with self.subTest(field=field):
+                saved = self.read_checkpoint(self.root / "uninterrupted", 1)
+                if field == "scaler":
+                    saved["exact_training"]["identity"].update(device="cuda", dtype="torch.float16")
+                del saved[field]
+                checkpoint = self.root / f"without_{field}.pt"
+                torch.save(saved, checkpoint)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.run_training(resume=checkpoint)
+                self.assertFalse(fork.exists())
+
+    def test_legacy_exact_identity_is_checked_and_upgraded(self):
+        self.config["train"]["max_steps"] = 2
+        self.run_training()
+        original, fork = self.root / "uninterrupted", self.root / "fork"
+        saved = self.read_checkpoint(original, 1)
+        exact = saved["exact_training"]
+        del exact["identity"]["runtime"], exact["identity"]["synthetic"]
+        legacy = self.root / "legacy.pt"
+        self.config["train"]["output_dir"] = str(fork)
+        torch.save(saved, legacy)
+        with self.assertRaisesRegex(ValueError, "runtime settings"):
+            self.run_training(resume=legacy)
+        exact["version"] = 1
+        del saved["ema_updates"], saved["ema_initialization"], saved["action_branch_counts"]
+        torch.save(saved, legacy)
+        self.run_training(resume=legacy)
+        actual, expected = self.read_checkpoint(fork, 2), self.read_checkpoint(original, 2)
+        self.assertEqual(actual["exact_training"]["version"], 2)
+        for field in ("model", "ema", "optimizer", "scheduler", "exact_training"):
+            self.assert_state_equal(actual[field], expected[field])

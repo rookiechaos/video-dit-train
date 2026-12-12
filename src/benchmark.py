@@ -8,7 +8,7 @@ import torch
 from torch.utils.data import Dataset
 
 from src.counterfactual import COUNTERFACTUAL_METRICS, counterfactual_action_metrics
-from src.data import CachedVideoActionDataset, benchmark_data_identity
+from src.data import CachedEpisodeDataset, CachedVideoActionDataset, benchmark_data_identity, cache_file_version
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import DiTConfig
 from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_device
@@ -102,6 +102,13 @@ class BenchmarkResult:
     timing: dict[str, float | int | str] | None = None
 
 
+def _case_versions(dataset: Dataset, indices) -> tuple:
+    """Track the files fingerprinted for a live benchmark without retaining all frames in memory."""
+    if not isinstance(dataset, (CachedEpisodeDataset, CachedVideoActionDataset)) or not dataset.files:
+        return ()
+    return tuple(cache_file_version(dataset.files[index].stat()) for index in indices)
+
+
 @dataclass(frozen=True)
 class QualityBenchmark:
     dataset: Dataset
@@ -122,6 +129,7 @@ class QualityBenchmark:
     counterfactual: bool = False
     two_block_rollout: bool = False
     three_block_rollout: bool = False
+    case_versions: tuple = field(default=(), repr=False)
 
     @property
     def two_block_horizon(self) -> int:
@@ -159,6 +167,10 @@ class QualityBenchmark:
     def evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> dict[str, float | int]:
         return self.evaluate_cases(model, rt).metrics
 
+    def _check_cases(self) -> None:
+        if self.case_versions and self.case_versions != _case_versions(self.dataset, self.clip_indices):
+            raise ValueError("Benchmark cache changed after protocol creation. Restore the original data and restart.")
+
     @torch.no_grad()
     def evaluate_cases(
         self, model: torch.nn.Module, rt: RuntimeContext, *, measure_time: bool = False, kv_cache: bool = False,
@@ -183,12 +195,14 @@ class QualityBenchmark:
 
         if timer is not None:
             forecast = partial(timer.measure, forecast)
+        self._check_cases()
         was_training = model.training
         model.eval()
         try:
             result = self._evaluate(forecast, rt, timer=timer)
         finally:
             model.train(was_training)
+        self._check_cases()
         if timer is None:
             return result
         forwards_per_step = 1 if scale in (None, 0.0, 1.0) else 2
@@ -530,6 +544,7 @@ def build_quality_benchmark(
             raise ValueError("The quality benchmark requires unique case IDs.")
         noise_seeds = [(seed + index) % (1 << 64) for index in clip_indices]
 
+    case_versions = _case_versions(dataset, clip_indices)
     data_identity = None
     if version >= BENCHMARK_DATA_IDENTITY_VERSION or upgrade_protocol:
         frames = context_frames + max(prediction_frames, rollout_horizon, two_block_horizon, three_block_horizon)
@@ -545,6 +560,7 @@ def build_quality_benchmark(
     return QualityBenchmark(
         dataset=dataset,
         clip_indices=tuple(clip_indices),
+        case_versions=case_versions,
         case_ids=tuple(case_ids),
         noise_seeds=tuple(noise_seeds),
         every=_read_int(config, "every", 100),

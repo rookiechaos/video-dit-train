@@ -18,7 +18,7 @@ from src.benchmark import (
     build_quality_benchmark,
     resolve_benchmark_selection,
 )
-from src.benchmark_results import benchmark_record, write_json
+from src.benchmark_results import benchmark_record, verify_result_binding, weights_sha256, write_json
 from src.data import build_benchmark_dataset
 from src.distillation import (
     distilled_guidance_scale, distilled_sampling_steps, validate_checkpoint_guidance, validate_distillation_resume,
@@ -44,7 +44,7 @@ def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> N
         for index, (value, replayed) in enumerate(zip(expected, actual)):
             check_replay(value, replayed, rtol=rtol, atol=atol, field=f"{field}[{index}]")
         return
-    if isinstance(expected, float) and type(actual) in (int, float):
+    if type(expected) is float and type(actual) is float:
         if math.isfinite(expected) and math.isclose(actual, expected, rel_tol=rtol, abs_tol=atol):
             return
     elif type(expected) is type(actual) and expected == actual:
@@ -136,6 +136,8 @@ def _replay_weight_source(report: dict, benchmark_state: dict, protocol: dict) -
     selection = benchmark_state.get("selection")
     if selection != report.get("selection"):
         raise ValueError("The saved benchmark report and checkpoint disagree on selection settings.")
+    if selection is None and weights != "model":
+        raise ValueError("The default training benchmark uses model weights.")
     if selection is not None:
         if not isinstance(selection, dict):
             raise ValueError("The checkpoint has invalid benchmark selection settings.")
@@ -146,6 +148,21 @@ def _replay_weight_source(report: dict, benchmark_state: dict, protocol: dict) -
         if selection != resolved or weights != resolved["weights"]:
             raise ValueError("The saved benchmark report has inconsistent selection settings and weights.")
     return weights, selection
+
+
+def _verify_training_report(saved: dict, state: dict, weight_digest: str) -> None:
+    """Verify saved inputs exactly while still allowing cross-backend numerical replay."""
+    benchmark = state["benchmark"]
+    for field, value in (
+        ("schema_version", 1), ("step", state["step"]), ("split", "val"), ("protocol", benchmark["protocol"]),
+    ):
+        check_replay(saved[field], value, rtol=0, atol=0, field=field)
+    if "runtime" in benchmark:
+        # Compare the training metadata to the checkpoint, not the replay machine.
+        for field, value in benchmark["runtime"].items():
+            if field != "dist_strategy":
+                check_replay(saved["runtime"][field], value, rtol=0, atol=0, field=f"runtime.{field}")
+    verify_result_binding(saved, state, weight_digest)
 
 
 def _eval_tpu_worker(_index: int, argv: tuple[str, ...]) -> None:
@@ -268,6 +285,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             if saved_protocol is None:
                 raise ValueError(f"Checkpoint {checkpoint_path} does not contain a replay protocol.")
             saved = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict) or not isinstance(saved.get("runtime", {}), dict):
+                raise ValueError("Expected a saved training benchmark report.")
             weight_source, selection = _replay_weight_source(saved, benchmark_state, saved_protocol)
             if args.weights is not None and args.weights != weight_source:
                 raise ValueError(f"--check uses the saved {weight_source!r} weight source.")
@@ -280,6 +299,9 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         weights = state.get(weight_source)
         if not isinstance(weights, dict) or not weights:
             raise ValueError(f"Checkpoint {checkpoint_path} has no {weight_source!r} weights.")
+        weight_digest = weights_sha256(weights)
+        if args.check:
+            _verify_training_report(saved, state, weight_digest)
         if saved_protocol is not None:
             benchmark_cfg.update({field: saved_protocol[field] for field in _FORECAST_FIELDS if field in saved_protocol})
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
@@ -341,6 +363,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         )
         if reference_manifest is not None and reference_manifest != split_metadata.get("cache_manifest_sha256"):
             raise ValueError("The reference report belongs to a different evaluation cache manifest.")
+        if args.check and saved.get("training_split_verified") and not split_metadata.get("training_split_verified"):
+            raise ValueError("A verified training benchmark requires verified split evidence on replay.")
         benchmark = build_quality_benchmark(
             benchmark_cfg, dataset, model_cfg, cfg["train"]["batch_size"],
             protocol=protocol, upgrade_protocol=not args.check,
@@ -393,7 +417,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             return
         report = benchmark_record(
             checkpoint_path, state["step"], benchmark, result, rt, weights=weight_source, split=args.split,
-            quantization=model_cfg.quantization, selection=selection,
+            weight_digest=weight_digest, quantization=model_cfg.quantization, selection=selection,
         )
         report.update(split_metadata)
         _require_finite_scores(report["metrics"], "metrics")
@@ -403,7 +427,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         if result.timing is not None:
             report["timing"] = result.timing
         if args.check:
-            for field in ("schema_version", "step", "weights", "split", "protocol", "metrics", "cases"):
+            for field in ("metrics", "cases"):
                 check_replay(saved[field], report[field], rtol=args.rtol, atol=args.atol, field=field)
             print(f"Replay verified against {report_path}.", file=sys.stderr)
 
@@ -411,7 +435,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             print(json.dumps(report, indent=2, allow_nan=False))
         else:
             write_json(args.output, report)
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
 
 

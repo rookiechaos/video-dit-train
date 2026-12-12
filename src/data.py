@@ -2,6 +2,7 @@ from collections.abc import Sequence
 import hashlib
 from itertools import islice
 import math
+import os
 from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
@@ -44,10 +45,24 @@ def simulate_blob(actions: torch.Tensor, spatial_size: int, channels: int) -> to
     return torch.stack(frames, dim=1)
 
 
+def cache_file_version(info: os.stat_result) -> tuple[int, ...]:
+    """Detect replacement and in-place writes during one run without hashing every batch."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _load_cached_tensors(
-    path: Path, model_cfg: DiTConfig, *, mmap: bool = False,
+    path: Path, model_cfg: DiTConfig, *, mmap: bool = False, version: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    item = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    if version is None:
+        item = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    else:
+        # Inspect the open file that supplies the actual bytes, including in loader workers.
+        with path.open("rb") as reader:
+            if cache_file_version(os.fstat(reader.fileno())) != version:
+                raise ValueError(f"Cached clip changed after loader creation: {path}.")
+            item = torch.load(reader, map_location="cpu", weights_only=True)
+            if cache_file_version(os.fstat(reader.fileno())) != version:
+                raise ValueError(f"Cached clip changed during loading: {path}.")
     return _cached_tensors(item, path, model_cfg)
 
 
@@ -75,9 +90,9 @@ def _cached_tensors(item: object, path: Path, model_cfg: DiTConfig) -> tuple[tor
 
 
 def _load_cached_prefix(
-    path: Path, model_cfg: DiTConfig, frames: int, *, mmap: bool = False,
+    path: Path, model_cfg: DiTConfig, frames: int, *, mmap: bool = False, version: tuple[int, ...] | None = None,
 ) -> dict[str, torch.Tensor]:
-    latent, action = _load_cached_tensors(path, model_cfg, mmap=mmap)
+    latent, action = _load_cached_tensors(path, model_cfg, mmap=mmap, version=version)
     if latent.shape[1] < frames:
         raise ValueError(f"Cached sample {path} has {latent.shape[1]} frames. At least {frames} frames are required.")
     latent = latent[:, :frames].float()
@@ -97,6 +112,7 @@ class CachedVideoActionDataset(Dataset):
         self.m_cfg = m_cfg
         self.synthetic_frames = synthetic_frames if synthetic_frames is not None else m_cfg.num_frames
         self.files = []
+        self.versions = ()
 
         if data_dir:
             split_dir = Path(data_dir) / split
@@ -130,7 +146,8 @@ class CachedVideoActionDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         T = self.m_cfg.num_frames
         if self.files:
-            return _load_cached_prefix(self.files[idx], self.m_cfg, T)
+            version = self.versions[idx] if self.versions else None
+            return _load_cached_prefix(self.files[idx], self.m_cfg, T, version=version)
 
         g = torch.Generator().manual_seed(_synthetic_seed(self.split, idx))
         # Fixed-size draws preserve the original clip prefix when a rollout extends it.
@@ -341,6 +358,7 @@ def build_dataloader(
         num_samples=default_samples,
         m_cfg=m_cfg,
     )
+    ds.versions = tuple(cache_file_version(path.stat()) for path in ds.files)
     multiple = data.get("epoch_clip_multiple", 1) if is_train else 1
     if type(multiple) is not int or multiple < 1:
         raise ValueError("data.epoch_clip_multiple must be a positive integer.")

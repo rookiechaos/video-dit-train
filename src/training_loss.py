@@ -12,6 +12,7 @@ from src.guidance import cfg_velocity
 from src.history_training import GeneratedContext
 from src.model import TemporalKVCache, sample_action_drop_mask
 from src.runtime import all_reduce_sum
+from src.teacher_evidence import ActionBranchCounts
 from src.training_objectives import temporal_delta_loss
 
 
@@ -98,6 +99,7 @@ def compute_loss(
     temporal_delta_lags: tuple[int, ...] = (1,),
     euler_step_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
     on_policy_count: torch.Tensor | None = None,
+    branches: ActionBranchCounts | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -127,14 +129,23 @@ def compute_loss(
     student_xt = generated_context.replace(xt) if generated_context is not None else xt
     with torch.amp.autocast(device_type=x0.device.type, dtype=dtype, enabled=dtype != torch.float32):
         if history_cache is not None:
+            if branches is not None and history_cache.action_drop_mask is not None:
+                branches.observe(history_cache.action_drop_mask)
             future = slice(history_cache.frames, None)
             v_pred = model(student_xt[:, :, future], t[:, future], actions[:, future], history_cache=history_cache)
         elif distillation is None:
-            v_pred = model(student_xt, t, actions)
+            if branches is None:
+                v_pred = model(student_xt, t, actions)
+            else:
+                drop_mask = sample_action_drop_mask(actions, branches.dropout)
+                branches.observe(drop_mask)
+                v_pred = model(student_xt, t, actions, action_drop_mask=drop_mask)
         else:
             cfg_distillation = distillation.mode == "cfg"
             euler_distillation = distillation.mode == "euler"
             drop_mask = sample_action_drop_mask(actions, distillation.effective_action_dropout)
+            if branches is not None:
+                branches.observe(drop_mask)
             with torch.no_grad():
                 if cfg_distillation:
                     v_teacher = cfg_velocity(distillation.teacher, xt, t, actions, distillation.guidance_scale)

@@ -153,7 +153,9 @@ def build_dmd(
     if not t_min < t_max <= 1.0:
         raise ValueError("DMD requires 0 <= distillation.t_min < distillation.t_max <= 1.")
 
-    real, state, digest = load_frozen_teacher(checkpoint, weights_key, student.cfg, require_conditional=scale != 0.0)
+    real, state, digest = load_frozen_teacher(
+        checkpoint, weights_key, student.cfg, require_conditional=scale != 0.0, require_null=scale != 1.0,
+    )
     if not is_standard_teacher(state):
         raise ValueError("DMD requires a standard flow-matching teacher without baked guidance or Euler distillation.")
     validate_checkpoint_guidance(state, real.cfg, scale, "DMD teacher CFG", weights_key=weights_key)

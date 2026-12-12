@@ -322,7 +322,7 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
             directory = cache / split
             directory.mkdir()
             for index in range(2):
-                torch.save({"latent": torch.zeros(2, 16, 4, 4), "action": torch.zeros(16, 2),
+                torch.save({"latent": torch.full((2, 16, 4, 4), float(episode)), "action": torch.zeros(16, 2),
                             "episode_index": episode}, directory / f"clip_{index}.pt")
         checkpoint = self.save_checkpoint("source.pt", 1, self.options, data_dir=cache)
         state = torch.load(checkpoint, weights_only=True)
@@ -448,6 +448,10 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cached train clip .* outside its manifest split"):
             self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
         episode.update(episode_index=100)
+        torch.save(episode, clip)
+        with self.assertRaisesRegex(ValueError, "training window matches held-out"):
+            self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
+        episode["latent"] += 1
         torch.save(episode, clip)
         self.run_pusht(checkpoint=[checkpoint], data_dir=data_dir, output_dir=self.root / "reports")
 

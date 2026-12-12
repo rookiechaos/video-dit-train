@@ -69,7 +69,7 @@ class CheckpointSnapshotTest(TestCase):
                 folder.mkdir(parents=True)
                 for episode in entries:
                     index = episode["episode_index"]
-                    torch.save({"latent": torch.zeros(1, 8, 4, 4), "action": torch.zeros(8, 2),
+                    torch.save({"latent": torch.full((1, 8, 4, 4), float(index)), "action": torch.zeros(8, 2),
                                 "episode_index": index, "frame_index": torch.arange(8)}, folder / f"episode_{index:06d}.pt")
         raw = json.dumps(manifest).encode()
         (cache / "cache_manifest.json").write_bytes(raw)
@@ -131,3 +131,42 @@ class CheckpointSnapshotTest(TestCase):
         report = json.loads(summary.read_bytes())
         self.assertEqual(report["source_checkpoint"], str(self.source))
         self.assertEqual(report["source_sha256"], digest)
+        self.assertEqual(report["loader_seed"], report["training_seed"])
+        for arm in report["results"].values():
+            test_report = json.loads((self.output / arm["test_report"]).read_bytes())
+            self.assertEqual(arm["weights_sha256"], test_report["weights_sha256"])
+
+    def test_comparison_rejects_a_changed_training_clip_even_with_an_unchanged_test_protocol(self):
+        self.config["post_training"] = {"sampling_steps": 4}
+        cache = self.root / "cache"
+        self.config["data"] = {"data_dir": str(cache)}
+        for split, offset in (("train", 0), ("val", 2), ("test", 4)):
+            directory = cache / split
+            directory.mkdir(parents=True)
+            episodes = cache / "episodes" / split
+            episodes.mkdir(parents=True)
+            for i in range(2):
+                sample = {"latent": torch.full((1, 12, 4, 4), float(offset + i)), "action": torch.zeros(12, 2)}
+                torch.save(sample, directory / f"clip_{i}.pt")
+                if split != "train":
+                    torch.save(sample, episodes / f"episode_{i}.pt")
+        self.save()
+
+        def run(script, *args):
+            if script.name == "train.py":
+                train(list(args))
+            else:
+                evaluate(args)
+                torch.save({"latent": torch.full((1, 12, 4, 4), -1.0), "action": torch.ones(12, 2)},
+                           cache / "train" / "clip_0.pt")
+            return 0.1
+
+        with (
+            patch("scripts.eval_benchmark.setup_runtime", return_value=self.runtime),
+            patch("train.setup_runtime", return_value=self.runtime),
+            patch("scripts.compare_self_rollout._run", side_effect=run), redirect_stdout(StringIO()),
+            self.assertRaisesRegex(ValueError, "training clips changed"),
+        ):
+            _compare(Namespace(output_dir=self.output, checkpoint=self.source, config=None, num_samples=2,
+                               steps=1, rollout_horizon=4, allow_unverified_splits=False))
+        self.assertFalse((self.output / "summary.json").exists())

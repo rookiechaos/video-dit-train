@@ -35,11 +35,18 @@ class DistillationProvenanceTest(TestCase):
                           "sampling_steps": 1},
         }
 
-    def train(self, name, steps, *args):
+    def train(self, name, steps, *args, masks=None):
         recipe = self.root / "train.yaml"
         self.config["train"].update(max_steps=steps, output_dir=str(self.root / name))
         recipe.write_text(yaml.safe_dump(self.config), encoding="utf-8")
-        with redirect_stdout(StringIO()), patch("train.setup_runtime", return_value=self.runtime):
+        def balanced_mask(actions, dropout):
+            # Exercise both branches deterministically even in a two-clip smoke run.
+            return torch.tensor([dropout > 0, dropout == 1], device=actions.device).view(2, 1, 1)
+
+        with (
+            redirect_stdout(StringIO()), patch("train.setup_runtime", return_value=self.runtime),
+            patch("src.training_loss.sample_action_drop_mask", side_effect=balanced_mask if masks is None else masks),
+        ):
             main(["--config", str(recipe), *args])
         return self.root / name / f"ckpt_{steps:06d}.pt"
 
@@ -113,6 +120,80 @@ class DistillationProvenanceTest(TestCase):
         self.assertEqual(state["ema_updates"], 0)
         with self.assertRaisesRegex(ValueError, "never been updated"):
             load_velocity_distillation({"teacher_checkpoint": path}, DiTConfig.from_mapping(self.config["model"]), self.runtime)
+
+    def test_skips_and_zero_lr_do_not_turn_an_initializer_into_a_teacher(self):
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        with patch("train.torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
+            skipped = self.train("skipped", 2)
+        self.config["train"]["lr"] = 0.0
+        frozen = self.train("frozen", 1)
+        for path in (skipped, frozen):
+            state = torch.load(path, weights_only=True)
+            for key in ("model", "ema"):
+                self.assertEqual(state["action_branch_counts"][key], {"conditional": 0, "null": 0})
+            for mode in ("velocity", "cfg", "euler", "dmd"):
+                options = {"mode": mode, "teacher_checkpoint": path, "teacher_weights": "model"}
+                with self.subTest(path=path, mode=mode), self.assertRaisesRegex(ValueError, "no successful updates"):
+                    if mode == "dmd":
+                        build_dmd(options, CausalVideoDiT(cfg), self.runtime, guidance_scale=None)
+                    else:
+                        load_velocity_distillation(options, cfg, self.runtime)
+        # A weight-only export has no counters and can still have a constant output head.
+        state["model"]["unpatch.bias"].fill_(0.7)
+        torch.save({"config": state["config"], "ema": state["model"]}, frozen)
+        with self.assertRaisesRegex(ValueError, "zero output projection"):
+            load_velocity_distillation({"teacher_checkpoint": frozen}, cfg, self.runtime)
+
+    def test_branch_counts_follow_actual_successful_clips_and_ema_lag(self):
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        self.config["train"].update(grad_accum=2, ema_update_every=2, save_every=1)
+        keep = torch.zeros(2, 1, 1, dtype=torch.bool)
+        drop = ~keep
+        masks = [drop, drop, keep, keep, keep, drop, keep, keep]
+        with patch("train.torch.nn.utils.clip_grad_norm_", side_effect=[float("nan"), 1.0, 1.0, 1.0]):
+            last = self.train("coverage", 4, masks=masks)
+        second, third = [last.with_name(f"ckpt_{step:06d}.pt") for step in (2, 3)]
+        counts = torch.load(third, weights_only=True)["action_branch_counts"]
+        self.assertEqual(counts["model"], {"conditional": 6, "null": 2})
+        self.assertEqual(counts["ema"], {"conditional": 4, "null": 0})
+        for path in (second, third):
+            options = {"teacher_checkpoint": path, "mode": "cfg"}
+            with self.assertRaisesRegex(ValueError, "no null-action clips"):
+                load_velocity_distillation(options, cfg, self.runtime)
+            with self.assertRaisesRegex(ValueError, "no null-action clips"):
+                build_dmd({**options, "mode": "dmd"}, CausalVideoDiT(cfg), self.runtime, guidance_scale=2.0)
+            self.assertIsNotNone(load_velocity_distillation({**options, "guidance_scale": 1.0}, cfg, self.runtime))
+        self.assertIsNotNone(load_velocity_distillation({**options, "teacher_weights": "model"}, cfg, self.runtime))
+        self.assertIsNotNone(load_velocity_distillation({**options, "teacher_checkpoint": last}, cfg, self.runtime))
+        inherited = self.train("new", 1, "--init-from", str(third), masks=[keep, keep])
+        inherited_counts = torch.load(inherited, weights_only=True)["action_branch_counts"]
+        self.assertEqual(inherited_counts["model"], {"conditional": 10, "null": 2})
+        self.assertEqual(inherited_counts["ema"], counts["ema"])
+
+    def test_null_only_observations_and_corrupt_counts_cannot_claim_conditional_training(self):
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        path = self.train("null", 1, masks=[torch.ones(2, 1, 1, dtype=torch.bool)])
+        options = {"mode": "cfg", "teacher_checkpoint": path}
+        with self.assertRaisesRegex(ValueError, "no conditional clips"):
+            load_velocity_distillation(options, cfg, self.runtime)
+        self.assertIsNotNone(load_velocity_distillation({**options, "guidance_scale": 0.0}, cfg, self.runtime))
+        state = torch.load(path, weights_only=True)
+        for value in (True, -1, 0.5, None):
+            state["action_branch_counts"]["ema"]["conditional"] = value
+            torch.save(state, path)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "action_branch_counts"):
+                load_velocity_distillation(options, cfg, self.runtime)
+
+    def test_new_sampler_cannot_claim_training_from_a_previous_sampler(self):
+        baseline = self.train("flow", 1)
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        self.config["distillation"] = {"mode": "cfg", "teacher_checkpoint": str(baseline)}
+        self.config["train"]["ema_update_every"] = 3
+        child = self.train("cfg", 2, "--resume", str(baseline))
+        student = {"mode": "euler", "teacher_checkpoint": child}
+        with self.assertRaisesRegex(ValueError, "no successful updates"):
+            load_velocity_distillation(student, cfg, self.runtime)
+        self.assertIsNotNone(load_velocity_distillation({**student, "teacher_weights": "model"}, cfg, self.runtime))
 
     def test_single_branch_guidance_for_training_and_offline_evaluation(self):
         self.config["model"]["action_dropout"] = 1.0
@@ -264,10 +345,12 @@ class DistillationProvenanceTest(TestCase):
             return load_velocity_distillation(teacher, student_cfg, self.runtime)
 
         invalid_weights = {**state["ema"], "unpatch.bias": torch.full_like(state["ema"]["unpatch.bias"], float("nan"))}
+        incompatible = {**state["ema"], "unpatch.bias": state["ema"]["unpatch.bias"].long()}
         for invalid, message in (
             ({"step": 0}, "positive training step"),
             ({"effective_action_dropout": 1.0}, "dropped every action"),
             ({"ema": invalid_weights}, "Nonfinite"),
+            ({"ema": incompatible}, "floating-point"),
         ):
             torch.save({**state, **invalid}, path)
             for mode in ("velocity", "cfg", "euler", "dmd"):

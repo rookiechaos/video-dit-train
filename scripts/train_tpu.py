@@ -19,6 +19,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train Video DiT on a Cloud TPU VM with PyTorch/XLA")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--allow-unverified-splits", action="store_true",
+                        help="Permit missing parent split evidence for exploratory training")
     parser.add_argument(
         "--output-dir", type=Path, help="Write checkpoints and reports to this run directory",
     )
@@ -60,6 +62,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("The config must set train.device: xla.")
 
     train_args = ["--config", str(config_path)]
+    if args.allow_unverified_splits:
+        train_args.append("--allow-unverified-splits")
     if args.resume is not None:
         resume = args.resume.resolve()
         if not resume.is_file():

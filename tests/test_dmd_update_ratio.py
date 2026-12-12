@@ -32,6 +32,7 @@ class DMDUpdateRatioTest(TestCase):
         with torch.random.fork_rng(devices=[]), torch.no_grad():
             torch.manual_seed(9)
             teacher = CausalVideoDiT(model_config)
+            teacher.unpatch.weight.normal_(std=0.01)
             student = CausalVideoDiT(model_config)
             teacher.unpatch.bias.fill_(0.25)
         model = asdict(model_config)

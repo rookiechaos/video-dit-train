@@ -14,7 +14,7 @@ import yaml
 from scripts.eval_benchmark import main as evaluate_benchmark
 from scripts.eval_pusht import _run as evaluate_pusht, _validate_cache_splits
 from scripts.pusht_baseline import _cache_options, check_cache
-from src.data import CachedVideoActionDataset
+from src.data import CachedEpisodeDataset, CachedVideoActionDataset
 from src.model import DiTConfig
 from src.pusht_provenance import (
     benchmark_split_metadata, capture_checkpoint_sources, training_cache_provenance, verify_training_split,
@@ -145,6 +145,8 @@ class PushTProvenanceTest(TestCase):
         parent = training_cache_provenance(CachedVideoActionDataset(str(source), "train", 0, config))
         self.assertFalse(parent["verified"])
         self.assertEqual(parent["manifest_sha256s"], [])
+        self.assertEqual(set(parent["split_sha256s"]),
+                         {"train/clips", "val/clips", "test/clips", "val/episodes", "test/episodes"})
         self.assertEqual(parent["train_episode_ids"], [0, 1, 2, 3])
         frozen = capture_checkpoint_sources(self.root / "source.pt", {"cache_provenance": parent})
         parent["train_episode_ids"].clear()
@@ -170,10 +172,147 @@ class PushTProvenanceTest(TestCase):
         (cache / "cache_manifest.json").unlink()
         train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
         train.files[0].write_bytes((cache / "val" / "clip_000000.pt").read_bytes())
-        with self.assertRaisesRegex(ValueError, "contains held-out episodes"):
-            training_cache_provenance(train, benchmark_enabled=True)
+        for enabled in (False, True):
+            with self.assertRaisesRegex(ValueError, "contains held-out episodes"):
+                training_cache_provenance(train, benchmark_enabled=enabled)
+
+    def test_manifestless_split_fingerprint_includes_episode_assignment(self):
+        cache = self.make_cache("custom")
+        (cache / "cache_manifest.json").unlink()
+        train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
+        original = training_cache_provenance(train)
+        training_item = torch.load(train.files[0], weights_only=True)
+        torch.save({**training_item, "episode_index": 1}, train.files[0])
+        changed = training_cache_provenance(train)
+        self.assertEqual(original["train_window_sha256s"], changed["train_window_sha256s"])
+        self.assertNotEqual(original["split_sha256s"]["train/clips"], changed["split_sha256s"]["train/clips"])
+        path = cache / "test" / "clip_000000.pt"
+        torch.save({**torch.load(path, weights_only=True), "episode_index": 2}, path)
+        with self.assertRaisesRegex(ValueError, "Validation and test share episode IDs"):
+            training_cache_provenance(train)
+
+    def test_relabelled_clip_content_cannot_cross_splits_with_or_without_a_manifest(self):
+        cache = self.make_cache("relabelled")
+        train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
+        manifest = cache / "cache_manifest.json"
+        item = torch.load(cache / "val" / "clip_000000.pt", weights_only=True)
+        item["episode_index"] = 0
+        torch.save(item, train.files[0])
+        for check in (lambda: check_cache(self.config, cache),
+                      lambda: _validate_cache_splits(cache, json.loads(manifest.read_bytes())),
+                      lambda: training_cache_provenance(train, benchmark_enabled=True, allow_unverified=True)):
+            with self.assertRaisesRegex(ValueError, "training window matches held-out"):
+                check()
+        manifest.unlink()
+        del item["episode_index"]
+        torch.save(item, train.files[0])
+        for enabled in (False, True):
+            with self.assertRaisesRegex(ValueError, "training window matches held-out"):
+                training_cache_provenance(train, benchmark_enabled=enabled, allow_unverified=True)
+
+    def test_training_uses_the_consumed_rollout_prefix_for_leakage_checks(self):
+        cache = self.make_cache("cropped")
+        item = torch.load(cache / "val" / "clip_000000.pt", weights_only=True)
+        item["episode_index"] = 0
+        item["latent"][:, -1] += 5
+        torch.save(item, cache / "train" / "clip_000000.pt")
+        self.config["data"] = {"data_dir": str(cache)}
+        self.config["train"].update(output_dir=str(self.root / "run"), df_sampler_match_prob=1.0, rollout_context_frames=1)
+        recipe = self.root / "train.yaml"
+        recipe.write_text(yaml.safe_dump(self.config))
+        runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+        with (
+            patch("train.setup_runtime", return_value=runtime), redirect_stdout(StringIO()),
+            self.assertRaisesRegex(ValueError, "training window matches held-out"),
+        ):
+            main(["--config", str(recipe)])
+        self.assertFalse((self.root / "run").exists())
+
+    def test_training_membership_and_contents_follow_renamed_ancestor_windows_at_episode_offsets(self):
+        parent = self.make_cache("parent")
+        child = self.make_cache("child")
+        for cache in (parent, child):
+            (cache / "cache_manifest.json").unlink()
+        cfg = DiTConfig.from_mapping({**self.config["model"], "num_frames": 3})
+        training = CachedVideoActionDataset(str(parent), "train", 0, cfg)
+        source = torch.load(training.files[0], weights_only=True)
+        source["latent"] += 19
+        source["action"] = torch.arange(8).reshape(4, 2).float()
+        del source["episode_index"]
+        torch.save(source, training.files[0])
+        state = {"cache_provenance": training_cache_provenance(training)}
+        checkpoint = self.root / "parent.pt"
+        frozen = capture_checkpoint_sources(checkpoint, state)
+        child_train = CachedVideoActionDataset(str(child), "train", 0, cfg)
+        intermediate = training_cache_provenance(child_train, parents=(frozen,))
+        inherited = capture_checkpoint_sources(self.root / "child.pt", {"cache_provenance": intermediate})
+        held_out = CachedEpisodeDataset(str(child), "val", 6, cfg)
+        path = held_out.files[0]
+        item = torch.load(path, weights_only=True)
+        for count in (2, 3):
+            item["latent"][:, 1:1 + count] = source["latent"][:, :count]
+            item["action"][1:1 + count] = source["action"][:count]
+            # Match floating point values even after the cache is reserialized at another precision.
+            torch.save({**item, "latent": item["latent"].float()}, path)
+            if count == 2:
+                training_cache_provenance(child_train, parents=(inherited,), benchmark_enabled=True)
+        with self.assertRaisesRegex(ValueError, "training window matches held-out"):
+            training_cache_provenance(child_train, parents=(inherited,), benchmark_enabled=True, allow_unverified=True)
+        with self.assertRaisesRegex(ValueError, "training window matches held-out"):
+            benchmark_split_metadata(checkpoint, state, str(child), held_out, allow_unverified=True)
+
+    def test_unverified_parent_requires_exploratory_override_before_selecting_a_best(self):
+        cache = self.make_cache("cache")
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        training = CachedVideoActionDataset(str(cache), "train", 0, cfg)
+        legacy = capture_checkpoint_sources(self.root / "unknown.pt", {"run_id": "other"})
+        with self.assertRaisesRegex(ValueError, "allow-unverified-splits"):
+            training_cache_provenance(training, parents=(legacy,), benchmark_enabled=True)
+        record = training_cache_provenance(training, parents=(legacy,), benchmark_enabled=True, allow_unverified=True)
+        self.assertFalse(record["verified"])
+        path = cache / "cache_manifest.json"
+        manifest = json.loads(path.read_bytes())
+        del manifest["splits"]["test"]
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "outside the declared manifest"):
+            training_cache_provenance(training, benchmark_enabled=True, allow_unverified=True)
+
+    def test_same_manifest_cannot_hide_held_out_replacement_or_validation_test_copy(self):
+        cache = self.make_cache("source")
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        training = CachedVideoActionDataset(str(cache), "train", 0, cfg)
+        state = {"cache_provenance": training_cache_provenance(training, benchmark_enabled=True)}
+        val = CachedEpisodeDataset(str(cache), "val", 6, cfg)
+        episode = torch.load(val.files[0], weights_only=True)
+        episode["action"][-1, 0] = 0.5
+        torch.save(episode, val.files[0])
+        with self.assertRaisesRegex(ValueError, "val/episodes content differs"):
+            benchmark_split_metadata(self.root / "model.pt", state, str(cache), val, allow_unverified=True)
+        test = cache / "episodes" / "test" / "episode_000004.pt"
+        torch.save({**episode, "episode_index": 4}, test)
+        with self.assertRaisesRegex(ValueError, "Validation and test contain identical"):
+            _validate_cache_splits(cache, json.loads((cache / "cache_manifest.json").read_bytes()))
+
+    def test_legacy_membership_remains_readable_but_partial_new_records_fail_closed(self):
+        cache = self.make_cache("cache")
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        record = training_cache_provenance(CachedVideoActionDataset(str(cache), "train", 0, cfg))
+        path = self.root / "model.pt"
+        self.assertEqual(record["version"], 2)
+        legacy = {"version": 1, "verified": True, "manifest_sha256s": record["manifest_sha256s"],
+                  "train_episode_ids": record["train_episode_ids"]}
+        self.assertTrue(capture_checkpoint_sources(path, {"cache_provenance": legacy}).verified)
+        for key in ("train_window_sha256s", "split_sha256s", "current_manifest_sha256"):
+            partial = {k: v for k, v in record.items() if k != key}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "split content provenance"):
+                capture_checkpoint_sources(path, {"cache_provenance": partial})
+        manifest = cache / "cache_manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "preprocessing": {}}))
+        with self.assertRaisesRegex(ValueError, "must declare its splits"):
+            training_cache_provenance(CachedVideoActionDataset(str(cache), "train", 0, cfg))
 
     def test_checkpoint_replacement_cannot_substitute_clean_provenance_after_weight_load(self):
+        self.config["model"]["action_dropout"] = 0.0
         cache, source = self.make_cache("clean"), self.make_cache("overlap", train_count=6)
         runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
         recipe = self.root / "recipe.yaml"
@@ -246,6 +385,7 @@ class PushTProvenanceTest(TestCase):
             parent = output / "ckpt_000001.pt"
             state = torch.load(parent, weights_only=True)
             self.assertEqual(state["cache_provenance"]["train_episode_ids"], list(range(6)))
+            self.assertEqual(state["cache_provenance"]["verified"], cache == b)
             self.assertEqual(state["cache_provenance"]["current_manifest_sha256"],
                              hashlib.sha256((cache / "cache_manifest.json").read_bytes()).hexdigest())
             with self.assertRaisesRegex(ValueError, "trained on held-out"):

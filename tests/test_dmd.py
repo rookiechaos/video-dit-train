@@ -98,6 +98,7 @@ class DMDConfigTest(unittest.TestCase):
             hidden_dim=8, depth=1, num_heads=2, action_dim=2, action_dropout=0.2,
         )
         self.teacher = CausalVideoDiT(cfg)
+        torch.nn.init.normal_(self.teacher.unpatch.weight, std=0.01)
         self.student = CausalVideoDiT(replace(cfg, hidden_dim=16, action_dropout=0.0))
         self.config = {"mode": "dmd", "teacher_checkpoint": str(self.path)}
 

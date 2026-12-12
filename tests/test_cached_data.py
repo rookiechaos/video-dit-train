@@ -4,8 +4,9 @@ import unittest
 
 import torch
 
-from src.data import CachedEpisodeDataset, CachedVideoActionDataset
+from src.data import CachedEpisodeDataset, CachedVideoActionDataset, build_dataloader
 from src.model import DiTConfig
+from src.runtime import NoOpScaler, RuntimeContext
 
 
 class CachedDataValidationTest(unittest.TestCase):
@@ -28,6 +29,22 @@ class CachedDataValidationTest(unittest.TestCase):
 
     def read_episode(self):
         return CachedEpisodeDataset(str(self.data_dir), "val", 2, self.config)[0]
+
+    def test_training_and_validation_cannot_consume_a_replaced_clip(self):
+        rt = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+        cfg = {"data": {"data_dir": str(self.data_dir)}, "train": {"batch_size": 1}}
+        for split in ("train", "val"):
+            path = self.data_dir / split / self.clip.name
+            path.parent.mkdir(exist_ok=True)
+            sample = {"latent": torch.ones(2, 2, 4, 4), "action": torch.zeros(2, 2)}
+            torch.save(sample, path)
+            loader, _ = build_dataloader(cfg, self.config, rt, split)
+            torch.testing.assert_close(next(iter(loader))["latent"][0], sample["latent"])
+            replacement = path.with_suffix(".new")
+            torch.save({**sample, "latent": sample["latent"] + 1}, replacement)
+            replacement.replace(path)
+            with self.subTest(split=split), self.assertRaisesRegex(ValueError, "changed after loader creation"):
+                next(iter(loader))
 
     def test_rejects_incompatible_latent_and_action_shapes(self):
         valid_latent = torch.zeros(2, 3, 4, 4)

@@ -1,6 +1,7 @@
 """Training-time protocol, checkpoint selection and benchmark reports."""
 
 from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ from src.benchmark import (
     BENCHMARK_DATA_IDENTITY_VERSION, BENCHMARK_PROTOCOL_VERSION, BenchmarkResult, QualityBenchmark,
     benchmark_required_horizon, build_quality_benchmark, resolve_benchmark_selection,
 )
-from src.benchmark_results import benchmark_record, benchmark_runtime, write_json
+from src.benchmark_results import (
+    benchmark_record, benchmark_runtime, result_sha256, verify_result_binding, weights_sha256, write_json,
+)
 from src.data import build_benchmark_dataset
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
@@ -36,6 +39,22 @@ def _saved_protocol(record: dict) -> dict | None:
             and protocol.get("three_block_rollout") is True):
         return {**protocol, "version": BENCHMARK_PROTOCOL_VERSION}
     return protocol
+
+
+def _verify_best_report(path: Path, checkpoint: dict, best: dict) -> None:
+    """Discard a stale best if the checkpoint no longer reproduces its original sidecar."""
+    record = checkpoint["benchmark"]
+    if "result_sha256" not in record:
+        return
+    saved = json.loads(path.with_suffix(".benchmark.json").read_bytes())
+    weights = best.get("weights", "model")
+    if (not isinstance(saved, dict) or not isinstance(saved.get("protocol"), dict)
+            or saved["step"] != best["step"] or saved["split"] != "val"
+            or saved["weights"] != weights or _saved_protocol(saved) != _saved_protocol(record)
+            or saved.get("selection") != record.get("selection")
+            or saved["metrics"][best["metric"]] != best["value"]):
+        raise ValueError("The saved benchmark report disagrees with the best checkpoint.")
+    verify_result_binding(saved, checkpoint, weights_sha256(checkpoint[weights]))
 
 
 @dataclass
@@ -73,25 +92,24 @@ class TrainingBenchmark:
             path = checkpoint_run_dir(resume) / best["checkpoint"]
         if not path.is_file():
             return
-        if path.resolve() == resume:
-            if best["step"] != resume_step:
+        if path.resolve() == resume and best["step"] != resume_step:
+            return
+        try:
+            # Even a dense checkpoint may reference a best from an earlier sparse or QAT stage.
+            candidate = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            report = candidate.get("benchmark") or {}
+            recorded = report.get("best") or {}
+            if (_model_settings(DiTConfig.from_mapping(candidate["config"]["model"])) != settings
+                    or ("runtime" in report and report["runtime"] != self.runtime)
+                    or _saved_protocol(report) != protocol or candidate.get("step") != best["step"]
+                    or any(recorded.get(key) != best.get(key) for key in ("score_id", "step", "value", "metric", "split"))
+                    or recorded.get("weights", "model") != best.get("weights", "model")):
                 return
-        else:
-            try:
-                # Even a dense checkpoint may reference a best from an earlier sparse or QAT stage.
-                candidate = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-                report = candidate.get("benchmark") or {}
-                recorded = report.get("best") or {}
-                if (_model_settings(DiTConfig.from_mapping(candidate["config"]["model"])) != settings
-                        or ("runtime" in report and report["runtime"] != self.runtime)
-                        or _saved_protocol(report) != protocol or candidate.get("step") != best["step"]
-                        or any(recorded.get(key) != best.get(key) for key in ("score_id", "step", "value", "metric", "split"))
-                        or recorded.get("weights", "model") != best.get("weights", "model")):
-                    return
-            except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError) as exc:
-                if best.get("sha256"):
-                    raise ValueError(f"Inherited best checkpoint has changed: {path}.") from exc
-                return
+            _verify_best_report(path, candidate, best)
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError) as exc:
+            if best.get("sha256"):
+                raise ValueError(f"Inherited best checkpoint has changed: {path}.") from exc
+            return
         self.best = {**best, "checkpoint": os.path.relpath(path.resolve(), out_dir.resolve())}
         if self.explicit_selection:
             self.best["weights"] = self.selection["weights"]
@@ -108,7 +126,10 @@ class TrainingBenchmark:
         if result is not None:
             metric = self.selection["metric"]
             score = result.metrics[metric]
-            if math.isfinite(score) and (self.best is None or score < self.best["value"]):
+            # A finite short-horizon score cannot rescue a failed rollout elsewhere in the report.
+            if all(math.isfinite(value) for value in result.metrics.values()) and (
+                self.best is None or score < self.best["value"]
+            ):
                 # A rollback can reuse a filename, step and even a tied score with different weights.
                 self.best = {
                     "checkpoint": path.name, "step": step, "split": "val", "metric": metric,
@@ -117,6 +138,8 @@ class TrainingBenchmark:
                 if self.explicit_selection:
                     self.best["weights"] = self.selection["weights"]
         state = {"protocol": self.benchmark.protocol, "best": self.best, "runtime": self.runtime}
+        # A save without an evaluation must never adopt a sidecar from another run.
+        state["result_sha256"] = result_sha256(result.metrics, result.cases) if result is not None else None
         if self.explicit_selection:
             state["selection"] = self.selection
         return state
@@ -126,9 +149,13 @@ class TrainingBenchmark:
         *, cache_provenance: dict | None = None,
     ) -> None:
         if result is not None:
+            # Read only the selected CPU tensors from the saved full checkpoint, including on FSDP and TPU.
+            saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            digest = weights_sha256(saved[self.selection["weights"]])
+            del saved
             record = benchmark_record(
                 path, step, self.benchmark, result, rt, quantization=quantization,
-                weights=self.selection["weights"], selection=self.saved_selection,
+                weights=self.selection["weights"], weight_digest=digest, selection=self.saved_selection,
             )
             if "synthetic" not in (self.benchmark.data_identity or {}):
                 source = cache_provenance or {}

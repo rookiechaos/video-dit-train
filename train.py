@@ -39,6 +39,7 @@ from src.runtime import (
     setup_runtime,
     sync_device,
 )
+from src.teacher_evidence import ActionBranchCounts
 from src.training_benchmark import build_training_benchmark
 from src.training_loss import compute_loss, evaluate_val_loss, sample_df_timesteps
 from src.training_objectives import counterfactual_pair_loss, parse_temporal_delta_lags
@@ -68,6 +69,8 @@ def main(argv=None, *, tpu_worker: bool = False):
     checkpoint_input.add_argument("--init-from", type=str, help="Warm-start model and EMA weights with a new optimizer")
     parser.add_argument("--microbatch", choices=("4x2", "8x1"))
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--allow-unverified-splits", action="store_true",
+                        help="Permit missing parent split evidence for exploratory training")
     parser.add_argument("--gradient-check", choices=("host", "device"))
     parser.add_argument("--profile-warmup-steps", type=int)
     parser.add_argument("--profile-steps", type=int)
@@ -216,7 +219,12 @@ def _train(
         m_cfg, t_cfg, rt, seed=seed, init_state=init_state, resuming=args.resume is not None,
         distillation=distillation,
     )
+    effective_dropout = 0.0 if use_dmd else m_cfg.action_dropout
+    if distillation is not None:
+        effective_dropout = distillation.effective_action_dropout
+    branches = ActionBranchCounts(rt, effective_dropout)
     if init_state is not None:
+        branches.inherit(init_state)
         ema.initial_dropout = checkpoint_action_dropout(init_state, "ema" if init_state.get("ema") else "model")
         del init_state
         if rt.is_main:
@@ -224,6 +232,8 @@ def _train(
     learning_rate = float(t_cfg["lr"])
     if use_xla and (not math.isfinite(learning_rate) or learning_rate <= 0):
         raise ValueError("TPU training requires a finite, positive train.lr.")
+    if not math.isfinite(learning_rate) or learning_rate < 0:
+        raise ValueError("Training requires a finite, nonnegative train.lr.")
     optimizer_options = {"capturable": True, "foreach": False} if use_xla else {}
     optimizer_cls = XlaAdamW if gradient_check == "device" else torch.optim.AdamW
     optimizer = optimizer_cls(
@@ -268,6 +278,11 @@ def _train(
         resume_model_config = saved_config.get("model")
         if distillation is None and (inherited := inherited_sampler(saved_config)) is not None:
             cfg["post_training"] = inherited
+        # Counts for a different sampler cannot qualify a newly distilled student.
+        if (distilled_sampling_steps(saved_config), distilled_guidance_scale(saved_config)) == (
+            distilled_sampling_steps(cfg), distilled_guidance_scale(cfg),
+        ):
+            branches.inherit(checkpoint)
         del checkpoint
         if rt.is_main:
             print(f"[Resume] Restored model, EMA & optimizer at step {start_step}")
@@ -296,9 +311,6 @@ def _train(
     elif resumed_dmd is not None:
         raise ValueError("Resume a DMD checkpoint with its DMD config, or use --init-from to start a new run.")
 
-    effective_dropout = 0.0 if dmd is not None else m_cfg.action_dropout
-    if distillation is not None:
-        effective_dropout = distillation.effective_action_dropout
     evaluation = build_training_benchmark(
         cfg, m_cfg, val_loader.batch_size, rt, ema, replay=resumed_benchmark.get("protocol"),
         three_block_training=three_block_training, use_dmd=use_dmd,
@@ -398,12 +410,20 @@ def _train(
     ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
+    training_frames = m_cfg.num_frames
+    if dmd is not None:
+        training_frames = dmd_frames
+    elif sampler_noise is not None and sampler_noise.probability == 1.0 and (
+        student_sampling_steps is not None or "rollout_context_frames" in t_cfg or three_block_training
+    ):
+        training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     teacher = dmd if dmd is not None else distillation
     cache_provenance = None
     if rt.is_main:
         cache_provenance = training_cache_provenance(
             train_loader.dataset, parents=(parent_sources, teacher.sources if teacher is not None else None),
-            benchmark_enabled=evaluation is not None,
+            benchmark_enabled=evaluation is not None, allow_unverified=args.allow_unverified_splits,
+            training_frames=training_frames,
         )
     if exact_resume:
         exact_identity = exact_training_identity(
@@ -443,13 +463,6 @@ def _train(
     if not in_place_resume and run_id is not None:
         record_training_run(out_dir, run_id, rt)
 
-    training_frames = m_cfg.num_frames
-    if dmd is not None:
-        training_frames = dmd_frames
-    elif sampler_noise is not None and sampler_noise.probability == 1.0 and (
-        student_sampling_steps is not None or "rollout_context_frames" in t_cfg or three_block_training
-    ):
-        training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     patch_tokens_per_frame = (m_cfg.spatial_size // m_cfg.patch_size) ** 2
     local_batch_clips = train_loader.batch_size * grad_accum
     global_batch_clips = local_batch_clips * rt.data_world_size
@@ -566,7 +579,7 @@ def _train(
                         distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
                         history_cache=history_cache, temporal_delta_weight=temporal_delta_weight,
                         temporal_delta_lags=temporal_delta_lags, euler_step_stats=euler_step_stats,
-                        on_policy_count=on_policy_count,
+                        on_policy_count=on_policy_count, branches=branches,
                     )
                     if paired_micros is not None and paired_micros[micro_idx]:
                         pair_seed = (step_seed + 912 + micro_idx * rt.data_world_size + rt.data_rank) % (1 << 64)
@@ -601,11 +614,13 @@ def _train(
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
+        positive_lr = optimizer.param_groups[0]["lr"] > 0
         if device_schedule is not None:
             finite = torch.isfinite(grad_norm)
             optimizer.step_if_finite(finite, device_schedule.rate())
             device_schedule.advance(finite)
             ema.update(model, step, rt, finite=finite, global_batch_clips=global_batch_clips)
+            updated = finite
         else:
             # Materialize the reduced, clipped gradients together with the norm on XLA.
             dispatch_xla_step(rt)
@@ -616,9 +631,14 @@ def _train(
                 optimizer_step(optimizer, rt)
             rt.scaler.update()
 
-            if finite_grad and rt.scaler.get_scale() >= scale_before:
+            updated = finite_grad and rt.scaler.get_scale() >= scale_before
+            if updated:
                 scheduler.step()
                 ema.update(model, step, rt, global_batch_clips=global_batch_clips)
+        branches.finish_step(
+            local_batch_clips, success=updated, ema_due=step % ema.update_every == 0,
+            positive_lr=positive_lr,
+        )
 
         if measure_step:
             sync_device(rt)
@@ -741,6 +761,7 @@ def _train(
                 checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
                 benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint,
                 cache_provenance=cache_provenance, effective_action_dropout=effective_dropout,
+                action_branch_counts=branches.state_dict(),
                 distillation_identity=distillation.identity if distillation is not None else None, run_id=run_id,
             )
             if rt.is_main:

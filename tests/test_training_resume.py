@@ -154,7 +154,9 @@ class TrainingResumeTest(TestCase):
                     main(["--config", str(recipe), *args])
                 return root / name / f"ckpt_{config['train']['max_steps']:06d}.pt"
 
-            baseline = train("baseline")
+            # The two-clip fixture needs a successful update on both guidance branches.
+            with patch("src.training_loss.sample_action_drop_mask", return_value=torch.tensor([True, False]).view(2, 1, 1)):
+                baseline = train("baseline")
             self.assertEqual(torch.load(baseline, weights_only=True)["effective_action_dropout"], 0.9)
             cfg_teacher = {"mode": "cfg", "teacher_checkpoint": str(baseline)}
             self.assertIsNotNone(load_velocity_distillation(cfg_teacher, model_cfg, runtime))

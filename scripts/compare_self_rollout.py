@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from src.benchmark import benchmark_required_horizon
-from src.benchmark_results import write_json
+from src.benchmark_results import weights_sha256, write_json
 from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
@@ -85,6 +85,8 @@ def _build_config(source_config: dict, args: argparse.Namespace, *, source: tupl
     config = dict(template)
     config.pop("distillation", None)
     config.pop("post_training", None)
+    config["data"] = dict(template["data"])
+    config["data"].setdefault("loader_seed", int(train_config.get("seed", 42)))
     config["model"] = {**template["model"], "action_dropout": 0.0}
     config["train"] = {
         **train_config,
@@ -177,6 +179,7 @@ def _compare_snapshot(args: argparse.Namespace, source: Path, snapshot: Path, di
         "source_sha256": digest,
         "training_steps": args.steps,
         "training_seed": base["train"]["seed"],
+        "loader_seed": base["data"]["loader_seed"],
         "reported_horizons": horizons,
         "results": {},
     }
@@ -194,20 +197,34 @@ def _compare_snapshot(args: argparse.Namespace, source: Path, snapshot: Path, di
         config_path.write_text(yaml.safe_dump({**base, "train": train_config}, sort_keys=False), encoding="utf-8")
 
         print(f"[Comparison] Training {arm}", flush=True)
-        training_seconds = _run(ROOT / "train.py", "--config", str(config_path), "--init-from", str(snapshot))
+        split_options = ("--allow-unverified-splits",) if args.allow_unverified_splits else ()
+        training_seconds = _run(
+            ROOT / "train.py", "--config", str(config_path), "--init-from", str(snapshot), *split_options,
+        )
         checkpoint = run_dir / f"ckpt_{args.steps:06d}.pt"
+        trained = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        if trained["step"] != args.steps or trained["scheduler"]["last_epoch"] != args.steps:
+            raise ValueError(f"The {arm} comparison did not complete every requested optimizer update.")
+        if base["data"].get("data_dir"):
+            fingerprint = trained["cache_provenance"]["split_sha256s"]["train/clips"]
+            if suite.setdefault("training_clips_sha256", fingerprint) != fingerprint:
+                raise ValueError(f"The training clips changed between {ARMS[0]} and {arm}.")
+        trained_digest = weights_sha256(trained["model"])
+        del trained
         report_path = run_dir / "test.benchmark.json"
         if reference is None:
             evaluation_options = ("--rollout-horizon", str(args.rollout_horizon))
         else:
             evaluation_options = ("--protocol-from", str(reference_path))
-        if args.allow_unverified_splits:
-            evaluation_options += ("--allow-unverified-splits",)
         evaluation_seconds = _run(
             ROOT / "scripts" / "eval_benchmark.py", "--checkpoint", str(checkpoint), "--split", "test", "--weights", "model",
-            "--sampling-steps", str(SAMPLING_STEPS), "--output", str(report_path), *evaluation_options,
+            "--sampling-steps", str(SAMPLING_STEPS), "--output", str(report_path), *evaluation_options, *split_options,
         )
         report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report["weights"] != "model" or report["weights_sha256"] != trained_digest:
+            raise ValueError(f"The held-out report for {arm} did not score the trained model weights.")
+        if reference is not None and report["runtime"] != reference["runtime"]:
+            raise ValueError(f"The held-out runtime for {arm} differs from {ARMS[0]}.")
         metrics_path = run_dir / "metrics.jsonl"
         records = [json.loads(line) for line in metrics_path.read_text(encoding="utf-8").splitlines()]
         step_times = [row["step_time_ms"] for row in records if row.get("step_time_ms") is not None]
@@ -216,6 +233,7 @@ def _compare_snapshot(args: argparse.Namespace, source: Path, snapshot: Path, di
         scores = _scores(report["metrics"], horizons, per_case=False)
         result = {
             "checkpoint": str(checkpoint.relative_to(output)),
+            "weights_sha256": trained_digest,
             "config": str(config_path.relative_to(output)),
             "test_report": str(report_path.relative_to(output)),
             "training_metrics": str(metrics_path.relative_to(output)),

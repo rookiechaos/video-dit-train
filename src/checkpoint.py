@@ -215,6 +215,7 @@ def save_checkpoint(
     exact_training: dict | None = None,
     cache_provenance: dict | None = None,
     effective_action_dropout: float | None = None,
+    action_branch_counts: dict | None = None,
     distillation_identity: dict | None = None,
     run_id: str | None = None,
 ) -> None:
@@ -270,6 +271,8 @@ def save_checkpoint(
             state["exact_training"] = exact_training
         if cache_provenance is not None:
             state["cache_provenance"] = cache_provenance
+        if action_branch_counts is not None:
+            state["action_branch_counts"] = action_branch_counts
         if effective_action_dropout is not None:
             state["effective_action_dropout"] = effective_action_dropout
             inherited_dropout = ema.inherited_dropout()

@@ -13,6 +13,7 @@ from src.model import CausalVideoDiT, DiTConfig
 from src.noise import euler_timesteps
 from src.pusht_provenance import CheckpointSources, capture_checkpoint_sources
 from src.runtime import RuntimeContext
+from src.teacher_evidence import require_observed_branches
 
 
 DEFAULT_TEACHER_SAMPLING_STEPS = 8
@@ -188,6 +189,10 @@ def checkpoint_action_dropout(checkpoint: Mapping, weights_key: str, model_cfg: 
 def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig, weights_key: str = "ema") -> bool:
     """Check the actual training objective before using separate CFG branches."""
     dropout = checkpoint_action_dropout(checkpoint, weights_key, model_cfg)
+    try:
+        require_observed_branches(checkpoint, weights_key, conditional=True, null=True)
+    except ValueError:
+        return False
     return is_standard_teacher(checkpoint) and type(dropout) in (int, float) and 0.0 < dropout < 1.0
 
 
@@ -306,6 +311,8 @@ def load_frozen_teacher(
     teacher_weights = state.get(weights_key)
     if not isinstance(teacher_weights, Mapping) or not teacher_weights:
         raise ValueError(f"Teacher checkpoint {checkpoint} has no {weights_key!r} weights.")
+    if any(not torch.is_tensor(value) or not value.is_floating_point() for value in teacher_weights.values()):
+        raise ValueError(f"Expected floating-point {weights_key} teacher weights in {checkpoint}.")
     if weights_key == "ema" and ema_history(state) == (0, "random"):
         raise ValueError(
             f"The EMA in {checkpoint} has never been updated. Choose a later checkpoint "
@@ -324,9 +331,10 @@ def load_frozen_teacher(
         raise ValueError("The teacher dropped every action. Choose a teacher trained with action_dropout below 1.")
     if require_null and (not is_standard_teacher(state) or dropout == 0.0):
         raise ValueError(
-            "Velocity distillation with action dropout needs a teacher trained on the null-action branch. "
-            "Use a standard teacher with action dropout or set student model.action_dropout to 0."
+            "Distillation needs a standard teacher trained on the null-action branch with action_dropout > 0. "
+            "For conditional-only velocity distillation, set student model.action_dropout to 0."
         )
+    require_observed_branches(state, weights_key, conditional=require_conditional, null=require_null)
 
     mismatches = []
     for key in ("in_channels", "spatial_size", "action_dim"):
@@ -352,6 +360,10 @@ def load_frozen_teacher(
 
     if any(not torch.isfinite(parameter).all() for parameter in teacher.parameters()):
         raise ValueError(f"Nonfinite {weights_key} teacher weights in {checkpoint}.")
+    # A zero projection returns a constant velocity for every latent, time and action.
+    # This also covers old checkpoints and weight-only exports with no update history.
+    if not torch.count_nonzero(teacher.unpatch.weight):
+        raise ValueError(f"The {weights_key} teacher has a zero output projection in {checkpoint}.")
     with checkpoint.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     after = checkpoint.stat()
@@ -401,7 +413,7 @@ def load_velocity_distillation(
     teacher, state, digest = load_frozen_teacher(
         checkpoint, weights_key, student_cfg,
         require_conditional=student_cfg.action_dropout < 1.0 if mode == "velocity" else guidance_scale != 0.0,
-        require_null=mode == "velocity" and student_cfg.action_dropout > 0.0,
+        require_null=student_cfg.action_dropout > 0.0 if mode == "velocity" else guidance_scale != 1.0,
     )
     saved_config = state["config"]
     if mode == "velocity" and not is_standard_teacher(state):

@@ -20,7 +20,9 @@ import yaml
 from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
 from src.model import DiTConfig
-from src.pusht_provenance import checkpoint_run_dir, manifest_episodes, validate_clip_windows, validate_episode_files
+from src.pusht_provenance import (
+    SplitContents, checkpoint_run_dir, manifest_episodes, validate_clip_windows, validate_episode_files,
+)
 from src.runtime import sdpa_attention_context
 
 
@@ -114,9 +116,10 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         return item
 
     summaries = {}
+    contents = SplitContents(model.num_frames)
     for split, episodes in membership.items():
         files = sorted((cache / split).glob("clip_*.pt"))
-        validate_clip_windows(files, split, manifest, episodes, read=read_sample)
+        validate_clip_windows(files, split, manifest, episodes, read=read_sample, contents=contents)
         clip_count = len(files)
         summaries[split] = {"episodes": len(episodes), "clips": clip_count}
         if split == "train":
@@ -124,12 +127,13 @@ def check_cache(cfg: dict, cache: Path) -> dict:
                 raise ValueError("The cache must contain at least one full training microbatch.")
             continue
 
-        validate_episode_files(cache, split, episodes, read=read_sample)
+        validate_episode_files(cache, split, episodes, read=read_sample, contents=contents)
         required = benchmark["context_frames"] + benchmark_required_horizon(benchmark)
         eligible = sum(episode["frames"] >= required for episode in episodes.values())
         if eligible < 2:
             raise ValueError(f"{split} needs complete held-out episodes and at least two with {required} frames.")
         summaries[split]["eligible_rollout_episodes"] = eligible
+    contents.check()
     return {"cache_manifest_sha256": manifest_sha, "cache_sha256": digest.hexdigest(), "splits": summaries}
 
 

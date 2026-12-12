@@ -30,7 +30,7 @@ from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
 from src.pusht_provenance import (
-    load_cache_item, manifest_episodes, validate_clip_windows, validate_episode_files, verify_training_split,
+    SplitContents, load_cache_item, manifest_episodes, validate_clip_windows, validate_episode_files, verify_training_split,
 )
 from src.runtime import cleanup_runtime, setup_runtime
 from src.sampling import forecast_latents, rollout_latents
@@ -39,16 +39,19 @@ from src.sampling import forecast_latents, rollout_latents
 VIDEO_PANELS = ("reference", "forecast", "last_frame")
 
 
-def _validate_cache_splits(data_dir: Path, manifest: dict) -> set[int]:
+def _validate_cache_splits(data_dir: Path, manifest: dict, contents: SplitContents | None = None) -> set[int]:
     episodes = manifest_episodes(manifest)
+    if contents is None:
+        contents = SplitContents()
     for split in ("val", "test"):
-        validate_episode_files(data_dir, split, episodes[split])
+        validate_episode_files(data_dir, split, episodes[split], contents=contents)
 
     # An evaluation-only cache may omit sliding clips. Check their provenance when present.
     for split, membership in episodes.items():
         clips = sorted(path for path in (data_dir / split).glob("clip_*.pt") if path.is_file())
         if clips:
-            validate_clip_windows(clips, split, manifest, membership)
+            validate_clip_windows(clips, split, manifest, membership, contents=contents)
+    contents.check()
     return set(episodes["val"]) | set(episodes["test"])
 
 
@@ -198,7 +201,8 @@ def _run(args: argparse.Namespace) -> None:
     data_dir = args.data_dir.resolve()
     manifest_bytes = (data_dir / "cache_manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
-    held_out = _validate_cache_splits(data_dir, manifest)
+    contents = SplitContents()
+    held_out = _validate_cache_splits(data_dir, manifest, contents)
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     vae_cfg = manifest.get("vae")
     if not isinstance(vae_cfg, dict):
@@ -219,7 +223,7 @@ def _run(args: argparse.Namespace) -> None:
         identities[checkpoint] = checkpoint.stat()
         state = load_cache_item(checkpoint)
         verified[checkpoint] = verify_training_split(
-            checkpoint, state, manifest_sha256, held_out, allow_unverified=args.allow_unverified_splits,
+            checkpoint, state, manifest_sha256, held_out, allow_unverified=args.allow_unverified_splits, contents=contents,
         )
         policies[checkpoint] = (
             dict(state["config"].get("benchmark") or {}), (state.get("benchmark") or {}).get("selection"),
