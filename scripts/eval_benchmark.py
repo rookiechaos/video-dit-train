@@ -11,8 +11,11 @@ import torch
 from src.benchmark import (
     BENCHMARK_DATA_IDENTITY_VERSION,
     BENCHMARK_PROTOCOL_VERSION,
+    BENCHMARK_WEIGHTS,
     benchmark_required_horizon,
+    benchmark_selection_weights,
     build_quality_benchmark,
+    resolve_benchmark_selection,
 )
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
@@ -119,6 +122,25 @@ def _test_settings_from_validation(protocol: dict) -> dict:
     }
 
 
+def _replay_weight_source(report: dict, benchmark_state: dict, protocol: dict) -> tuple[str, dict | None]:
+    weights = report["weights"]
+    if weights not in BENCHMARK_WEIGHTS:
+        raise ValueError("The saved benchmark report has an invalid weight source.")
+    selection = benchmark_state.get("selection")
+    if selection != report.get("selection"):
+        raise ValueError("The saved benchmark report and checkpoint disagree on selection settings.")
+    if selection is not None:
+        if not isinstance(selection, dict):
+            raise ValueError("The checkpoint has invalid benchmark selection settings.")
+        resolved = resolve_benchmark_selection({
+            "selection_weights": selection.get("weights"),
+            "selection_metric": selection.get("metric"),
+        }, protocol)
+        if selection != resolved or weights != resolved["weights"]:
+            raise ValueError("The saved benchmark report has inconsistent selection settings and weights.")
+    return weights, selection
+
+
 def _eval_tpu_worker(_index: int, argv: tuple[str, ...]) -> None:
     main(argv, tpu_worker=True)
 
@@ -127,7 +149,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     parser = argparse.ArgumentParser(description="Evaluate a Video DiT checkpoint on a fixed benchmark split")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--split", choices=("val", "test"), default="val")
-    parser.add_argument("--weights", choices=("model", "ema"), default="model")
+    parser.add_argument("--weights", choices=BENCHMARK_WEIGHTS,
+                        help="Override configured benchmark weights outside replay (default: model)")
     parser.add_argument("--quantization", choices=QUANTIZATION_MODES,
                         help="Override the checkpoint's fake quantization mode")
     parser.add_argument("--guidance-mode", choices=("conditional", "cfg", "distilled"))
@@ -158,8 +181,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     argv = tuple(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
 
-    if args.check and (args.split != "val" or args.weights != "model"):
-        parser.error("--check requires --split val and --weights model.")
+    if args.check and args.split != "val":
+        parser.error("--check requires --split val.")
     if args.check and args.quantization is not None:
         parser.error("--check uses the saved quantization mode. Omit --quantization.")
     if args.check and args.ulysses_qkv_pack is not None:
@@ -220,9 +243,6 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     try:
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
         cfg = dict(state["config"])
-        weights = state.get(args.weights)
-        if not isinstance(weights, dict) or not weights:
-            raise ValueError(f"Checkpoint {checkpoint_path} has no {args.weights!r} weights.")
         if args.data_dir is not None:
             cfg["data"] = {**cfg["data"], "data_dir": args.data_dir}
 
@@ -231,15 +251,25 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             model_options = {**model_options, "quantization": args.quantization}
         model_cfg = DiTConfig.from_mapping(model_options)
         benchmark_cfg = {**(cfg.get("benchmark") or {}), "enabled": True}
-        saved_protocol = (state.get("benchmark") or {}).get("protocol")
+        benchmark_state = state.get("benchmark") or {}
+        saved_protocol = benchmark_state.get("protocol")
+        selection = None
         if args.check:
             if saved_protocol is None:
                 raise ValueError(f"Checkpoint {checkpoint_path} does not contain a replay protocol.")
             saved = json.loads(report_path.read_text(encoding="utf-8"))
+            weight_source, selection = _replay_weight_source(saved, benchmark_state, saved_protocol)
+            if args.weights is not None and args.weights != weight_source:
+                raise ValueError(f"--check uses the saved {weight_source!r} weight source.")
             check_replay(
                 saved.get("runtime", {}).get("quantization", "none"), model_cfg.quantization,
                 rtol=args.rtol, atol=args.atol, field="runtime.quantization",
             )
+        else:
+            weight_source = args.weights or benchmark_selection_weights(benchmark_cfg)
+        weights = state.get(weight_source)
+        if not isinstance(weights, dict) or not weights:
+            raise ValueError(f"Checkpoint {checkpoint_path} has no {weight_source!r} weights.")
         if saved_protocol is not None:
             benchmark_cfg.update({field: saved_protocol[field] for field in _FORECAST_FIELDS if field in saved_protocol})
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
@@ -334,8 +364,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         if not rt.is_main:
             return
         report = benchmark_record(
-            checkpoint_path, state["step"], benchmark, result, rt, weights=args.weights, split=args.split,
-            quantization=model_cfg.quantization,
+            checkpoint_path, state["step"], benchmark, result, rt, weights=weight_source, split=args.split,
+            quantization=model_cfg.quantization, selection=selection,
         )
         _require_finite_scores(report["metrics"], "metrics")
         _require_finite_scores(report["cases"], "cases")

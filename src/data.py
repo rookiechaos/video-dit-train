@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 import hashlib
+import math
 from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Dataset
@@ -46,6 +47,10 @@ def _load_cached_tensors(
     path: Path, model_cfg: DiTConfig, *, mmap: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     item = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    return _cached_tensors(item, path, model_cfg)
+
+
+def _cached_tensors(item: object, path: Path, model_cfg: DiTConfig) -> tuple[torch.Tensor, torch.Tensor]:
     if not isinstance(item, dict):
         raise ValueError(f"Cached sample {path} must contain a dictionary of latent and action tensors.")
     latent, action = item.get("latent"), item.get("action")
@@ -171,16 +176,29 @@ class CachedEpisodeDataset(Dataset):
 
 
 class EpisodeBalancedSampler(DistributedSampler):
-    """Draw a uniform episode and clip with replacement, then shard the draw stream."""
+    """Draw uniform episodes with replacement and optionally favor motion within each episode."""
 
-    def __init__(self, dataset: CachedVideoActionDataset, *, num_replicas: int, rank: int, seed: int):
+    def __init__(
+        self, dataset: CachedVideoActionDataset, *, num_replicas: int, rank: int, seed: int,
+        motion_sample_fraction: float = 0.0,
+    ):
         super().__init__(dataset, num_replicas=num_replicas, rank=rank, seed=seed)
         self.episode_sizes = self.episode_offsets = self.clip_indices = None
+        self.motion_sizes = self.motion_offsets = self.motion_indices = None
+        if (isinstance(motion_sample_fraction, bool) or not isinstance(motion_sample_fraction, (int, float))
+                or not 0 <= motion_sample_fraction <= 1):
+            raise ValueError("data.motion_sample_fraction must be a number between 0 and 1.")
+        self.motion_sample_fraction = motion_sample_fraction
         if dataset.is_synthetic:
             # Each independently generated clip is an episode.
+            if motion_sample_fraction:
+                raise ValueError("data.motion_sample_fraction requires cached training clips.")
             return
+        if motion_sample_fraction and dataset.m_cfg.num_frames < 2:
+            raise ValueError("data.motion_sample_fraction requires at least two training frames.")
 
         clips_by_episode = {}
+        motion_scores = []
         for index, path in enumerate(dataset.files):
             try:
                 item = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
@@ -195,10 +213,30 @@ class EpisodeBalancedSampler(DistributedSampler):
                     "Rebuild the cache with scripts/preprocess.py."
                 )
             clips_by_episode.setdefault(episode, []).append(index)
+            if motion_sample_fraction:
+                latent, _ = _cached_tensors(item, path, dataset.m_cfg)
+                frames = dataset.m_cfg.num_frames
+                if latent.shape[1] < frames:
+                    raise ValueError(f"Cached sample {path} needs at least {frames} frames for motion sampling.")
+                motion = latent[:, :frames].float().diff(dim=1).abs().mean().item()
+                if not math.isfinite(motion):
+                    raise ValueError(f"Cached sample {path} has a nonfinite motion score.")
+                motion_scores.append(motion)
+
         groups = tuple(clips_by_episode.values())
         self.episode_sizes = torch.tensor([len(indices) for indices in groups], dtype=torch.long)
         self.episode_offsets = self.episode_sizes.cumsum(0) - self.episode_sizes
         self.clip_indices = torch.tensor([index for group in groups for index in group], dtype=torch.long)
+        if motion_sample_fraction:
+            motion_groups = []
+            for clips in groups:
+                scores = sorted((motion_scores[index] for index in clips), reverse=True)
+                # Retain ties at the upper-quartile threshold so static episodes stay uniform.
+                threshold = scores[(len(scores) - 1) // 4]
+                motion_groups.append([index for index in clips if motion_scores[index] >= threshold])
+            self.motion_sizes = torch.tensor([len(indices) for indices in motion_groups], dtype=torch.long)
+            self.motion_offsets = self.motion_sizes.cumsum(0) - self.motion_sizes
+            self.motion_indices = torch.tensor([index for group in motion_groups for index in group], dtype=torch.long)
 
     def __iter__(self):
         if self.total_size == 0:
@@ -212,6 +250,11 @@ class EpisodeBalancedSampler(DistributedSampler):
             fractions = torch.rand(draw_shape, dtype=torch.float64, generator=generator)
             offsets = (fractions * self.episode_sizes[episodes]).long()
             draws = self.clip_indices[self.episode_offsets[episodes] + offsets]
+            if self.motion_sample_fraction:
+                motion_offsets = (fractions * self.motion_sizes[episodes]).long()
+                motion_draws = self.motion_indices[self.motion_offsets[episodes] + motion_offsets]
+                use_motion = torch.rand(draw_shape, generator=generator) < self.motion_sample_fraction
+                draws = torch.where(use_motion, motion_draws, draws)
         return iter(draws[self.rank:self.total_size:self.num_replicas].tolist())
 
 
@@ -263,13 +306,19 @@ def build_benchmark_dataset(
 
 
 def build_dataloader(
-    cfg: dict, m_cfg: DiTConfig, rt: RuntimeContext, split: str = "train"
+    cfg: dict, m_cfg: DiTConfig, rt: RuntimeContext, split: str = "train", *, exact_resume: bool = False,
 ) -> tuple[DataLoader, DistributedSampler | None]:
     is_train = (split == "train")
     data, train = cfg["data"], cfg["train"]
     sampler_mode = data.get("sampler", "uniform_clip")
     if sampler_mode not in DATA_SAMPLERS:
         raise ValueError("data.sampler must be 'uniform_clip' or 'episode_balanced'.")
+    motion_sample_fraction = data.get("motion_sample_fraction", 0.0) if is_train else 0.0
+    if (isinstance(motion_sample_fraction, bool) or not isinstance(motion_sample_fraction, (int, float))
+            or not 0 <= motion_sample_fraction <= 1):
+        raise ValueError("data.motion_sample_fraction must be a number between 0 and 1.")
+    if motion_sample_fraction and sampler_mode != "episode_balanced":
+        raise ValueError("data.motion_sample_fraction requires data.sampler: episode_balanced.")
     default_samples = data.get("synthetic_samples", 256) if is_train else _SYNTHETIC_EVAL_SAMPLES
     ds = CachedVideoActionDataset(
         data_dir=data.get("data_dir", ""),
@@ -279,10 +328,15 @@ def build_dataloader(
     )
     sampler = None
     if is_train and sampler_mode == "episode_balanced":
-        sampler = EpisodeBalancedSampler(ds, num_replicas=rt.data_world_size, rank=rt.data_rank,
-                                         seed=int(train.get("seed", 42)))
-    elif rt.is_dist:
-        sampler = DistributedSampler(ds, num_replicas=rt.data_world_size, rank=rt.data_rank, shuffle=is_train)
+        sampler = EpisodeBalancedSampler(
+            ds, num_replicas=rt.data_world_size, rank=rt.data_rank, seed=int(train.get("seed", 42)),
+            motion_sample_fraction=motion_sample_fraction,
+        )
+    elif rt.is_dist or (is_train and exact_resume):
+        sampler = DistributedSampler(
+            ds, num_replicas=rt.data_world_size, rank=rt.data_rank, shuffle=is_train,
+            seed=int(train.get("seed", 42)) % (1 << 64) if exact_resume else 0,
+        )
     batch_size = train["batch_size"]
     samples_per_rank = len(sampler) if sampler is not None else len(ds)
     if is_train and samples_per_rank < batch_size:
@@ -290,6 +344,12 @@ def build_dataloader(
             f"Training split has {samples_per_rank} samples per data replica, fewer than batch_size={batch_size}. "
             "Reduce train.batch_size or add training samples."
         )
+    loader_generator = None
+    if exact_resume:
+        # Iterator startup must not advance the model's RNG when resuming midway through an epoch.
+        split_offset = {"train": 0, "val": 1, "test": 2}[split]
+        loader_seed = (int(train.get("seed", 42)) + 7_924 * split_offset + rt.data_rank) % (1 << 64)
+        loader_generator = torch.Generator().manual_seed(loader_seed)
     loader = DataLoader(
         ds,
         batch_size=batch_size,
@@ -298,5 +358,6 @@ def build_dataloader(
         num_workers=data.get("num_workers", 0),
         pin_memory=(rt.device_type == "cuda"),
         drop_last=is_train,
+        generator=loader_generator,
     )
     return loader, sampler

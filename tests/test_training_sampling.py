@@ -30,11 +30,14 @@ class EpisodeBalancedSamplingTest(unittest.TestCase):
             "train": {"batch_size": 1, "seed": 17},
         }
 
-    def write_clip(self, index, episode=None, *, legacy_format=False):
+    def write_clip(self, index, episode=None, *, legacy_format=False, motion=0, split="train"):
         item = {"latent": torch.zeros(2, 4, 4, 4), "action": torch.zeros(4, 2)}
+        item["latent"][:, 1:] = motion
         if episode is not None:
             item["episode_index"] = episode
-        torch.save(item, self.root / "train" / f"clip_{index:04}.pt", _use_new_zipfile_serialization=not legacy_format)
+        split_dir = self.root / split
+        split_dir.mkdir(exist_ok=True)
+        torch.save(item, split_dir / f"clip_{index:04}.pt", _use_new_zipfile_serialization=not legacy_format)
 
     def test_variable_length_episodes_have_similar_probability(self):
         self.write_clip(0, 13)
@@ -77,6 +80,71 @@ class EpisodeBalancedSamplingTest(unittest.TestCase):
         loader, sampler = build_dataloader(self.config, self.model, _runtime())
         self.assertEqual(list(sampler), [0])
         self.assertEqual(next(iter(loader))["latent"].shape, (1, 2, 4, 4, 4))
+
+    def test_motion_sampling_mixes_with_uniform_draws_without_reweighting_episodes(self):
+        for index in range(12):
+            self.write_clip(index, 17 if index < 8 else 20, motion=index, legacy_format=index == 11)
+        _, baseline = build_dataloader(self.config, self.model, _runtime())
+        self.config["data"]["motion_sample_fraction"] = 0.0
+        _, explicit_default = build_dataloader(self.config, self.model, _runtime())
+        self.assertEqual(list(baseline), list(explicit_default))
+
+        self.config["data"]["motion_sample_fraction"] = 0.25
+        _, mixed = build_dataloader(self.config, self.model, _runtime())
+        drawn = Counter()
+        for epoch in range(256):
+            mixed.set_epoch(epoch)
+            drawn.update(mixed)
+        motion_ratio = sum(drawn[index] for index in (6, 7, 11)) / drawn.total()
+        episode_ratio = sum(drawn[index] for index in range(8)) / drawn.total()
+        self.assertAlmostEqual(motion_ratio, 0.4375, delta=0.04)
+        self.assertAlmostEqual(episode_ratio, 0.5, delta=0.04)
+
+    def test_motion_sampling_keeps_ties_and_leaves_other_splits_unsampled(self):
+        for index in range(4):
+            self.write_clip(index, 12, motion=0 if index == 0 else 2)
+        for split in ("val", "test"):
+            self.write_clip(0, motion=0, split=split)
+            self.write_clip(1, motion=2, split=split)
+        self.config["data"]["motion_sample_fraction"] = 1.0
+        _, train = build_dataloader(self.config, self.model, _runtime())
+        draws = set()
+        for epoch in range(16):
+            train.set_epoch(epoch)
+            draws.update(train)
+        self.assertEqual(draws, {1, 2, 3})
+        for split in ("val", "test"):
+            loader, sampler = build_dataloader(self.config, self.model, _runtime(), split)
+            self.assertIsNone(sampler)
+            self.assertEqual(len(list(loader)), 2)
+
+    def test_invalid_motion_fraction_requires_a_cached_episode_sampler(self):
+        self.config["data"]["sampler"] = "uniform_clip"
+        self.config["data"]["motion_sample_fraction"] = 0.5
+        with self.assertRaisesRegex(ValueError, "requires data.sampler: episode_balanced"):
+            build_dataloader(self.config, self.model, _runtime())
+        self.config["data"].update(data_dir="", sampler="episode_balanced")
+        with self.assertRaisesRegex(ValueError, "requires cached training clips"):
+            build_dataloader(self.config, self.model, _runtime())
+        self.config["data"]["motion_sample_fraction"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "between 0 and 1"):
+            build_dataloader(self.config, self.model, _runtime())
+
+    def test_exact_resume_sampler_uses_the_epoch_and_leaves_model_rng_untouched(self):
+        self.config["data"].update(data_dir="", sampler="uniform_clip", synthetic_samples=7)
+        train, sampler = build_dataloader(self.config, self.model, _runtime(), exact_resume=True)
+        val, _ = build_dataloader(self.config, self.model, _runtime(), "val", exact_resume=True)
+        rng_state = torch.get_rng_state()
+        sampler.set_epoch(3)
+        expected = list(sampler)
+        next(iter(train))
+        next(iter(val))
+        torch.testing.assert_close(torch.get_rng_state(), rng_state)
+        self.assertIsNot(train.generator, val.generator)
+        _, rebuilt = build_dataloader(self.config, self.model, _runtime(), exact_resume=True)
+        self.assertNotEqual(list(rebuilt), expected)
+        rebuilt.set_epoch(3)
+        self.assertEqual(list(rebuilt), expected)
 
 
 class EulerStratificationTest(unittest.TestCase):

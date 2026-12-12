@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from src.data import simulate_blob
-from src.training_objectives import counterfactual_pair_loss, temporal_delta_loss
+from src.training_objectives import counterfactual_pair_loss, parse_temporal_delta_lags, temporal_delta_loss
 
 
 class TemporalDeltaLossTest(unittest.TestCase):
@@ -50,6 +50,34 @@ class TemporalDeltaLossTest(unittest.TestCase):
         torch.testing.assert_close(split_gradient, joint_gradient)
         self.assertNotEqual(joint_gradient[1, :, -1].item(), 0.0)
 
+    def test_each_clip_averages_only_lags_with_supervised_pairs(self):
+        noisy = torch.tensor([[0, 1, 3, 7], [2, 10, 3, 7], [0, 0, 2, 0]]).float().reshape(3, 1, 4, 1, 1)
+        times = torch.ones(3, 4)
+        clean = torch.zeros_like(noisy)
+        velocity = torch.zeros_like(noisy, requires_grad=True)
+        mask = torch.tensor([[True, True, True, True], [False, False, True, True], [True, False, True, False]])
+        lags = (1, 2)
+
+        joint = temporal_delta_loss(noisy, times, velocity, clean, mask, lags=lags)
+        examples = zip(noisy.split(1), times.split(1), velocity.split(1), clean.split(1), mask.split(1), strict=True)
+        split = torch.stack([temporal_delta_loss(*example, lags=lags) for example in examples]).mean()
+
+        # The first clip has both lags, the second has lag 1, and the third has lag 2.
+        expected = ((5.5 / 3 + 4.0) / 2 + 3.5 + 1.5) / 3
+        torch.testing.assert_close(joint, torch.tensor(expected))
+        torch.testing.assert_close(split, joint)
+        joint_gradient, = torch.autograd.grad(joint, velocity)
+        split_gradient, = torch.autograd.grad(split, velocity)
+        torch.testing.assert_close(split_gradient, joint_gradient)
+        self.assertEqual(joint_gradient.masked_select(~mask[:, None, :, None, None]).count_nonzero().item(), 0)
+
+    def test_lag_config_requires_distinct_supported_frame_offsets(self):
+        self.assertEqual(parse_temporal_delta_lags([1, 3], 4), (1, 3))
+        self.assertEqual(parse_temporal_delta_lags([1], 1), (1,))
+        for invalid in ([], [True], [0], [2, 2], [4], [1.0], None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "train.temporal_delta_lags"):
+                parse_temporal_delta_lags(invalid, 4)
+
     def test_no_supervised_pair_returns_differentiable_zero(self):
         latents = torch.zeros(1, 1, 3, 1, 1)
         velocity = torch.ones_like(latents, requires_grad=True)
@@ -59,7 +87,9 @@ class TemporalDeltaLossTest(unittest.TestCase):
         actual.backward()
         self.assertEqual(velocity.grad.count_nonzero().item(), 0)
 
-        one_frame = temporal_delta_loss(latents[:, :, :1], torch.ones(1, 1), velocity[:, :, :1], latents[:, :, :1])
+        one_frame = temporal_delta_loss(
+            latents[:, :, :1], torch.ones(1, 1), velocity[:, :, :1], latents[:, :, :1], lags=(1, 2),
+        )
         self.assertEqual(one_frame.item(), 0.0)
         one_frame.backward()
         self.assertEqual(velocity.grad.count_nonzero().item(), 0)

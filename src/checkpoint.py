@@ -91,6 +91,7 @@ def save_checkpoint(
     *,
     benchmark: dict | None = None,
     dmd: dict | None = None,
+    exact_training: dict | None = None,
 ) -> None:
     xla = rt.device_type == "xla"
     if xla:
@@ -132,6 +133,8 @@ def save_checkpoint(
             state["benchmark"] = benchmark
         if dmd is not None:
             state["dmd"] = dmd
+        if exact_training is not None:
+            state["exact_training"] = exact_training
         with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
             temporary = Path(staging) / path.name
             if xla:

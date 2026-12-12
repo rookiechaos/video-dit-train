@@ -15,12 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch
 
 from src.benchmark import (
+    BENCHMARK_WEIGHTS,
     QualityBenchmark,
     _case_noise,
     _frame_mse,
     benchmark_primary_metric,
     benchmark_required_horizon,
+    benchmark_selection_weights,
     build_quality_benchmark,
+    resolve_benchmark_selection,
 )
 from src.benchmark_results import write_json
 from src.data import CachedEpisodeDataset
@@ -58,8 +61,7 @@ def _run_benchmark(
     return json.loads(output.read_text(encoding="utf-8"))
 
 
-def _score(report: dict) -> float:
-    metric = benchmark_primary_metric(report["protocol"])
+def _score(report: dict, metric: str) -> float:
     score = report["metrics"].get(metric)
     if score is None or not math.isfinite(score):
         raise ValueError(f"{report['checkpoint']} needs a finite {metric} on {report['split']}.")
@@ -193,28 +195,45 @@ def _run(args: argparse.Namespace) -> None:
         validation = stage / "validation"
         validation.mkdir(parents=True)
         candidates = []
-        reference, val_protocol = None, None
+        reference, val_protocol, val_selection = None, None, None
         for index, checkpoint in enumerate(checkpoints):
             output = validation / f"{index:03d}_{checkpoint.stem}.json"
-            val = _run_benchmark(checkpoint, data_dir, output, split="val", weights=args.weights, protocol_from=reference)
+            state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+            settings = dict(state["config"].get("benchmark") or {})
+            saved_selection = (state.get("benchmark") or {}).get("selection")
+            default_weights = saved_selection["weights"] if saved_selection is not None else (
+                "model" if "selection_metric" in settings else "ema"
+            )
+            if args.weights is not None:
+                settings["selection_weights"] = args.weights
+            if args.selection_metric is not None:
+                settings["selection_metric"] = args.selection_metric
+            weights = benchmark_selection_weights(settings, default_weights=default_weights)
+            if val_selection is not None and weights != val_selection["weights"]:
+                raise ValueError("All validation candidates must use the same selection weights. Set --weights to override.")
+            val = _run_benchmark(checkpoint, data_dir, output, split="val", weights=weights, protocol_from=reference)
+            selection = resolve_benchmark_selection(settings, val["protocol"], default_weights=weights)
             if reference is None:
-                reference, val_protocol = output, val["protocol"]
+                reference, val_protocol, val_selection = output, val["protocol"], selection
             elif val["protocol"] != val_protocol:
                 raise ValueError("All validation candidates must use the same generation and data protocol.")
+            elif selection != val_selection:
+                raise ValueError("All validation candidates must use the same selection metric. Set --selection-metric to override.")
             candidates.append({
                 "checkpoint": str(checkpoint), "step": val["step"],
-                "value": _score(val), "report": str(output.relative_to(stage)),
+                "value": _score(val, selection["metric"]), "report": str(output.relative_to(stage)),
             })
 
         selected = min(candidates, key=lambda item: (item["value"], item["step"], item["checkpoint"]))
         checkpoint = Path(selected["checkpoint"])
         test_path = stage / "test.json"
+        weights = val_selection["weights"]
         test = _run_benchmark(
-            checkpoint, data_dir, test_path, split="test", weights=args.weights,
+            checkpoint, data_dir, test_path, split="test", weights=weights,
             test_settings_from=reference, rollout_horizon=args.rollout_horizon,
         )
-        _score(test)
         protocol = test["protocol"]
+        _score(test, benchmark_primary_metric(protocol))
         if not protocol["rollout_horizon"]:
             raise ValueError("PushT persistence and video reports require a positive test --rollout-horizon.")
         state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
@@ -225,14 +244,14 @@ def _run(args: argparse.Namespace) -> None:
         assert benchmark is not None
         _add_persistence_metrics(test, benchmark)
         videos = _export_videos(
-            state, benchmark, manifest, stage / "videos", weights=args.weights,
+            state, benchmark, manifest, stage / "videos", weights=weights,
             num_videos=args.num_videos, decode_batch_size=args.decode_batch_size,
         ) if args.num_videos else []
         write_json(test_path, test)
         write_json(stage / "selection.json", {
             "schema_version": 1,
-            "weights": args.weights,
-            "validation_metric": benchmark_primary_metric(val_protocol),
+            "weights": weights,
+            "validation_metric": val_selection["metric"],
             "selected": selected,
             "candidates": candidates,
             "test_report": "test.json",
@@ -248,7 +267,9 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, nargs="+", required=True, help="Candidate training checkpoints")
     parser.add_argument("--data-dir", type=Path, required=True, help="Pinned PushT latent cache with complete held-out episodes")
     parser.add_argument("--output-dir", type=Path, required=True, help="New or empty report directory")
-    parser.add_argument("--weights", choices=("ema", "model"), default="ema")
+    parser.add_argument("--weights", choices=BENCHMARK_WEIGHTS,
+                        help="Override checkpoint selection weights for all candidates (default: EMA for legacy checkpoints)")
+    parser.add_argument("--selection-metric", help="Override the benchmark MSE used to rank every validation candidate")
     parser.add_argument("--rollout-horizon", type=int, help="Override the test rollout length in frames")
     parser.add_argument("--num-videos", type=int, default=3, help="Decode this many test cases. Use 0 to skip video export.")
     parser.add_argument("--decode-batch-size", type=int, default=8, help="Number of frames per panel in each VAE decode batch")

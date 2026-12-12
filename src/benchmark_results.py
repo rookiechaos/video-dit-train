@@ -37,6 +37,7 @@ def benchmark_record(
     weights: str = "model",
     split: str = "val",
     quantization: str = "none",
+    selection: dict[str, str] | None = None,
 ) -> dict:
     """Record fake quantization in runtime metadata, with absence meaning none."""
     return _json_value({
@@ -45,6 +46,7 @@ def benchmark_record(
         "checkpoint": checkpoint_path.name,
         "weights": weights,
         "split": split,
+        **({"selection": selection} if selection is not None else {}),
         "protocol": benchmark.protocol,
         "runtime": {
             "device_type": rt.device_type,

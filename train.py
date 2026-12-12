@@ -11,8 +11,8 @@ import torch
 import torch.nn.functional as F
 
 from src.benchmark import (
-    BENCHMARK_DATA_IDENTITY_VERSION, BENCHMARK_PROTOCOL_VERSION, benchmark_primary_metric,
-    benchmark_required_horizon, build_quality_benchmark,
+    BENCHMARK_DATA_IDENTITY_VERSION, BENCHMARK_PROTOCOL_VERSION, benchmark_required_horizon,
+    build_quality_benchmark, resolve_benchmark_selection,
 )
 from src.benchmark_results import benchmark_record, write_json
 from src.checkpoint import archive_resume_tail, read_checkpoint, restore_checkpoint, save_checkpoint
@@ -20,13 +20,13 @@ from src.compression_schedule import apply_compression, build_compression_schedu
 from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import (
     VelocityDistillation, distilled_guidance_scale, distilled_sampling_steps,
-    euler_distillation_target, load_velocity_distillation,
+    euler_distillation_target, load_velocity_distillation, on_policy_euler_inputs, on_policy_euler_probability,
 )
 from src.dmd import build_dmd
 from src.dmd_rollout import generate_dmd_rollout
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guidance_scale
-from src.history_training import GeneratedContext, build_generated_history, build_student_rollout
+from src.history_training import GeneratedContext, build_generated_history, build_student_rollout, generated_history_enabled
 from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, TemporalKVCache, sample_action_drop_mask
 from src.noise import EULER_STEP_SAMPLERS, build_sampler_aligned_noise
@@ -43,7 +43,10 @@ from src.runtime import (
     sync_device,
     wrap_model,
 )
-from src.training_objectives import counterfactual_pair_loss, temporal_delta_loss
+from src.training_objectives import counterfactual_pair_loss, parse_temporal_delta_lags, temporal_delta_loss
+from src.training_resume import (
+    capture_exact_training, exact_schedule_steps, exact_training_identity, restore_exact_training,
+)
 
 
 def build_warmup_cosine_scheduler(
@@ -97,7 +100,10 @@ def _velocity_mse(
         return F.mse_loss(prediction, target, reduction=reduction)
 
     residual = (prediction - target).masked_fill(~frame_mask[:, None, :, None, None], 0.0)
-    squared_error = residual.square()
+    return _reduce_masked_error(residual.square(), frame_mask, reduction)
+
+
+def _reduce_masked_error(squared_error: torch.Tensor, frame_mask: torch.Tensor, reduction: str) -> torch.Tensor:
     if reduction == "none":
         return squared_error
     if reduction == "sum":
@@ -136,7 +142,9 @@ def compute_loss(
     generated_context: GeneratedContext | None = None,
     history_cache: TemporalKVCache | None = None,
     temporal_delta_weight: float = 0.0,
+    temporal_delta_lags: tuple[int, ...] = (1,),
     euler_step_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
+    on_policy_count: torch.Tensor | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -152,6 +160,16 @@ def compute_loss(
     t_view = t.view(B, 1, T, 1, 1)
 
     xt = (1.0 - t_view) * x0 + t_view * x1
+    on_policy = None
+    if distillation is not None and distillation.on_policy_euler_prob:
+        if frame_mask is None or generated_context is not None or history_cache is not None:
+            raise ValueError("On-policy Euler distillation requires aligned noise and recorded history.")
+        xt, on_policy = on_policy_euler_inputs(
+            model, xt, x1, t, actions, frame_mask, probability=distillation.on_policy_euler_prob,
+            sampling_steps=distillation.student_sampling_steps, dtype=dtype,
+        )
+        if on_policy_count is not None:
+            on_policy_count.add_(on_policy.sum())
     # Augment student conditioning while keeping training targets and teacher inputs unchanged.
     student_xt = generated_context.replace(xt) if generated_context is not None else xt
     with torch.amp.autocast(device_type=x0.device.type, dtype=dtype, enabled=dtype != torch.float32):
@@ -189,15 +207,21 @@ def compute_loss(
             _record_euler_step_mse(v_pred, target, frame_mask, *euler_step_stats)
         loss = _velocity_mse(v_pred, target, frame_mask, reduction)
         if temporal_delta_weight:
-            loss = loss + temporal_delta_weight * temporal_delta_loss(xt, t, v_pred, x0, frame_mask)
+            loss = loss + temporal_delta_weight * temporal_delta_loss(xt, t, v_pred, x0, frame_mask, lags=temporal_delta_lags)
         return loss
 
     target = v_teacher.float()
     if euler_step_stats is not None:
         _record_euler_step_mse(v_pred, target, frame_mask, *euler_step_stats)
-    teacher_loss = _velocity_mse(v_pred, target, frame_mask, reduction)
     if distillation.weight == 1.0:
-        return teacher_loss
+        return _velocity_mse(v_pred, target, frame_mask, reduction)
+    if on_policy is not None:
+        # The clean interpolation target is defined only on samples drawn from that interpolation.
+        teacher_error = _velocity_mse(v_pred, target, frame_mask, "none")
+        flow_error = _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, "none")
+        weights = torch.where(on_policy, 1.0, distillation.weight)[:, None, None, None, None]
+        return _reduce_masked_error(torch.lerp(flow_error, teacher_error, weights), frame_mask, reduction)
+    teacher_loss = _velocity_mse(v_pred, target, frame_mask, reduction)
     flow_loss = _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, reduction)
     return (1.0 - distillation.weight) * flow_loss + distillation.weight * teacher_loss
 
@@ -260,14 +284,25 @@ def evaluate_val_loss(
     return total_loss / num_samples, total_ema_loss / num_samples if evaluate_ema else None
 
 
-def infinite_batches(loader, sampler):
-    epoch = 0
+def infinite_batches(loader, sampler, *, consumed_batches: int = 0):
+    epoch, skip = divmod(consumed_batches, len(loader)) if consumed_batches else (0, 0)
     while True:
         if sampler is not None:
             sampler.set_epoch(epoch)
         epoch += 1
-        for batch in loader:
-            yield batch
+        yield from islice(loader, skip, None) if skip else loader
+        skip = 0
+
+
+def _apply_dmd_fake_update(dmd, optimizer, scaler) -> tuple[float, bool]:
+    scaler.unscale_(optimizer)
+    norm = float(torch.nn.utils.clip_grad_norm_(dmd.fake_model.parameters(), max_norm=1.0))
+    finite = math.isfinite(norm)
+    scale_before = scaler.get_scale()
+    if finite:
+        scaler.step(optimizer)
+    scaler.update()
+    return norm, finite and scaler.get_scale() >= scale_before
 
 
 def _benchmark_model_settings(config: DiTConfig) -> tuple[str, tuple[str, int, int] | None]:
@@ -291,14 +326,19 @@ def main(argv=None, *, tpu_worker: bool = False):
 
     t_cfg = cfg["train"]
     seed = int(t_cfg.get("seed", 42))
+    use_generated_history = generated_history_enabled(t_cfg)
+    resume_mode = t_cfg.get("resume_mode", "restart_stream")
+    if resume_mode not in ("restart_stream", "exact"):
+        parser.error("train.resume_mode must be 'restart_stream' or 'exact'.")
+    exact_resume = resume_mode == "exact"
     device = t_cfg.get("device", "auto")
     if device not in ("auto", "xla"):
         parser.error("train.device must be 'auto' or 'xla'.")
     if device == "xla":
         if not tpu_worker:
             parser.error("Start TPU training with scripts/train_tpu.py.")
-        if t_cfg.get("generated_history_prob", 0.0) != 0:
-            parser.error("TPU training currently requires train.generated_history_prob: 0.0.")
+        if use_generated_history:
+            parser.error("TPU training does not support EMA generated history.")
     rt = setup_runtime(
         prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
         dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
@@ -309,11 +349,14 @@ def main(argv=None, *, tpu_worker: bool = False):
         accelerator="tpu" if device == "xla" else "auto",
     )
     use_xla = rt.device_type == "xla"
+    if exact_resume and (rt.is_dist or rt.world_size != 1 or rt.device_type not in ("cpu", "cuda", "mps")):
+        parser.error("Exact resume currently requires single-device CPU, CUDA or MPS training.")
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
     compression = build_compression_schedule(t_cfg, m_cfg)
     compression_scheduled = "qat_start_step" in t_cfg or "vsa_top_k_schedule" in t_cfg
     temporal_delta_weight = validate_guidance_scale(t_cfg.get("temporal_delta_weight", 0.0), "train.temporal_delta_weight")
+    temporal_delta_lags = parse_temporal_delta_lags(t_cfg.get("temporal_delta_lags", [1]), m_cfg.num_frames)
     pair_probability = validate_guidance_scale(t_cfg.get("counterfactual_pair_prob", 0.0), "train.counterfactual_pair_prob")
     pair_weight = validate_guidance_scale(t_cfg.get("counterfactual_weight", 0.1), "train.counterfactual_weight")
     if pair_probability > 1:
@@ -326,14 +369,19 @@ def main(argv=None, *, tpu_worker: bool = False):
     self_rollout_blocks = t_cfg.get("self_rollout_blocks", 2)
     three_block_training = self_rollout_blocks == 3 and t_cfg.get("self_rollout_prob", 0.0) == 1.0
     distillation_config = cfg.get("distillation")
+    on_policy_probability = on_policy_euler_probability(distillation_config)
+    if on_policy_probability and (rt.is_dist or use_xla or use_generated_history or t_cfg.get("self_rollout_prob", 0.0)):
+        parser.error("On-policy Euler distillation requires one device and recorded history on CPU, CUDA or MPS.")
     use_dmd = isinstance(distillation_config, dict) and distillation_config.get("mode") == "dmd"
+    if isinstance(distillation_config, dict) and "fake_updates_per_student_step" in distillation_config and not use_dmd:
+        parser.error("distillation.fake_updates_per_student_step requires DMD.")
     distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
     if (temporal_delta_weight or pair_probability) and (distillation is not None or use_dmd):
         raise ValueError("Temporal delta and counterfactual objectives require flow-matching training.")
     if use_dmd:
         if not (args.init_from or args.resume):
             parser.error("DMD requires a four-step student via --init-from or a DMD checkpoint via --resume.")
-        if t_cfg.get("generated_history_prob", 0.0) or t_cfg.get("self_rollout_prob", 0.0):
+        if use_generated_history or t_cfg.get("self_rollout_prob", 0.0):
             parser.error("DMD generates both blocks internally. Disable the separate history training options.")
     if args.init_from and distillation is not None:
         parser.error("--init-from supports flow matching or DMD. Use --resume for velocity, CFG or Euler distillation.")
@@ -361,8 +409,8 @@ def main(argv=None, *, tpu_worker: bool = False):
     if distillation is not None and out_dir.resolve() == distillation.checkpoint.parent:
         raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
 
-    train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train")
-    val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val")
+    train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train", exact_resume=exact_resume)
+    val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val", exact_resume=exact_resume)
 
     with model_initialization_rng(rt, seed):
         raw_model = CausalVideoDiT(m_cfg)
@@ -432,22 +480,28 @@ def main(argv=None, *, tpu_worker: bool = False):
         weight_decay=float(t_cfg.get("weight_decay", 0.01)),
         **optimizer_options,
     )
+    checkpoint = read_checkpoint(args.resume) if args.resume else None
+    max_steps = int(t_cfg["max_steps"])
+    schedule_steps = exact_schedule_steps(checkpoint, max_steps) if exact_resume else max_steps
     scheduler = build_warmup_cosine_scheduler(
         optimizer,
         warmup_steps=int(t_cfg.get("warmup_steps", 100)),
-        max_steps=int(t_cfg["max_steps"]),
+        max_steps=schedule_steps,
     )
 
     start_step = 0
     resumed_benchmark = {}
     resumed_dmd = None
     resume_model_config = None
-    if args.resume:
-        checkpoint = read_checkpoint(args.resume)
+    exact_state = None
+    saved_config = None
+    if checkpoint is not None:
         start_step = restore_checkpoint(checkpoint, model, ema, optimizer, scheduler, rt)
         resumed_benchmark = checkpoint.get("benchmark") or {}
         resumed_dmd = checkpoint.get("dmd")
         saved_config = checkpoint.get("config", {})
+        if exact_resume:
+            exact_state = checkpoint["exact_training"]
         resume_model_config = saved_config.get("model")
         saved_post_training = saved_config.get("post_training")
         if saved_post_training is not None:
@@ -480,7 +534,10 @@ def main(argv=None, *, tpu_worker: bool = False):
             if scaler_state := resumed_dmd.get("scaler"):
                 dmd_scaler.load_state_dict(scaler_state)
             del resumed_dmd
-        print(f"[DMD] teacher={dmd.checkpoint} | weight={dmd.weight:g} | fake_score_lr={dmd.fake_lr:g}")
+        print(
+            f"[DMD] teacher={dmd.checkpoint} | weight={dmd.weight:g} | fake_score_lr={dmd.fake_lr:g}"
+            f" | fake_updates_per_student_step={dmd.fake_updates_per_student_step}"
+        )
     elif resumed_dmd is not None:
         raise ValueError("Resume a DMD checkpoint with its DMD config, or use --init-from to start a new run.")
     benchmark_config = cfg.get("benchmark")
@@ -536,6 +593,16 @@ def main(argv=None, *, tpu_worker: bool = False):
         protocol=replay_protocol, upgrade_protocol=True,
     )
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
+    selection = None
+    saved_selection = None
+    if benchmark_protocol is not None:
+        selection = resolve_benchmark_selection(benchmark_config, benchmark_protocol)
+        if selection["weights"] == "ema" and (
+            rt.world_size != 1 or rt.dist_strategy == "fsdp" or ema.ema_model is None
+        ):
+            raise ValueError("Training-time EMA benchmark selection requires one device with an on-device EMA.")
+        if any(key in benchmark_config for key in ("selection_weights", "selection_metric")):
+            saved_selection = selection
     sampler_options = benchmark_protocol or benchmark_config
     pair_window = None
     if pair_probability:
@@ -603,11 +670,12 @@ def main(argv=None, *, tpu_worker: bool = False):
     if (rt.is_main and benchmark_protocol is not None and benchmark_protocol == previous_protocol
             and resumed_benchmark.get("best")):
         previous_best = resumed_benchmark["best"]
+        previous_selection = resumed_benchmark.get("selection") or resolve_benchmark_selection({}, previous_protocol)
         resume_path = Path(args.resume).resolve()
         best_path = resume_path.parent / previous_best["checkpoint"]
         active_settings = _benchmark_model_settings(m_cfg)
         resume_settings = _benchmark_model_settings(DiTConfig.from_mapping(resume_model_config or {}))
-        same_settings = active_settings == resume_settings
+        same_settings = active_settings == resume_settings and selection == previous_selection
         if same_settings and active_settings != ("none", None) and best_path.resolve() != resume_path:
             try:
                 # A best checkpoint may come from an earlier stage with different model settings.
@@ -617,12 +685,19 @@ def main(argv=None, *, tpu_worker: bool = False):
                 same_settings = False
         if same_settings and best_path.is_file():
             best_benchmark = {**previous_best, "checkpoint": os.path.relpath(best_path.resolve(), out_dir.resolve())}
+            if saved_selection is not None:
+                best_benchmark["weights"] = selection["weights"]
 
-    max_steps = int(t_cfg["max_steps"])
     grad_accum = int(t_cfg.get("grad_accum", 1))
     if grad_accum < 1:
         raise ValueError("train.grad_accum must be at least 1.")
-    batch_iter = infinite_batches(device_batches(train_loader, rt, batches_per_execution=grad_accum), train_sampler)
+    if exact_resume and max_steps < 1:
+        raise ValueError("Exact resume requires train.max_steps of at least 1.")
+    consumed_batches = start_step * grad_accum if exact_resume else 0
+    batch_iter = infinite_batches(
+        device_batches(train_loader, rt, batches_per_execution=grad_accum), train_sampler,
+        consumed_batches=consumed_batches,
+    )
     log_every = int(t_cfg.get("log_every", 10))
     val_every = int(t_cfg.get("val_every", 50))
     val_batches = int(t_cfg.get("val_batches", 8))
@@ -633,6 +708,21 @@ def main(argv=None, *, tpu_worker: bool = False):
         raise ValueError("Training log, validation, and checkpoint intervals must be positive.")
     ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
+
+    if exact_resume:
+        teacher = dmd if dmd is not None else distillation
+        exact_identity = exact_training_identity(
+            rt, (train_loader.dataset, val_loader.dataset), teacher.checkpoint if teacher is not None else None,
+        )
+        exact_generators = {
+            name: rollout.generator for name, rollout in (("ema_history", generated_history), ("student_history", self_rollout))
+            if rollout is not None
+        }
+        if exact_state is not None:
+            restore_exact_training(
+                exact_state, saved_config, cfg, rt, exact_generators,
+                identity=exact_identity, consumed_batches=consumed_batches,
+            )
 
     if args.resume and rt.is_main:
         archive, best_benchmark = archive_resume_tail(
@@ -688,6 +778,8 @@ def main(argv=None, *, tpu_worker: bool = False):
         if dmd is not None:
             dmd_optimizer.zero_grad(set_to_none=True)
             dmd_fake_loss = 0.0
+            fake_score_batches = [] if dmd.fake_updates_per_student_step > 1 else None
+        on_policy_count = torch.zeros((), dtype=torch.long, device=rt.device) if on_policy_probability and log_train_step else None
         aligned_clips = None
         generated_clips = 0
         if sampler_noise is not None and log_train_step and (use_xla or rt.is_main):
@@ -740,7 +832,7 @@ def main(argv=None, *, tpu_worker: bool = False):
                     frame_mask = prepared_noise[1]
                     aligned_clips += (~frame_mask[:, 0]).sum()
                 if generated_history is not None:
-                    generated_context = generated_history.generate(x0, actions, prepared_noise[1])
+                    generated_context = generated_history.generate(x0, actions, prepared_noise[1], step=step)
                     if generated_context is not None:
                         generated_clips += generated_context.indices.numel()
                 if self_rollout is not None:
@@ -761,6 +853,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                     )
                     loss, fake_loss = dmd.losses(generated, observed, actions)
                     dmd_scaler.scale(fake_loss / grad_accum).backward()
+                    if fake_score_batches is not None:
+                        fake_score_batches.append((generated.detach(), observed.detach(), actions.detach()))
                     if log_train_step:
                         dmd_fake_loss += float(fake_loss.detach()) / grad_accum
                     loss = loss * dmd.weight
@@ -769,7 +863,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                         model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
                         distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
                         history_cache=history_cache, temporal_delta_weight=temporal_delta_weight,
-                        euler_step_stats=euler_step_stats,
+                        temporal_delta_lags=temporal_delta_lags, euler_step_stats=euler_step_stats,
+                        on_policy_count=on_policy_count,
                     )
                     if paired_micros is not None and paired_micros[micro_idx]:
                         pair_seed = (step_seed + 912 + micro_idx * rt.data_world_size + rt.data_rank) % (1 << 64)
@@ -795,11 +890,17 @@ def main(argv=None, *, tpu_worker: bool = False):
                     step_loss += loss.item()
 
         if dmd is not None:
-            dmd_scaler.unscale_(dmd_optimizer)
-            fake_grad_norm = float(torch.nn.utils.clip_grad_norm_(dmd.fake_model.parameters(), max_norm=1.0))
-            if math.isfinite(fake_grad_norm):
-                dmd_scaler.step(dmd_optimizer)
-            dmd_scaler.update()
+            fake_grad_norm, fake_updated = _apply_dmd_fake_update(dmd, dmd_optimizer, dmd_scaler)
+            fake_updates = int(fake_updated)
+            for _ in range(1, dmd.fake_updates_per_student_step):
+                dmd_optimizer.zero_grad(set_to_none=True)
+                for generated, observed, actions in fake_score_batches:
+                    fake_loss = dmd.fake_loss(generated, observed, actions)
+                    dmd_scaler.scale(fake_loss / grad_accum).backward()
+                    if log_train_step:
+                        dmd_fake_loss += float(fake_loss.detach()) / grad_accum
+                fake_grad_norm, fake_updated = _apply_dmd_fake_update(dmd, dmd_optimizer, dmd_scaler)
+                fake_updates += int(fake_updated)
 
         rt.scaler.unscale_(optimizer)
         reduce_gradients(optimizer, rt)
@@ -851,6 +952,10 @@ def main(argv=None, *, tpu_worker: bool = False):
                 metrics["sampler_aligned_clip_fraction"] = round(aligned_clips.item() / local_batch_clips, 6)
             if generated_history is not None:
                 metrics["generated_history_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
+                if "generated_history_prob_schedule" in t_cfg:
+                    metrics["generated_history_target_probability"] = generated_history.probability_at(step)
+            if on_policy_count is not None:
+                metrics["on_policy_euler_clip_fraction"] = round(on_policy_count.item() / local_batch_clips, 6)
             if self_rollout is not None:
                 metrics["self_rollout_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
                 metrics["self_rollout_blocks"] = self_rollout.blocks
@@ -874,8 +979,9 @@ def main(argv=None, *, tpu_worker: bool = False):
                 if active_compression.vsa_top_k is not None:
                     metrics["train_vsa_top_k"] = active_compression.vsa_top_k
             if dmd is not None:
-                metrics["dmd_fake_score_loss"] = round(dmd_fake_loss, 6)
+                metrics["dmd_fake_score_loss"] = round(dmd_fake_loss / dmd.fake_updates_per_student_step, 6)
                 metrics["dmd_fake_grad_norm"] = round(fake_grad_norm, 4) if math.isfinite(fake_grad_norm) else -1.0
+                metrics["dmd_fake_score_updates"] = fake_updates
 
         benchmark_result = None
         if run_validation or run_benchmark:
@@ -888,7 +994,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                     if val_ema_loss is not None:
                         metrics["val_ema_loss"] = round(val_ema_loss, 6)
                 if run_benchmark:
-                    benchmark_result = benchmark.evaluate_cases(model, rt)
+                    benchmark_model = ema.ema_model if selection["weights"] == "ema" else model
+                    benchmark_result = benchmark.evaluate_cases(benchmark_model, rt)
                     metrics.update(benchmark_result.metrics)
 
         if metrics:
@@ -929,7 +1036,7 @@ def main(argv=None, *, tpu_worker: bool = False):
                 raise ValueError("Student checkpoint would overwrite the teacher. Choose a different train.output_dir.")
 
             if benchmark_result is not None:
-                metric = benchmark_primary_metric(benchmark_protocol)
+                metric = selection["metric"]
                 score = benchmark_result.metrics[metric]
                 if math.isfinite(score) and (best_benchmark is None or score < best_benchmark["value"]):
                     best_benchmark = {
@@ -939,9 +1046,13 @@ def main(argv=None, *, tpu_worker: bool = False):
                         "metric": metric,
                         "value": score,
                     }
+                    if saved_selection is not None:
+                        best_benchmark["weights"] = selection["weights"]
             benchmark_state = None
             if benchmark_protocol is not None:
                 benchmark_state = {"protocol": benchmark_protocol, "best": best_benchmark}
+                if saved_selection is not None:
+                    benchmark_state["selection"] = saved_selection
             dmd_state = None
             if dmd is not None:
                 dmd_state = {
@@ -950,14 +1061,21 @@ def main(argv=None, *, tpu_worker: bool = False):
                     "optimizer": dmd_optimizer.state_dict(),
                     "scaler": dmd_scaler.state_dict(),
                 }
+            exact_checkpoint = None
+            if exact_resume:
+                exact_checkpoint = capture_exact_training(
+                    rt, exact_generators, identity=exact_identity, schedule_steps=schedule_steps,
+                    consumed_batches=step * grad_accum,
+                )
             save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
-                            benchmark=benchmark_state, dmd=dmd_state)
+                            benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint)
             if rt.is_main:
                 if benchmark_result is not None:
                     write_json(
                         checkpoint_path.with_suffix(".benchmark.json"),
                         benchmark_record(
                             checkpoint_path, step, benchmark, benchmark_result, rt, quantization=m_cfg.quantization,
+                            weights=selection["weights"], selection=saved_selection,
                         ),
                     )
                 if benchmark_protocol is not None:

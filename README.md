@@ -43,9 +43,9 @@ python scripts/pusht_baseline.py check
 CUDA_VISIBLE_DEVICES=0 python scripts/pusht_baseline.py train
 ```
 
-For a short first run, copy the preset and set a fresh `train.output_dir`, a smaller `train.max_steps` and `train.warmup_steps`, and shorter save and evaluation intervals. Pass the copied YAML with `--config`. To continue, pass `--resume <checkpoint>` to the launcher’s `train` stage and set `train.max_steps` above the saved step. The cache fingerprint must match. Resuming restores training state and restarts the data iterator and random streams.
+For a short first run, copy the preset and set a fresh `train.output_dir`, a smaller `train.max_steps` and `train.warmup_steps`, and shorter save and evaluation intervals. Pass the copied YAML with `--config`. To continue, pass `--resume <checkpoint>` to the launcher’s `train` stage and set `train.max_steps` above the saved step. The cache fingerprint must match. By default, resuming restores the model and optimizer and restarts the data iterator and random streams. Set `train.resume_mode: exact` at the start of a run to preserve those streams across restarts.
 
-Use the benchmark's training report for checkpoint replay, then select among saved EMA candidates on validation and evaluate the selected checkpoint on the test split.
+Use the benchmark's training report for checkpoint replay, then select among saved candidates on validation and evaluate the selected checkpoint on the test split.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/eval_benchmark.py \
@@ -56,7 +56,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/eval_pusht.py \
   --data-dir data/pusht_baseline --output-dir runs/pusht_cuda_eval
 ```
 
-The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The held-out test uses the validation sampler settings, draws its own test cases and noise, and accepts an explicit sliding rollout horizon override. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. [PushT evaluator](scripts/eval_pusht.py)
+The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The held-out test uses the validation sampler settings, draws its own test cases and noise, and accepts an explicit sliding rollout horizon override. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. Set the same benchmark selection policy in training and offline evaluation when comparing experiments. [PushT evaluator](scripts/eval_pusht.py)
 
 ## Prepare video latents
 
@@ -237,7 +237,7 @@ benchmark:
   rollout_horizon: 64
 ```
 
-The three-block benchmark keeps the original frame positions and growing history through all three blocks. It reports per-frame and mean MSE for generated and recorded histories alongside the sliding rollout. Best-checkpoint selection uses the generated-history three-block score when enabled. For checkpoints that used a different policy during training, use `--split test --three-block-rollout` to create a new three-block test protocol.
+The three-block benchmark keeps the original frame positions and growing history through all three blocks. It reports per-frame and mean MSE for generated and recorded histories alongside the sliding rollout. The generated-history three-block score is the default selection metric when enabled. For checkpoints that used a different policy during training, use `--split test --three-block-rollout` to create a new three-block test protocol.
 
 Set compression stage boundaries in one-based training steps, including skipped optimizer attempts. Benchmarks and validation run with the final quantization and VSA budget at every checkpoint. Training logs distinguish the active training settings from that evaluation target. For EMA half-life, keep `ema_half_life_clips` and `ema_update_every` consistent on resume.
 
@@ -257,6 +257,36 @@ train:
 ```
 
 Use one setting at a time for the first ablations. Match the source weights, training token budget, and held-out protocol. Compare h16, h32, h64, and action gap for flow matching, together with time to the same development score.
+
+### Rollout quality and reproducible training
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `benchmark.selection_weights` and `benchmark.selection_metric` | Training model weights and automatic MSE | Set `selection_weights: ema` for single-device training and use a metric present in the validation protocol, such as `benchmark_rollout_generated_mse_h64` with a 64-frame rollout. `auto` retains the protocol's default metric. Explicit settings are recorded with the checkpoint and report. `--check` replays the recorded weights, and changing the selection policy starts a fresh best score. PushT selection inherits an explicit policy and uses EMA by default for legacy checkpoints. |
+| `train.generated_history_prob_schedule` | Fixed `generated_history_prob` | Provide ordered `{step, probability}` points starting at step 1. Probabilities interpolate linearly and hold at the last value. The schedule replaces the fixed probability and must stay at or below the sampler-aligned fraction. Logs include the target probability and the fraction actually used. |
+| `data.motion_sample_fraction` | `0.0` | With `data.sampler: episode_balanced`, this fraction of draws within each cached training episode comes from its highest-motion quarter by mean adjacent latent difference, including ties. Other draws use all of the episode's clips. Use cache entries with `episode_index`. |
+| `train.temporal_delta_lags` | `[1]` | With positive `temporal_delta_weight`, average the motion loss across supervised frame pairs at the specified distances. Use `[1, 2, 3]` for a four-frame forecast and keep the same total loss weight for comparison. Each clip averages only its available distances and retains equal weight in the batch. |
+| `distillation.on_policy_euler_prob` | `0.0` | During single-device Euler distillation with recorded history, a fraction of non-initial Euler samples follow the student's actual inference steps to their training timestep without gradients. The teacher starts its two fine steps from the state the student reached. Selected clips use the teacher target, and other clips retain the configured teacher and flow loss mixture. |
+| `distillation.fake_updates_per_student_step` | `1` | In DMD, make extra fake score optimizer attempts on detached student rollouts from the current effective batch. Each extra attempt uses fresh score noise. Logs include the number of successful fake score updates. |
+| `train.resume_mode` | `restart_stream` | Start with `exact` to save the data cursor, random streams, and original LR horizon. Resume an exact checkpoint on the same single-device CPU, CUDA, or MPS setup, with matching data, teacher weights, and configuration. You may change `output_dir` or `max_steps` while retaining the original LR decay horizon. |
+
+The following example uses EMA for long-rollout checkpoint selection and ramps generated history with the same sampler-aligned noise schedule.
+
+```yaml
+train:
+  df_sampler_match_prob: 0.3
+  generated_history_prob_schedule:
+    - {step: 1, probability: 0.0}
+    - {step: 500, probability: 0.15}
+  resume_mode: exact
+benchmark:
+  enabled: true
+  rollout_horizon: 64
+  selection_weights: ema
+  selection_metric: benchmark_rollout_generated_mse_h64
+```
+
+Keep these settings and the cache fixed across an interrupted run and its restart. Bitwise comparison also depends on the execution hardware and kernels. For quality ablations, compare the history schedule with a fixed probability at the same average exposure. Compare motion sampling with uniform draws within episodes and use the per-case scores to inspect both low-motion and high-motion validation episodes. For DMD and on-policy Euler, also compare wall-clock time because additional score updates or student rollout steps increase training work.
 
 ### Distillation modes
 
@@ -355,7 +385,7 @@ The student runs the full four-step Euler sampler for each block and keeps param
 
 Set `distillation.fake_score_lr` separately from `train.lr`. `distillation.t_min` and `t_max` bound the score noise interval and default to `0.02` and `0.98`. Training logs include `dmd_fake_score_loss`. Checkpoints save the fake score, optimizer, precision scaler, and teacher identity. Resume with the original DMD settings and `--resume`. Offline evaluation reads the student weights and keeps the four-step budget. [PushT configuration](configs/dmd_pusht.yaml)
 
-New DMD runs with a benchmark use `benchmark.two_block_rollout: true` by default. Best-checkpoint selection uses the generated-history two-block score. Enable this setting explicitly when resuming an older run that saved a sliding-only protocol.
+New DMD runs with a benchmark use `benchmark.two_block_rollout: true` by default and select on the generated-history two-block score unless another metric is configured. Enable this setting explicitly when resuming an older run that saved a sliding-only protocol.
 
 ## Optional latent forecast benchmark
 
@@ -396,7 +426,7 @@ Counterfactual targets are available for the synthetic blob simulator. Cached Pu
 
 ### Replay and select checkpoints
 
-Use the checkpoint's original protocol and model weights to verify its saved development report.
+Use the checkpoint's original protocol and recorded weight source to verify its saved development report.
 
 ```bash
 python scripts/eval_benchmark.py \
@@ -405,9 +435,9 @@ python scripts/eval_benchmark.py \
   --output runs/mps_benchmark/replay_000100.json
 ```
 
-Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. To use a version 1 or 2 checkpoint as a pairing reference, evaluate it without `--check` to write a report with a data fingerprint. Use `--split test --test-settings-from <validation-report>` to inherit forecast settings while selecting fresh test cases and noise.
+Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the saved training report's forecast settings and model or EMA weights. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. To use a version 1 or 2 checkpoint as a pairing reference, evaluate it without `--check` to write a report with a data fingerprint. Use `--split test --test-settings-from <validation-report>` to inherit forecast settings while selecting fresh test cases and noise.
 
-`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses the longest enabled growing-prefix score with generated history, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the growing-prefix settings on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
+`best_benchmark.json` points to the checkpoint with the lowest development MSE. The automatic policy uses the longest enabled growing-prefix score with generated history, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the growing-prefix settings on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` or `--weights model` to override the weight source for a fresh report.
 
 ### Compare sampling budgets
 

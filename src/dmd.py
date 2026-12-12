@@ -27,11 +27,12 @@ class DMD:
     t_min: float
     t_max: float
     dtype: torch.dtype
+    fake_updates_per_student_step: int = 1
 
     @property
     def identity(self) -> dict:
         """Record the immutable teacher and objective settings for resume."""
-        return {
+        identity = {
             "teacher_sha256": self.teacher_sha256,
             "teacher_weights": self.teacher_weights,
             "guidance_scale": self.guidance_scale,
@@ -40,16 +41,18 @@ class DMD:
             "t_min": self.t_min,
             "t_max": self.t_max,
         }
+        if self.fake_updates_per_student_step != 1:
+            identity["fake_updates_per_student_step"] = self.fake_updates_per_student_step
+        return identity
 
-    def losses(
+    def _score_inputs(
         self,
         generated: torch.Tensor,
         observed: torch.Tensor,
         actions: torch.Tensor,
         *,
         generator: torch.Generator | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score two generated blocks after a shared noise draw and a clean prefix."""
+    ) -> tuple[torch.Tensor, ...]:
         if (
             generated.ndim != 5 or observed.ndim != 5
             or generated.shape[:2] != observed.shape[:2] or generated.shape[3:] != observed.shape[3:]
@@ -59,8 +62,7 @@ class DMD:
         ):
             raise ValueError("DMD expects matching latent grids and actions covering the observed and generated frames.")
 
-        generated_fp32 = generated.float()
-        clean = generated_fp32.detach()
+        clean = generated.detach().float()
         actions = actions.detach()
         rng_device = clean.device if generator is None else generator.device
         batch_size = clean.shape[0]
@@ -74,21 +76,45 @@ class DMD:
         times = torch.cat((t.new_zeros((batch_size, prefix_frames)), t.expand(-1, clean.shape[2])), dim=1)
         keep_actions = torch.zeros((batch_size, 1, 1), device=actions.device, dtype=torch.bool)
 
-        with torch.amp.autocast(clean.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
-            fake_velocity = self.fake_model(latent, times, actions, action_drop_mask=keep_actions)
-        fake_velocity = fake_velocity[:, :, prefix_frames:].float()
+        return clean, noise, noisy, t_view, latent, times, keep_actions
+
+    def _fake_velocity(self, latent, times, actions, keep_actions, prefix_frames):
+        with torch.amp.autocast(latent.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+            velocity = self.fake_model(latent, times, actions.detach(), action_drop_mask=keep_actions)
+        return velocity[:, :, prefix_frames:].float()
+
+    def fake_loss(self, generated: torch.Tensor, observed: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        """Fit the fake score to frozen student samples with fresh noise."""
+        clean, noise, _, _, latent, times, keep_actions = self._score_inputs(generated, observed, actions)
+        fake_velocity = self._fake_velocity(latent, times, actions, keep_actions, observed.shape[2])
+        return F.mse_loss(fake_velocity, noise - clean)
+
+    def losses(
+        self,
+        generated: torch.Tensor,
+        observed: torch.Tensor,
+        actions: torch.Tensor,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score two generated blocks after a shared noise draw and a clean prefix."""
+        clean, noise, noisy, t_view, latent, times, keep_actions = self._score_inputs(
+            generated, observed, actions, generator=generator,
+        )
+        prefix_frames = observed.shape[2]
+        fake_velocity = self._fake_velocity(latent, times, actions, keep_actions, prefix_frames)
         fake_loss = F.mse_loss(fake_velocity, noise - clean)
 
         with torch.no_grad():
             with torch.amp.autocast(clean.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
-                real_velocity = cfg_velocity(self.real_model, latent, times, actions, self.guidance_scale)
+                real_velocity = cfg_velocity(self.real_model, latent, times, actions.detach(), self.guidance_scale)
             real_clean = noisy - t_view * real_velocity[:, :, prefix_frames:].float()
             fake_clean = noisy - t_view * fake_velocity.detach()
             scale = (clean - real_clean).abs().mean(dim=(1, 2, 3, 4), keepdim=True).clamp_min(1e-6)
             gradient = (fake_clean - real_clean) / scale
             target = clean - gradient
 
-        generator_loss = 0.5 * F.mse_loss(generated_fp32, target)
+        generator_loss = 0.5 * F.mse_loss(generated.float(), target)
         return generator_loss, fake_loss
 
 
@@ -116,6 +142,9 @@ def build_dmd(
         raise ValueError("distillation.teacher_weights must be 'model' or 'ema'.")
     weight = validate_guidance_scale(config.get("weight", 1.0), "distillation.weight")
     fake_lr = validate_guidance_scale(config.get("fake_score_lr", 1e-4), "distillation.fake_score_lr")
+    fake_updates = config.get("fake_updates_per_student_step", 1)
+    if type(fake_updates) is not int or fake_updates < 1:
+        raise ValueError("distillation.fake_updates_per_student_step must be a positive integer.")
     t_min = validate_guidance_scale(config.get("t_min", 0.02), "distillation.t_min")
     t_max = validate_guidance_scale(config.get("t_max", 0.98), "distillation.t_max")
     scale = 1.0 if guidance_scale is None else validate_guidance_scale(guidance_scale, "DMD guidance scale")
@@ -153,4 +182,5 @@ def build_dmd(
         raise ValueError(f"The DMD teacher checkpoint changed while loading {checkpoint}.")
 
     fake = deepcopy(student).requires_grad_(True).train().to(rt.device)
-    return DMD(real.teacher, fake, checkpoint, digest, weights_key, scale, weight, fake_lr, t_min, t_max, rt.dtype)
+    return DMD(real.teacher, fake, checkpoint, digest, weights_key, scale, weight, fake_lr, t_min, t_max, rt.dtype,
+               fake_updates_per_student_step=fake_updates)

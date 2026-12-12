@@ -9,6 +9,41 @@ from src.runtime import RuntimeContext
 from src.sampling import forecast_cached_block, forecast_latents
 
 
+def _read_probability(value: object, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise ValueError(f"{field} must be a number between 0 and 1.")
+    return float(value)
+
+
+def _generated_history_schedule(train_config: dict) -> tuple[tuple[int, float], ...]:
+    probability = _read_probability(train_config.get("generated_history_prob", 0.0), "train.generated_history_prob")
+    if "generated_history_prob_schedule" not in train_config:
+        return ((1, probability),)
+
+    field = "train.generated_history_prob_schedule"
+    if probability:
+        raise ValueError(f"{field} requires train.generated_history_prob to be omitted or zero.")
+    entries = train_config["generated_history_prob_schedule"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{field} must be a nonempty list of step and probability mappings.")
+    schedule = []
+    previous_step = 0
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.keys() != {"step", "probability"}:
+            raise ValueError(f"{field}[{index}] must contain step and probability.")
+        step = entry["step"]
+        if type(step) is not int or step <= previous_step or (index == 0 and step != 1):
+            raise ValueError(f"{field} must start at step 1 and use strictly increasing integer steps.")
+        probability = _read_probability(entry["probability"], f"{field}[{index}].probability")
+        schedule.append((step, probability))
+        previous_step = step
+    return tuple(schedule)
+
+
+def generated_history_enabled(train_config: dict) -> bool:
+    return any(probability > 0 for _, probability in _generated_history_schedule(train_config))
+
+
 @dataclass(frozen=True)
 class GeneratedContext:
     """The generated tail and batch rows where it replaces clean conditioning."""
@@ -28,7 +63,7 @@ class GeneratedContext:
 class GeneratedHistory:
     ema_model: torch.nn.Module
     generator: torch.Generator
-    probability: float
+    probability_schedule: tuple[tuple[int, float], ...]
     aligned_probability: float
     context_frames: int
     generated_frames: int
@@ -36,14 +71,33 @@ class GeneratedHistory:
     dtype: torch.dtype
     guidance_scale: float | None
 
+    @property
+    def probability(self) -> float:
+        return self.probability_schedule[0][1]
+
+    def probability_at(self, step: int) -> float:
+        start_step, start_probability = self.probability_schedule[0]
+        if step <= start_step:
+            return start_probability
+        for end_step, end_probability in self.probability_schedule[1:]:
+            if step < end_step:
+                progress = (step - start_step) / (end_step - start_step)
+                return (1 - progress) * start_probability + progress * end_probability
+            start_step, start_probability = end_step, end_probability
+        return start_probability
+
     @torch.no_grad()
     def generate(
-        self, x0: torch.Tensor, actions: torch.Tensor, frame_mask: torch.Tensor,
+        self, x0: torch.Tensor, actions: torch.Tensor, frame_mask: torch.Tensor, *, step: int = 1,
     ) -> GeneratedContext | None:
         """Roll in the EMA history tail for a subset of sampler-aligned clips."""
+        probability = self.probability_at(step)
+        if probability == 0:
+            return None
+
         # Use an independent RNG so roll-in leaves the training noise and dropout streams unchanged.
         draws = torch.rand(x0.shape[0], device="cpu", generator=self.generator).to(x0.device)
-        selected = ~frame_mask[:, 0] & (draws < self.probability / self.aligned_probability)
+        selected = ~frame_mask[:, 0] & (draws < probability / self.aligned_probability)
         indices = selected.nonzero(as_tuple=True)[0]
         if indices.numel() == 0:
             return None
@@ -112,7 +166,7 @@ def build_student_rollout(
         return None
     if rt.dist_strategy == "fsdp" or rt.sequence_parallel_size > 1 or rt.device_type == "xla":
         raise ValueError("Student self-rollout requires dense single-device or DDP training on CPU, CUDA or MPS.")
-    if train_config.get("generated_history_prob", 0.0):
+    if generated_history_enabled(train_config):
         raise ValueError("Choose either student self-rollout or EMA-generated history.")
     if sampler is None or sampler.probability != 1.0:
         raise ValueError("Student self-rollout requires train.df_sampler_match_prob: 1.0.")
@@ -134,15 +188,14 @@ def build_generated_history(
     *,
     single_pass: bool,
 ) -> GeneratedHistory | None:
-    probability = train_config.get("generated_history_prob", 0.0)
-    if isinstance(probability, bool) or not isinstance(probability, (int, float)) or not 0 <= probability <= 1:
-        raise ValueError("train.generated_history_prob must be a number between 0 and 1.")
+    schedule = _generated_history_schedule(train_config)
+    probability = max(probability for _, probability in schedule)
     if probability == 0:
         return None
     if rt.dist_strategy == "fsdp" or ema_model is None:
         raise ValueError("Generated history requires an on-device EMA model. Use single-device training or DDP.")
     if sampler_noise is None or probability > sampler_noise.probability:
-        raise ValueError("train.generated_history_prob must not exceed the sampler-aligned clip probability.")
+        raise ValueError("Generated history probabilities must not exceed the sampler-aligned clip probability.")
 
     context_frames = sampler_noise.context_frames
     if context_frames < 2:
@@ -166,6 +219,6 @@ def build_generated_history(
     # Sequence peers share the data rank and therefore make identical roll-in draws.
     generator = torch.Generator(device="cpu").manual_seed((seed + rt.data_rank + 1234567) % (1 << 64))
     return GeneratedHistory(
-        ema_model, generator, float(probability), sampler_noise.probability, context_frames,
+        ema_model, generator, schedule, sampler_noise.probability, context_frames,
         generated_frames, sampler_noise.sampling_steps, rt.dtype, guidance_scale,
     )

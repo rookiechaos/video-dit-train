@@ -7,14 +7,25 @@ import torch.nn.functional as F
 from src.data import simulate_blob
 
 
+def parse_temporal_delta_lags(value: object, num_frames: int) -> tuple[int, ...]:
+    max_lag = max(1, num_frames - 1)
+    if (not isinstance(value, (list, tuple)) or not value
+            or any(type(lag) is not int or not 1 <= lag <= max_lag for lag in value)
+            or len(set(value)) != len(value)):
+        raise ValueError(f"train.temporal_delta_lags must contain distinct integer frame offsets from 1 to {max_lag}.")
+    return tuple(value)
+
+
 def temporal_delta_loss(
     xt: torch.Tensor,
     t: torch.Tensor,
     velocity: torch.Tensor,
     x0: torch.Tensor,
     frame_mask: torch.Tensor | None = None,
+    *,
+    lags: tuple[int, ...] = (1,),
 ) -> torch.Tensor:
-    """Average the supervised adjacent-frame loss within each clip, then across clips."""
+    """Average supervised pair losses over each clip's active lags, then across clips."""
     if xt.ndim != 5 or xt.shape != velocity.shape or xt.shape != x0.shape:
         raise ValueError("Noisy latents, velocities, and clean latents must share [B, C, T, H, W] shape.")
     if t.shape != (xt.shape[0], xt.shape[2]):
@@ -23,15 +34,20 @@ def temporal_delta_loss(
         raise ValueError("The frame mask must have boolean shape [B, T].")
 
     clean_error = xt.float() - t[:, None, :, None, None].float() * velocity.float() - x0.float()
-    delta_error = clean_error[:, :, 1:] - clean_error[:, :, :-1]
-    if frame_mask is not None:
-        valid_pairs = frame_mask[:, 1:] & frame_mask[:, :-1]
-        delta_error = delta_error.masked_fill(~valid_pairs[:, None, :, None, None], 0.0)
-    pair_losses = F.smooth_l1_loss(delta_error, torch.zeros_like(delta_error), reduction="none").mean(dim=(1, 3, 4))
-    if frame_mask is None:
-        clip_losses = pair_losses.sum(dim=1) / max(1, pair_losses.shape[1])
-    else:
-        clip_losses = pair_losses.sum(dim=1) / valid_pairs.sum(dim=1, dtype=pair_losses.dtype).clamp_min(1)
+    clip_losses = clean_error.new_zeros(xt.shape[0])
+    active_lags = torch.zeros_like(clip_losses)
+    for lag in lags:
+        delta_error = clean_error[:, :, lag:] - clean_error[:, :, :-lag]
+        if frame_mask is None:
+            pair_counts = active_lags.new_full(active_lags.shape, delta_error.shape[2])
+        else:
+            valid_pairs = frame_mask[:, lag:] & frame_mask[:, :-lag]
+            delta_error = delta_error.masked_fill(~valid_pairs[:, None, :, None, None], 0.0)
+            pair_counts = valid_pairs.sum(dim=1, dtype=delta_error.dtype)
+        pair_losses = F.smooth_l1_loss(delta_error, torch.zeros_like(delta_error), reduction="none").mean(dim=(1, 3, 4))
+        clip_losses = clip_losses + pair_losses.sum(dim=1) / pair_counts.clamp_min(1)
+        active_lags = active_lags + (pair_counts > 0)
+    clip_losses = clip_losses / active_lags.clamp_min(1)
     return clip_losses.sum() / max(1, xt.shape[0])
 
 

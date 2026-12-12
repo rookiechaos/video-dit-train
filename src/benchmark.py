@@ -17,6 +17,7 @@ from src.sampling import Forecast, forecast_latents, rollout_growing_prefix, rol
 
 BENCHMARK_DATA_IDENTITY_VERSION = 3
 BENCHMARK_PROTOCOL_VERSION = 4
+BENCHMARK_WEIGHTS = ("model", "ema")
 
 
 def _cpu_generator(seed: int) -> torch.Generator:
@@ -383,6 +384,41 @@ def benchmark_primary_metric(protocol: dict) -> str:
     if protocol["rollout_horizon"]:
         return "benchmark_rollout_generated_mse"
     return "benchmark_latent_mse"
+
+
+def benchmark_selection_weights(config: dict, *, default_weights: str = "model") -> str:
+    weights = config.get("selection_weights", default_weights)
+    if weights not in BENCHMARK_WEIGHTS:
+        raise ValueError("benchmark.selection_weights must be 'model' or 'ema'.")
+    return weights
+
+
+def resolve_benchmark_selection(config: dict, protocol: dict, *, default_weights: str = "model") -> dict[str, str]:
+    """Resolve a weight source and a lower-is-better target error available in this protocol."""
+    weights = benchmark_selection_weights(config, default_weights=default_weights)
+    metric = config.get("selection_metric", "auto")
+    if metric == "auto":
+        return {"weights": weights, "metric": benchmark_primary_metric(protocol)}
+    if not isinstance(metric, str):
+        raise ValueError("benchmark.selection_metric must be 'auto' or a benchmark MSE key.")
+
+    prediction_frames = _read_int(protocol, "prediction_frames", 8)
+    horizons = {"benchmark_latent_mse": prediction_frames}
+    rollout_horizons = _rollout_horizons(protocol, prediction_frames)
+    for name, horizon in zip(("rollout", "two_block", "three_block"), rollout_horizons, strict=True):
+        if horizon:
+            for history in ("generated", "real"):
+                horizons[f"benchmark_{name}_{history}_mse"] = horizon
+
+    if metric in horizons or (protocol.get("counterfactual", False) and metric == "benchmark_counterfactual_latent_mse"):
+        return {"weights": weights, "metric": metric}
+    base, _, frame = metric.rpartition("_h")
+    limit = horizons.get(base, 0)
+    if limit and frame.isascii() and frame.isdecimal() and len(frame) <= len(str(limit)):
+        index = int(frame)
+        if 0 < index <= limit and frame == str(index):
+            return {"weights": weights, "metric": metric}
+    raise ValueError(f"benchmark.selection_metric {metric!r} is not a target MSE available in the benchmark protocol.")
 
 
 def _resolve_cases(dataset: Dataset, case_ids: list[str]) -> tuple[int, ...]:

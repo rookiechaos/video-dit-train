@@ -25,6 +25,7 @@ class VelocityDistillation:
     guidance_scale: float | None = 1.0
     teacher_sampling_steps: int | None = None
     init_from_teacher: bool = False
+    on_policy_euler_prob: float = 0.0
 
     @property
     def student_sampling_steps(self) -> int | None:
@@ -60,6 +61,25 @@ def _teacher_sampling_steps(config: Mapping) -> int:
     return steps
 
 
+def on_policy_euler_probability(config: Mapping | None) -> float:
+    """Read the probability of using student-visited Euler states."""
+    if config is None:
+        return 0.0
+    if not isinstance(config, Mapping):
+        raise ValueError("distillation must be a YAML mapping.")
+    field = "distillation.on_policy_euler_prob"
+    probability = config.get("on_policy_euler_prob", 0.0)
+    if isinstance(probability, bool) or not isinstance(probability, (int, float)) or not 0 <= probability <= 1:
+        raise ValueError(f"{field} must be a number between 0 and 1.")
+    if probability:
+        if (config.get("mode") != "euler" or config.get("teacher_checkpoint") in (None, "")
+                or not _distillation_weight(config, "euler")):
+            raise ValueError(f"{field} requires active Euler distillation with a teacher checkpoint.")
+        if _teacher_sampling_steps(config) < 4:
+            raise ValueError(f"{field} requires at least two student Euler steps.")
+    return float(probability)
+
+
 def _euler_guidance_scale(config: Mapping) -> float | None:
     scale = config.get("guidance_scale")
     return None if scale is None else validate_guidance_scale(scale, "distillation.guidance_scale")
@@ -86,6 +106,59 @@ def distilled_sampling_steps(full_cfg: Mapping) -> int | None:
     if steps is not None and (type(steps) is not int or steps < 1):
         raise ValueError("post_training.sampling_steps must be a positive integer.")
     return steps
+
+
+@torch.no_grad()
+def on_policy_euler_inputs(
+    model: torch.nn.Module,
+    interpolated: torch.Tensor,
+    initial_noise: torch.Tensor,
+    timesteps: torch.Tensor,
+    actions: torch.Tensor,
+    frame_mask: torch.Tensor,
+    *,
+    probability: float,
+    sampling_steps: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Roll selected forecasts from noise to their supervised timestep with the current student."""
+    if probability == 0:
+        return interpolated, frame_mask.new_zeros(frame_mask.shape[0])
+
+    forecast_times = timesteps.masked_fill(~frame_mask, 0.0).amax(dim=1)
+    target_step = ((1.0 - forecast_times) * sampling_steps).round().long().clamp(0, sampling_steps - 1)
+    selected = (target_step > 0) & frame_mask.any(dim=1)
+    if probability < 1:
+        selected &= torch.rand(selected.shape, device=selected.device) < probability
+    indices = selected.nonzero(as_tuple=True)[0]
+    if indices.numel() == 0:
+        return interpolated, selected
+
+    selected_mask = frame_mask[indices]
+    selected_times = timesteps[indices]
+    selected_actions = actions[indices]
+    target_step = target_step[indices]
+    target_input = interpolated[indices]
+    broadcast_mask = selected_mask[:, None, :, None, None]
+    state = torch.where(broadcast_mask, initial_noise[indices].float(), target_input.float())
+    keep_actions = selected_mask.new_zeros((indices.numel(), 1, 1))
+    rollin_grid = euler_timesteps(sampling_steps)[:int(target_step.max())]
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.amp.autocast(state.device.type, dtype=dtype, enabled=dtype != torch.float32, cache_enabled=False):
+            for step, time in enumerate(rollin_grid):
+                active = selected_mask & (target_step[:, None] > step)
+                times = torch.where(active, time, selected_times)
+                velocity = model(state, times, selected_actions, action_drop_mask=keep_actions).float()
+                state.sub_(velocity.masked_fill(~active[:, None, :, None, None], 0.0), alpha=1.0 / sampling_steps)
+    finally:
+        model.train(was_training)
+
+    result = interpolated.clone()
+    result[indices] = torch.where(broadcast_mask, state.to(interpolated.dtype), target_input)
+    return result, selected
 
 
 def euler_distillation_target(
@@ -122,8 +195,7 @@ def load_velocity_distillation(
     """Load a frozen teacher from a full training checkpoint when enabled."""
     if config is None:
         return None
-    if not isinstance(config, Mapping):
-        raise ValueError("distillation must be a YAML mapping.")
+    on_policy_probability = on_policy_euler_probability(config)
 
     checkpoint_path = config.get("teacher_checkpoint")
     if checkpoint_path is None or checkpoint_path == "":
@@ -212,5 +284,5 @@ def load_velocity_distillation(
     teacher.requires_grad_(False).eval().to(rt.device)
     return VelocityDistillation(
         teacher, weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale,
-        teacher_sampling_steps, init_from_teacher,
+        teacher_sampling_steps, init_from_teacher, on_policy_probability,
     )
