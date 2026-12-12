@@ -34,15 +34,20 @@ class CausalCacheTest(unittest.TestCase):
             context, actions, noise = data["context"], data["actions"], data["noise"]
             calibration = calibrate_motion(model, context, actions, noise, probes=2, validation_samples=2)
 
-        for frames in (2, 4):
+        for frames in (2, 3, 4):
             options = dict(budget=3, block_size=frames, steps=4, anchor_fraction=0.5, appearance_refresh=4)
             baseline, report = forecast_stream(model, context, actions, noise, calibration, **options)
             self.assertEqual(report["anchor_policy"], "prefix_mean")
-            # Both CFG branches run all 8 heads once, then 4 motion heads on half the frames.
-            sites = 2 * context.shape[0] * model.pos_spatial.shape[2] * noise.shape[2]
-            computed = sites * (8 + 3 * 4 // 2)
-            self.assertEqual(report["reused_temporal_queries"], sites * 8 * 4 - computed)
-            self.assertEqual(report["denoise_temporal_query_key_slots"], computed * (3 + frames))
+            # Both CFG branches run 8 heads once, then 4 motion heads on half of each block (rounded up).
+            sites = 2 * context.shape[0] * model.pos_spatial.shape[2]
+            reused = slots = 0
+            for block in noise.split(frames, dim=2):
+                length = block.shape[2]
+                computed = 8 * length + 3 * 4 * ((length + 1) // 2)
+                reused += 4 * 8 * length - computed
+                slots += computed * (3 + length)
+            self.assertEqual(report["reused_temporal_queries"], sites * reused)
+            self.assertEqual(report["denoise_temporal_query_key_slots"], sites * slots)
 
             for index in range(1, noise.shape[2]):
                 for change in ("action", "noise"):

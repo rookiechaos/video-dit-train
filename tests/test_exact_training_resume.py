@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import yaml
 
+from scripts.eval_benchmark import main as evaluate
 from src.runtime import NoOpScaler, RuntimeContext
 from train import compute_loss, main
 
@@ -115,6 +116,34 @@ class ExactTrainingResumeTest(TestCase):
         self.assertEqual(extended["exact_training"]["schedule_steps"], 4)
         original_final_lr = self.read_checkpoint(uninterrupted, 4)["scheduler"]["_last_lr"]
         self.assertEqual(extended["scheduler"]["_last_lr"], original_final_lr)
+
+    def test_exact_fork_preserves_scheduled_compression_stratification_and_ema_replay(self):
+        self.config["model"].update(spatial_attention="vsa", vsa_tile_size=1, vsa_top_k=1, quantization="w8a8")
+        self.config["train"].update(
+            max_steps=3, df_sampler_match_prob=1.0, euler_step_sampling="stratified",
+            ema_half_life_clips=8, ema_update_every=2, qat_start_step=2,
+            vsa_top_k_schedule=[{"step": 1, "top_k": None}, {"step": 3, "top_k": 1}],
+        )
+        self.config["benchmark"].update(selection_weights="ema", selection_metric="benchmark_rollout_generated_mse")
+        original, fork = self.root / "uninterrupted", self.root / "fork"
+        self.run_training()
+        self.config["train"]["output_dir"] = str(fork)
+        self.run_training(resume=original / "ckpt_000001.pt")
+        records = [json.loads(line) for line in (fork / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["train_vsa_top_k"] for row in records], [4, 1])
+        for row in records:
+            step = row["step"]
+            self.assertEqual(row["train_quantization"], "w8a8")
+            self.assertEqual(row["euler_step_counts"], [2, 2])
+            expected, actual = self.read_checkpoint(original, step), self.read_checkpoint(fork, step)
+            for key in ("model", "ema", "ema_schedule", "optimizer", "scheduler", "exact_training"):
+                self.assert_state_equal(actual[key], expected[key])
+            self.assertEqual(actual["benchmark"]["selection"]["weights"], "ema")
+            with (
+                patch("scripts.eval_benchmark.setup_runtime", return_value=_cpu_runtime(seed=23)),
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+            ):
+                evaluate(["--checkpoint", str(fork / f"ckpt_{step:06d}.pt"), "--check", "--atol", "0", "--rtol", "0"])
 
     def test_exact_resume_rejects_a_legacy_checkpoint(self):
         self.config["train"].pop("resume_mode")

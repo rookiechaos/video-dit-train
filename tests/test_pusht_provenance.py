@@ -1,4 +1,6 @@
+from argparse import Namespace
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -9,6 +11,8 @@ from unittest.mock import patch
 import torch
 import yaml
 
+from scripts.eval_benchmark import main as evaluate_benchmark
+from scripts.eval_pusht import _run as evaluate_pusht, _validate_cache_splits
 from scripts.pusht_baseline import _cache_options, check_cache
 from src.data import CachedVideoActionDataset
 from src.model import DiTConfig
@@ -70,8 +74,30 @@ class PushTProvenanceTest(TestCase):
         (cache / "cache_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         return cache
 
-    def test_baseline_validates_actual_strided_window_starts(self):
+    def test_direct_training_checks_held_out_membership_and_windows(self):
         cache = self.make_cache("valid")
+        train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
+        clip = cache / "val" / "clip_000000.pt"
+        item = torch.load(clip, weights_only=True)
+        torch.save({**item, "frame_index": torch.tensor([7, 8, 8, 10])}, clip)
+        with self.assertRaisesRegex(ValueError, "frame indices"):
+            training_cache_provenance(train)
+        torch.save(item, clip)
+        episode = cache / "episodes" / "val" / "episode_000002.pt"
+        episode.write_bytes((cache / "episodes" / "test" / "episode_000004.pt").read_bytes())
+        with self.assertRaisesRegex(ValueError, "episode_index that differs"):
+            training_cache_provenance(train)
+        manifest = cache / "cache_manifest.json"
+        data = json.loads(manifest.read_bytes())
+        data["splits"]["test"]["episodes"][0]["episode_index"] = 0
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Episode 0 appears more than once"):
+            training_cache_provenance(train)
+
+    def test_all_cache_entry_points_validate_actual_strided_window_starts(self):
+        cache = self.make_cache("valid")
+        manifest = json.loads((cache / "cache_manifest.json").read_bytes())
+        train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
         self.assertEqual(check_cache(self.config, cache)["splits"]["train"]["clips"], 6)
         for split in ("train", "val", "test"):
             path = cache / split / "clip_000001.pt"
@@ -81,6 +107,11 @@ class PushTProvenanceTest(TestCase):
                     torch.save({**sample, "frame_index": torch.arange(start, start + 4)}, path)
                     with self.assertRaisesRegex(ValueError, "window starts differ"):
                         check_cache(self.config, cache)
+                    with self.assertRaisesRegex(ValueError, "window starts differ"):
+                        _validate_cache_splits(cache, manifest)
+                    if split != "test":
+                        with self.assertRaisesRegex(ValueError, "window starts differ"):
+                            training_cache_provenance(train)
             torch.save(sample, path)
 
     def test_training_checkpoint_keeps_original_split_across_warm_start(self):
@@ -103,6 +134,58 @@ class PushTProvenanceTest(TestCase):
             self.assertEqual(state["cache_provenance"]["train_episode_ids"], list(range(6)))
             with self.assertRaisesRegex(ValueError, "trained on held-out"):
                 verify_training_split(parent, state, digest, {2, 3, 4, 5}, allow_unverified=True)
+
+    def test_archived_fork_replays_its_best_after_cache_relocation(self):
+        cache = self.make_cache("cache")
+        fingerprint = check_cache(self.config, cache)["cache_manifest_sha256"]
+        self.config["data"] = {"data_dir": str(cache)}
+        self.config["train"].update(lr=0.0, save_every=1)  # Keep the first score tied across resumes.
+        self.config["benchmark"].update(every=1, selection_weights="model")
+        runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+
+        def train(output, steps, resume=None):
+            self.config["train"].update(max_steps=steps, output_dir=str(output))
+            recipe = self.root / "config.yaml"
+            recipe.write_text(yaml.safe_dump(self.config), encoding="utf-8")
+            main(["--config", str(recipe)] + (["--resume", str(resume)] if resume else []))
+
+        source, fork, recovered = (self.root / name for name in ("source", "fork", "recovered"))
+        with patch("train.setup_runtime", return_value=runtime), redirect_stdout(StringIO()):
+            train(source, 1)
+            train(fork, 3, source / "ckpt_000001.pt")
+            original_best = json.loads((fork / "best_benchmark.json").read_bytes())
+            source.rename(self.root / "detached")
+            train(fork, 3, fork / "ckpt_000002.pt")
+            archived, = (fork / "archived_checkpoints").rglob("ckpt_000003.pt")
+            train(recovered, 4, archived)
+
+        best = json.loads((recovered / "best_benchmark.json").read_bytes())
+        pinned = recovered / best["checkpoint"]
+        self.assertEqual(best, original_best)
+        self.assertTrue(pinned.is_relative_to(recovered / "inherited_best"))
+        self.assertEqual(hashlib.sha256(pinned.read_bytes()).hexdigest(), best["sha256"])
+        relocated = cache.rename(self.root / "relocated")
+        for split in ("train", "val", "test"):
+            (relocated / split).rename(self.root / split)  # An evaluation-only cache uses complete episodes.
+        output = self.root / "reports"
+        options = Namespace(
+            checkpoint=[pinned, recovered / "ckpt_000004.pt"], data_dir=relocated, output_dir=output,
+            weights=None, selection_metric=None, num_videos=0, rollout_horizon=None, allow_unverified_splits=False,
+        )
+        with (
+            patch("scripts.eval_benchmark.setup_runtime", return_value=runtime),
+            patch("scripts.eval_pusht.subprocess.run", side_effect=lambda command, **_: evaluate_benchmark(command[2:])),
+            redirect_stdout(StringIO()),
+        ):
+            evaluate_pusht(options)
+        selection = json.loads((output / "selection.json").read_bytes())
+        self.assertTrue(selection["all_training_splits_verified"])
+        self.assertEqual(selection["cache_manifest_sha256"], fingerprint)
+        self.assertEqual(selection["selected"]["checkpoint"], str(pinned))
+        self.assertEqual(selection["selected"]["value"], best["value"])
+        validation = json.loads(pinned.with_suffix(".benchmark.json").read_bytes())
+        test = json.loads((output / "test.json").read_bytes())
+        self.assertTrue(set(test["protocol"]["noise_seeds"]).isdisjoint(validation["protocol"]["noise_seeds"]))
 
     def test_untracked_intermediate_run_preserves_known_conflicts(self):
         cache = self.make_cache("cache")

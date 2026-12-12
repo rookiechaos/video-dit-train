@@ -79,6 +79,15 @@ class CheckpointArchiveTest(unittest.TestCase):
                 self.assertEqual((archive / profile.name).read_text(encoding="utf-8"), record)
                 self.assertFalse(profile.exists())
 
+    def test_latest_resume_retires_a_best_from_a_disabled_benchmark(self):
+        self.best_path.write_text(json.dumps(self.restored_best), encoding="utf-8")
+        self.assertIsNone(self.rollback(best=self.restored_best)[0])
+        archive, best = self.rollback()
+        self.assertIsNone(best)
+        self.assertFalse(self.best_path.exists())
+        self.assertEqual(json.loads((archive / self.best_path.name).read_text()), self.restored_best)
+        self.assertTrue(self.resume.exists())
+
     def test_fresh_runs_do_not_reuse_profiles_or_inherited_snapshots(self):
         for artifact in ("xla_profile.json", "inherited_best"):
             with self.subTest(artifact=artifact), TemporaryDirectory() as directory:

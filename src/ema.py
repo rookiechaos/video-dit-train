@@ -75,7 +75,7 @@ class EMAModel:
                 FullyShardedDataParallel as FSDP,
                 StateDictType,
             )
-            policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+            policy = FullStateDictConfig(offload_to_cpu=rt.device_type != "cpu", rank0_only=True)
             with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, policy):
                 full_sd = model.state_dict()
             if rt.is_main and self.ema_model is not None:

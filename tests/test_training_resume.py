@@ -162,6 +162,31 @@ class TrainingResumeTest(TestCase):
                             main(arguments + extra)
                         self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, original)
 
+    def test_training_failure_releases_log_and_runtime_before_retry(self):
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            output = Path(directory) / "run"
+            recipe = output.with_suffix(".yaml")
+            recipe.write_text(yaml.safe_dump(_tiny_config(output)), encoding="utf-8")
+            runtime = _cpu_runtime()
+            events = []
+            original_close = MetricLogger.close
+
+            def close(logger):
+                original_close(logger)
+                self.assertTrue(logger.file.closed)
+                events.append("log")
+
+            with (
+                patch("train.setup_runtime", return_value=runtime),
+                patch("train.cleanup_runtime", side_effect=lambda _: events.append("runtime")),
+                patch.object(MetricLogger, "close", close),
+                patch("train.compute_loss", side_effect=RuntimeError("interrupted forward")),
+                self.assertRaisesRegex(RuntimeError, "interrupted forward"),
+            ):
+                main(["--config", str(recipe)])
+            self.assertEqual(events, ["log", "runtime"])
+            self.assertFalse(list(output.glob("ckpt_*")))
+
     def test_new_log_writer_cannot_append_to_another_run(self):
         with TemporaryDirectory() as directory:
             output = Path(directory)

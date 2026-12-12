@@ -103,13 +103,22 @@ def distilled_guidance_scale(full_cfg: Mapping) -> float | None:
 
 def distilled_sampling_steps(full_cfg: Mapping) -> int | None:
     """Return the coarse Euler step count learned by the checkpoint, if any."""
-    config = _checkpoint_distillation(full_cfg, ("euler",))
+    config = _checkpoint_distillation(full_cfg, ("cfg", "euler"))
     if config is not None:
-        return _teacher_sampling_steps(config) // 2
+        # Legacy recipes could carry stale post_training fields alongside the active objective.
+        return _teacher_sampling_steps(config) // 2 if config["mode"] == "euler" else None
     steps = (full_cfg.get("post_training") or {}).get("sampling_steps")
     if steps is not None and (type(steps) is not int or steps < 1):
         raise ValueError("post_training.sampling_steps must be a positive integer.")
     return steps
+
+
+def inherited_sampler(full_cfg: Mapping) -> dict | None:
+    """Resolve sampler metadata identically for warm starts and training resumes."""
+    if _checkpoint_distillation(full_cfg, ("cfg", "euler")) is None:
+        # Preserve the original field set for exact resume of legacy post-training runs.
+        return full_cfg.get("post_training")
+    return {"sampling_steps": distilled_sampling_steps(full_cfg), "guidance_scale": distilled_guidance_scale(full_cfg)}
 
 
 def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig) -> bool:

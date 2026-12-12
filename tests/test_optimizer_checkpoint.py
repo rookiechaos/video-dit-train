@@ -24,7 +24,7 @@ def _bundle(rank=0, strategy="none"):
         in_channels=1, action_dim=2, num_frames=4, spatial_size=4, patch_size=2, hidden_dim=16,
         depth=1, num_heads=2, action_dropout=0,
     ))
-    ema = EMAModel(model, rt)
+    ema = EMAModel(model, rt, update_every=2, half_life_clips=8)
     if strategy == "fsdp":
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
         from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
@@ -47,6 +47,7 @@ def _step(model, ema, optimizer, scheduler, rt):
     loss.backward()
     optimizer.step()
     scheduler.step()
+    ema.update(model, scheduler.last_epoch, rt, global_batch_clips=2)
 
 
 def _cross_backend_resume(rank, root):
@@ -74,6 +75,10 @@ def _cross_backend_resume(rank, root):
             restore_checkpoint(source, *restored)
             _step(*reference)
             _step(*restored)
+            dist.barrier()
+            if rank == 0:
+                torch.testing.assert_close(restored[1].state_dict(), reference[1].state_dict())
+                torch.testing.assert_close(restored[1].schedule_state_dict(), reference[1].schedule_state_dict())
             if strategy != "fsdp":
                 plain = restored[0].module if strategy == "ddp" else restored[0]
                 torch.testing.assert_close(plain.state_dict(), reference[0].state_dict())

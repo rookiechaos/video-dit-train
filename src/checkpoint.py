@@ -125,7 +125,14 @@ def archive_resume_tail(
         raise RuntimeError("An interrupted rollback is pending. Resume from the checkpoint that started that rollback first.")
     best_path = out_dir / "best_benchmark.json"
     archive = None
-    if future or pending.exists():
+    # A change of policy can retire the previous best even when resuming the latest weights.
+    stale_best = False
+    if best_path.is_file() and not future:
+        try:
+            stale_best = json.loads(best_path.read_bytes()) != best_benchmark
+        except ValueError:
+            stale_best = True
+    if future or pending.exists() or stale_best:
         # Retain this directory after a failed rename so a retry rejoins weights and sidecars.
         pending.mkdir(parents=True, exist_ok=True)
         files = sorted(future, key=lambda path: (path.suffix != ".pt", path.name))

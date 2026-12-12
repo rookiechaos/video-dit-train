@@ -20,7 +20,7 @@ from src.benchmark import (
 )
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
-from src.distillation import distilled_guidance_scale, distilled_sampling_steps
+from src.distillation import distilled_guidance_scale, distilled_sampling_steps, supports_cfg_teacher
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.quantization import QUANTIZATION_MODES
@@ -301,6 +301,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         mode, scale = _resolve_guidance(
             benchmark_cfg, distilled_guidance_scale(cfg), guidance_mode, guidance_scale
         )
+        if not args.check and mode == "cfg" and scale != 1.0 and not supports_cfg_teacher(state, model_cfg):
+            raise ValueError("CFG evaluation requires a standard checkpoint trained with action dropout.")
         benchmark_cfg.update(guidance_mode=mode, guidance_scale=scale)
         if protocol is not None and (
             mode != protocol.get("guidance_mode", "conditional") or scale != protocol.get("guidance_scale", 1.0)
@@ -346,8 +348,12 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         strategy = train_cfg.get("dist_strategy", "ddp")
         if use_xla:
             strategy = "xla"
-        elif strategy == "xla" or (strategy == "none" and int(os.environ.get("WORLD_SIZE", "1")) > 1):
-            # Replicate single-device weights when the evaluator is launched with torchrun.
+        elif strategy == "xla":
+            strategy = "ddp"
+        elif int(os.environ.get("WORLD_SIZE", "1")) > 1 and (
+            strategy == "none" or (strategy == "fsdp" and not torch.cuda.is_available())
+        ):
+            # Full weights can use DDP if the training strategy cannot run on this worker group.
             strategy = "ddp"
         rt = setup_runtime(
             prefer_fp16=not use_xla and bool(train_cfg.get("prefer_fp16", False)),

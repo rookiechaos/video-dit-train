@@ -1,5 +1,4 @@
 import argparse
-from collections import Counter
 import hashlib
 from importlib.metadata import distributions
 import io
@@ -21,7 +20,7 @@ import yaml
 from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
 from src.model import DiTConfig
-from src.pusht_provenance import checkpoint_run_dir
+from src.pusht_provenance import checkpoint_run_dir, manifest_episodes, validate_clip_windows, validate_episode_files
 from src.runtime import sdpa_attention_context
 
 
@@ -55,8 +54,11 @@ def _read_cache_file(path: Path, cache: Path, digest):
     return torch.load(io.BytesIO(content), weights_only=True, map_location="cpu")
 
 
-def _check_clip(item: dict, path: Path, model: DiTConfig, frames: int, episode: dict) -> None:
-    latent, action, indices = item["latent"], item["action"], item["frame_index"]
+def _check_tensors(item: dict, path: Path, model: DiTConfig) -> None:
+    latent, action = item.get("latent"), item.get("action")
+    if not isinstance(latent, torch.Tensor) or latent.ndim != 4 or not isinstance(action, torch.Tensor):
+        raise ValueError(f"Missing or invalid latent or action tensor in {path}.")
+    frames = latent.shape[1]
     size = model.spatial_size
     if latent.shape != (model.in_channels, frames, size, size) or action.shape != (frames, model.action_dim):
         raise ValueError(f"Unexpected latent or action shape in {path}.")
@@ -64,17 +66,12 @@ def _check_clip(item: dict, path: Path, model: DiTConfig, frames: int, episode: 
         raise ValueError(f"Unexpected latent or action dtype in {path}.")
     if not torch.isfinite(latent).all() or not torch.isfinite(action).all():
         raise ValueError(f"Nonfinite latent or action values in {path}.")
-    if (indices.shape != (frames,) or indices.dtype != torch.long or
-            not torch.all(indices[1:] - indices[:-1] == 1) or
-            indices[0] < episode["first_frame_index"] or indices[-1] > episode["last_frame_index"]):
-        raise ValueError(f"Invalid source frame indices in {path}.")
 
 
 def check_cache(cfg: dict, cache: Path) -> dict:
     manifest_bytes = (cache / "cache_manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
-    if manifest.get("schema_version") != 1:
-        raise ValueError("Unsupported cache manifest version.")
+    membership = manifest_episodes(manifest)
     spec, benchmark = cfg["pusht"], cfg["benchmark"]
     model = DiTConfig.from_mapping(cfg["model"])
     if type(spec["stride"]) is not int or spec["stride"] < 1:
@@ -110,56 +107,27 @@ def check_cache(cfg: dict, cache: Path) -> dict:
             raise ValueError(f"Action statistics {name!r} differ from the cache manifest.")
     if not torch.all(stats["scale"] > 0):
         raise ValueError("Action normalization scales must be positive.")
-    seen_episodes = set()
+
+    def read_sample(path: Path) -> dict:
+        item = _read_cache_file(path, cache, digest)
+        _check_tensors(item, path, model)
+        return item
+
     summaries = {}
-    for split in ("train", "val", "test"):
-        record = manifest["splits"][split]
-        episodes = {row["episode_index"]: row for row in record["episodes"]}
-        if (not episodes or len(episodes) != len(record["episodes"]) or len(episodes) != record["episode_count"]
-                or any(type(key) is not int or key < 0 for key in episodes) or seen_episodes.intersection(episodes)):
-            raise ValueError(f"Invalid or overlapping episode membership for {split}.")
-        seen_episodes.update(episodes)
-        starts = {episode_id: Counter() for episode_id in episodes}
-        for path in sorted((cache / split).glob("clip_*.pt")):
-            item = _read_cache_file(path, cache, digest)
-            episode_id = item["episode_index"]
-            if type(episode_id) is not int or episode_id not in episodes:
-                raise ValueError(f"Unexpected episode {episode_id} in {path}.")
-            _check_clip(item, path, model, model.num_frames, episodes[episode_id])
-            starts[episode_id][item["frame_index"][0].item()] += 1
-        for episode_id, episode in episodes.items():
-            first = episode["first_frame_index"]
-            frames = episode["frames"]
-            if frames < model.num_frames or episode["last_frame_index"] != first + frames - 1:
-                raise ValueError(f"Invalid frame range for {split} episode {episode_id}.")
-            expected = range(first, first + frames - model.num_frames + 1, spec["stride"])
-            if episode["clip_count"] != len(expected) or starts[episode_id] != Counter(expected):
-                raise ValueError(f"Cached window starts differ from the expected stride for {split} episode {episode_id}.")
-        clip_count = sum(counter.total() for counter in starts.values())
-        if clip_count != record["clip_count"]:
-            raise ValueError(f"Cached clip counts differ from the manifest for {split}.")
+    for split, episodes in membership.items():
+        files = sorted((cache / split).glob("clip_*.pt"))
+        validate_clip_windows(files, split, manifest, episodes, read=read_sample)
+        clip_count = len(files)
         summaries[split] = {"episodes": len(episodes), "clips": clip_count}
         if split == "train":
             if clip_count < cfg["train"]["batch_size"]:
                 raise ValueError("The cache must contain at least one full training microbatch.")
             continue
 
-        episode_files = set()
+        validate_episode_files(cache, split, episodes, read=read_sample)
         required = benchmark["context_frames"] + benchmark_required_horizon(benchmark)
-        eligible = 0
-        for path in sorted((cache / "episodes" / split).glob("episode_*.pt")):
-            item = _read_cache_file(path, cache, digest)
-            episode_id = item["episode_index"]
-            if (type(episode_id) is not int or episode_id not in episodes or episode_id in episode_files
-                    or path.name != f"episode_{episode_id:06d}.pt"):
-                raise ValueError(f"Invalid or duplicate held-out episode file {path}.")
-            episode = episodes[episode_id]
-            _check_clip(item, path, model, episode["frames"], episode)
-            if item["frame_index"][0] != episode["first_frame_index"] or item["frame_index"][-1] != episode["last_frame_index"]:
-                raise ValueError(f"Held-out episode length or frame range differs from the manifest for {path}.")
-            episode_files.add(episode_id)
-            eligible += episode["frames"] >= required
-        if episode_files != set(episodes) or eligible < 2:
+        eligible = sum(episode["frames"] >= required for episode in episodes.values())
+        if eligible < 2:
             raise ValueError(f"{split} needs complete held-out episodes and at least two with {required} frames.")
         summaries[split]["eligible_rollout_episodes"] = eligible
     return {"cache_manifest_sha256": manifest_sha, "cache_sha256": digest.hexdigest(), "splits": summaries}

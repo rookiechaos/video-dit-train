@@ -45,3 +45,35 @@ class MetricLogger:
     def close(self) -> None:
         if self.file is not None:
             self.file.close()
+
+
+def format_training_progress(step: int, max_steps: int, metrics: dict) -> str:
+    """Render the same metrics that were just written to the training log."""
+    msg = f"step {step:05d}/{max_steps}"
+    if "train_loss" in metrics:
+        msg += (
+            f" | loss={metrics['train_loss']:.4f} | gnorm={metrics['grad_norm']:.2f} "
+            f"| data tok/s={metrics['data_tokens_per_sec']:.0f}"
+        )
+        if "peak_mem_mb" in metrics:
+            msg += f" | peak mem={metrics['peak_mem_mb']:.0f} MiB"
+        elif "current_mem_mb" in metrics:
+            msg += f" | current mem={metrics['current_mem_mb']:.0f} MiB"
+        if "sampler_aligned_clip_fraction" in metrics:
+            msg += f" | aligned={metrics['sampler_aligned_clip_fraction']:.0%}"
+        if "generated_history_clip_fraction" in metrics:
+            msg += f" | generated_history={metrics['generated_history_clip_fraction']:.0%}"
+        if "self_rollout_clip_fraction" in metrics:
+            msg += f" | self_rollout={metrics['self_rollout_clip_fraction']:.0%}"
+        if "dmd_fake_score_loss" in metrics:
+            msg += f" | fake_score={metrics['dmd_fake_score_loss']:.4f}"
+    if "val_loss" in metrics:
+        msg += f" | val={metrics['val_loss']:.4f}"
+    if "val_ema_loss" in metrics:
+        msg += f" (ema={metrics['val_ema_loss']:.4f})"
+    if "benchmark_latent_mse" in metrics:
+        msg += (
+            f" | benchmark mse={metrics['benchmark_latent_mse']:.4f}"
+            f" | action gap={metrics['benchmark_action_gap']:+.4f}"
+        )
+    return msg
