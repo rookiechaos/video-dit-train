@@ -1,7 +1,9 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 from pickle import UnpicklingError
+import re
 
 import torch
 
@@ -26,6 +28,18 @@ class VelocityDistillation:
     teacher_sampling_steps: int | None = None
     init_from_teacher: bool = False
     on_policy_euler_prob: float = 0.0
+    teacher_sha256: str | None = None
+
+    @property
+    def identity(self) -> dict:
+        """Bind the target to the teacher bytes and selected weights independently of its path."""
+        return {
+            "mode": self.mode,
+            "teacher_sha256": self.teacher_sha256,
+            "teacher_weights": self.weights_key,
+            "guidance_scale": self.guidance_scale,
+            "teacher_sampling_steps": self.teacher_sampling_steps,
+        }
 
     @property
     def effective_action_dropout(self) -> float:
@@ -36,6 +50,33 @@ class VelocityDistillation:
         if self.teacher_sampling_steps is None:
             return None
         return self.teacher_sampling_steps // 2
+
+
+def validate_distillation_resume(checkpoint: Mapping, distillation: VelocityDistillation | None) -> None:
+    """Protect a continuing distillation stage while allowing a new objective and legacy checkpoints."""
+    if "distillation_identity" not in checkpoint:
+        return
+    previous = checkpoint["distillation_identity"]
+    recipe = checkpoint["config"].get("distillation")
+    if not isinstance(previous, Mapping) or not isinstance(recipe, Mapping):
+        raise ValueError("Invalid checkpoint distillation identity.")
+    mode = recipe.get("mode", "velocity")
+    scale = 1.0
+    steps = None
+    if mode == "cfg":
+        scale = _cfg_guidance_scale(recipe)
+    elif mode == "euler":
+        scale = _euler_guidance_scale(recipe)
+        steps = _teacher_sampling_steps(recipe)
+    digest = previous.get("teacher_sha256")
+    if (mode not in ("cfg", "euler", "velocity") or mode != previous.get("mode")
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or not recipe.get("teacher_checkpoint") or not _distillation_weight(recipe, mode)
+            or recipe.get("teacher_weights", "ema") != previous.get("teacher_weights")
+            or scale != previous.get("guidance_scale") or steps != previous.get("teacher_sampling_steps")):
+        raise ValueError("The checkpoint's distillation identity disagrees with its training configuration.")
+    if distillation is not None and mode == distillation.mode and previous != distillation.identity:
+        raise ValueError("Distillation resume requires the same teacher checkpoint contents, weights and sampler settings.")
 
 
 def _distillation_weight(config: Mapping, mode: str) -> float:
@@ -121,16 +162,19 @@ def inherited_sampler(full_cfg: Mapping) -> dict | None:
     return {"sampling_steps": distilled_sampling_steps(full_cfg), "guidance_scale": distilled_guidance_scale(full_cfg)}
 
 
-def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig) -> bool:
-    """Check the actual training objective before using separate CFG branches."""
+def is_standard_teacher(checkpoint: Mapping) -> bool:
+    """Exclude generators and models with baked sampling policies from ordinary score targets."""
     cfg = checkpoint["config"]
     if distilled_sampling_steps(cfg) is not None or distilled_guidance_scale(cfg) is not None:
         return False
     recipe = cfg.get("distillation")
-    if isinstance(recipe, Mapping) and recipe.get("mode") == "dmd":
-        return False
+    return checkpoint.get("dmd") is None and not (isinstance(recipe, Mapping) and recipe.get("mode") == "dmd")
+
+
+def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig) -> bool:
+    """Check the actual training objective before using separate CFG branches."""
     dropout = checkpoint.get("effective_action_dropout", model_cfg.action_dropout)
-    return type(dropout) in (int, float) and 0.0 < dropout < 1.0
+    return is_standard_teacher(checkpoint) and type(dropout) in (int, float) and 0.0 < dropout < 1.0
 
 
 @torch.no_grad()
@@ -212,6 +256,84 @@ def euler_distillation_target(
     return ((start - endpoint) / (2.0 * delta)).masked_fill(excluded, 0.0)
 
 
+def load_frozen_teacher(
+    checkpoint: Path, weights_key: str, student_cfg: DiTConfig, *,
+    require_conditional: bool = True, require_null: bool = False,
+) -> tuple[CausalVideoDiT, Mapping, str]:
+    """Load and fingerprint the same checkpoint for velocity, CFG, Euler and DMD supervision."""
+    # Checkpoints also hold optimizer state. Map their storage without eagerly reading it.
+    try:
+        before = checkpoint.stat()
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    except (OSError, RuntimeError, ValueError, EOFError, UnpicklingError) as exc:
+        raise ValueError(f"Could not read teacher checkpoint {checkpoint}.") from exc
+
+    saved_config = state.get("config") if isinstance(state, Mapping) else None
+    model_config = saved_config.get("model") if isinstance(saved_config, Mapping) else None
+    if not isinstance(model_config, Mapping):
+        raise ValueError(f"Teacher checkpoint {checkpoint} must contain config.model from train.py.")
+    validate_distillation_resume(state, None)
+
+    # Exported weights may predate the step field. An explicit zero denotes a fixture or initialization.
+    if "step" in state and (type(state["step"]) is not int or state["step"] < 1):
+        raise ValueError(f"Teacher checkpoint {checkpoint} must have a positive training step.")
+
+    teacher_weights = state.get(weights_key)
+    if not isinstance(teacher_weights, Mapping) or not teacher_weights:
+        raise ValueError(f"Teacher checkpoint {checkpoint} has no {weights_key!r} weights.")
+
+    try:
+        teacher_cfg = DiTConfig.from_mapping(model_config)
+    except (AssertionError, TypeError, ValueError, ArithmeticError) as exc:
+        raise ValueError(f"Invalid model configuration in teacher checkpoint {checkpoint}.") from exc
+
+    # Older CFG and Euler checkpoints saved the recipe's dropout even though training disabled it.
+    default_dropout = teacher_cfg.action_dropout if is_standard_teacher(state) else 0.0
+    dropout = state.get("effective_action_dropout", default_dropout)
+    if type(dropout) not in (int, float) or not 0.0 <= dropout <= 1.0:
+        raise ValueError(f"Invalid effective action_dropout in teacher checkpoint {checkpoint}.")
+    if require_conditional and dropout == 1.0:
+        raise ValueError("The teacher dropped every action. Choose a teacher trained with action_dropout below 1.")
+    if require_null and (not is_standard_teacher(state) or dropout == 0.0):
+        raise ValueError(
+            "Velocity distillation with action dropout needs a teacher trained on the null-action branch. "
+            "Use a standard teacher with action dropout or set student model.action_dropout to 0."
+        )
+
+    mismatches = []
+    for key in ("in_channels", "spatial_size", "action_dim"):
+        teacher_value = getattr(teacher_cfg, key)
+        student_value = getattr(student_cfg, key)
+        if teacher_value != student_value:
+            mismatches.append(f"{key} (teacher {teacher_value}, student {student_value})")
+    if teacher_cfg.num_frames < student_cfg.num_frames:
+        mismatches.append(
+            f"num_frames (teacher supports {teacher_cfg.num_frames}, student needs {student_cfg.num_frames})"
+        )
+    if mismatches:
+        joined = ", ".join(mismatches)
+        raise ValueError(f"Teacher checkpoint {checkpoint} has incompatible input settings for {joined}.")
+
+    # Constructing a model initializes its parameters before loading the checkpoint.
+    with torch.random.fork_rng(devices=[]):
+        teacher = CausalVideoDiT(teacher_cfg)
+    try:
+        teacher.load_state_dict(teacher_weights)
+    except (RuntimeError, TypeError) as exc:
+        raise ValueError(f"Could not load {weights_key!r} weights from teacher checkpoint {checkpoint}.") from exc
+
+    if any(not torch.isfinite(parameter).all() for parameter in teacher.parameters()):
+        raise ValueError(f"Nonfinite {weights_key} teacher weights in {checkpoint}.")
+    with checkpoint.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    after = checkpoint.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+    ):
+        raise ValueError(f"The teacher checkpoint changed while loading {checkpoint}.")
+    return teacher.requires_grad_(False).eval(), state, digest
+
+
 def load_velocity_distillation(
     config: dict | None,
     student_cfg: DiTConfig,
@@ -248,28 +370,16 @@ def load_velocity_distillation(
     if weights_key not in ("ema", "model"):
         raise ValueError("distillation.teacher_weights must be 'ema' or 'model'.")
 
-    # Checkpoints also hold optimizer state. Map their storage without eagerly reading it.
-    try:
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
-    except (RuntimeError, ValueError, EOFError, UnpicklingError) as exc:
-        raise ValueError(f"Could not read teacher checkpoint {checkpoint}.") from exc
-
-    saved_config = state.get("config") if isinstance(state, Mapping) else None
-    model_config = saved_config.get("model") if isinstance(saved_config, Mapping) else None
-    if not isinstance(model_config, Mapping):
-        raise ValueError(f"Teacher checkpoint {checkpoint} must contain config.model from train.py.")
-
-    teacher_weights = state.get(weights_key)
-    if not isinstance(teacher_weights, Mapping) or not teacher_weights:
-        raise ValueError(f"Teacher checkpoint {checkpoint} has no {weights_key!r} weights.")
-
-    try:
-        teacher_cfg = DiTConfig.from_mapping(model_config)
-    except (AssertionError, TypeError, ValueError, ArithmeticError) as exc:
-        raise ValueError(f"Invalid model configuration in teacher checkpoint {checkpoint}.") from exc
-
+    teacher, state, digest = load_frozen_teacher(
+        checkpoint, weights_key, student_cfg,
+        require_conditional=mode != "velocity" or student_cfg.action_dropout < 1.0,
+        require_null=mode == "velocity" and student_cfg.action_dropout > 0.0,
+    )
+    saved_config = state["config"]
+    if mode == "velocity" and not is_standard_teacher(state):
+        raise ValueError("Velocity distillation requires a standard flow teacher without a baked sampling policy.")
     if mode == "cfg":
-        if not supports_cfg_teacher(state, teacher_cfg):
+        if not supports_cfg_teacher(state, teacher.cfg):
             raise ValueError(
                 f"CFG distillation requires a standard teacher with effective action_dropout strictly between "
                 f"0 and 1, without distilled guidance or Euler steps: {checkpoint}."
@@ -285,30 +395,7 @@ def load_velocity_distillation(
                 f"Set distillation.teacher_sampling_steps to {saved_steps}."
             )
 
-    mismatches = []
-    for key in ("in_channels", "spatial_size", "action_dim"):
-        teacher_value = getattr(teacher_cfg, key)
-        student_value = getattr(student_cfg, key)
-        if teacher_value != student_value:
-            mismatches.append(f"{key} (teacher {teacher_value}, student {student_value})")
-    if teacher_cfg.num_frames < student_cfg.num_frames:
-        mismatches.append(
-            f"num_frames (teacher supports {teacher_cfg.num_frames}, student needs {student_cfg.num_frames})"
-        )
-    if mismatches:
-        joined = ", ".join(mismatches)
-        raise ValueError(f"Teacher checkpoint {checkpoint} has incompatible input settings for {joined}.")
-
-    # Constructing a model initializes its parameters before loading the checkpoint.
-    with torch.random.fork_rng(devices=[]):
-        teacher = CausalVideoDiT(teacher_cfg)
-    try:
-        teacher.load_state_dict(teacher_weights)
-    except (RuntimeError, TypeError) as exc:
-        raise ValueError(f"Could not load {weights_key!r} weights from teacher checkpoint {checkpoint}.") from exc
-
-    teacher.requires_grad_(False).eval().to(rt.device)
     return VelocityDistillation(
-        teacher, weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale,
-        teacher_sampling_steps, init_from_teacher, on_policy_probability,
+        teacher.to(rt.device), weight, student_cfg.action_dropout, checkpoint, weights_key, mode, guidance_scale,
+        teacher_sampling_steps, init_from_teacher, on_policy_probability, teacher_sha256=digest,
     )

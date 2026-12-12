@@ -27,6 +27,18 @@ def write_json(path: Path, data) -> None:
         temporary.replace(path)
 
 
+def benchmark_runtime(rt: RuntimeContext) -> dict:
+    """Describe the numerical execution path shared by reports and checkpoint selection."""
+    return {
+        "device_type": rt.device_type,
+        "dtype": str(rt.dtype),
+        "world_size": rt.world_size,
+        "sequence_parallel": rt.sequence_parallel,
+        "sequence_parallel_size": rt.sequence_parallel_size,
+        **({"ulysses_qkv_pack": rt.ulysses_qkv_pack} if rt.sequence_parallel == "ulysses" else {}),
+    }
+
+
 def benchmark_record(
     checkpoint_path: Path,
     step: int,
@@ -49,12 +61,7 @@ def benchmark_record(
         **({"selection": selection} if selection is not None else {}),
         "protocol": benchmark.protocol,
         "runtime": {
-            "device_type": rt.device_type,
-            "dtype": str(rt.dtype),
-            "world_size": rt.world_size,
-            "sequence_parallel": rt.sequence_parallel,
-            "sequence_parallel_size": rt.sequence_parallel_size,
-            **({"ulysses_qkv_pack": rt.ulysses_qkv_pack} if rt.sequence_parallel == "ulysses" else {}),
+            **benchmark_runtime(rt),
             **({"quantization": quantization} if quantization != "none" else {}),
         },
         "metrics": result.metrics,

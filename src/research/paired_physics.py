@@ -295,7 +295,8 @@ def _camera_return(branch: dict, label: str) -> tuple[bool, float | None]:
 
 
 def _trend(delta: float, epsilon: float) -> int:
-    return int(delta > epsilon) - int(delta < -epsilon)
+    # A change at the eligibility threshold also counts as a trend.
+    return int(delta >= epsilon) - int(delta <= -epsilon)
 
 
 def score_chronos(manifest: dict, predictions: dict, *, epsilon: float = 1e-3) -> dict:
@@ -305,6 +306,7 @@ def score_chronos(manifest: dict, predictions: dict, *, epsilon: float = 1e-3) -
         raise ValueError("Epsilon must be positive.")
     rows = []
     groups = defaultdict(list)
+    group_inputs = {}
     for case_id, truth, prediction in _matching_cases(manifest, predictions, "chronos"):
         group = truth.get("group_id")
         lag = _number(truth.get("lag_seconds"), "Lag")
@@ -312,6 +314,13 @@ def score_chronos(manifest: dict, predictions: dict, *, epsilon: float = 1e-3) -
             raise ValueError(f"Case {case_id!r} requires a group ID and positive lag.")
         states = {name: _number(truth["branches"][name].get("return_state"), "Truth return state") for name in BRANCHES}
         departure = _number(truth["branches"]["counterfactual"].get("departure_state"), "Truth departure state")
+        # A lag comparison is only meaningful with the other experimental inputs held fixed.
+        inputs = (
+            truth.get("scenario", "external"), truth.get("noise_seed"), truth.get("treatment"),
+            truth["branches"]["factual"].get("departure_state"), departure,
+        )
+        if group_inputs.setdefault(group, inputs) != inputs:
+            raise ValueError(f"Cases in lag group {group!r} must share scenario, seed, treatment, and departure states.")
         outcomes = {name: _camera_return(prediction["branches"][name], f"{case_id} {name}") for name in BRANCHES}
         camera_ok = all(outcome[0] for outcome in outcomes.values())
         true_effect = states["counterfactual"] - states["factual"]

@@ -213,6 +213,8 @@ def build_generated_history(
             guidance_scale = validate_guidance_scale(
                 options.get("guidance_scale", DEFAULT_CFG_GUIDANCE_SCALE), "benchmark.guidance_scale"
             )
+            if guidance_scale != 1.0 and not 0.0 < ema_model.cfg.action_dropout < 1.0:
+                raise ValueError("CFG history generation requires model.action_dropout strictly between 0 and 1.")
         elif mode != "conditional" or options.get("guidance_scale", 1.0) != 1.0:
             raise ValueError("Generated history requires valid conditional or CFG benchmark guidance settings.")
 

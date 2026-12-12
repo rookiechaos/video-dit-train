@@ -42,6 +42,59 @@ def _tiny_config(output_dir: Path) -> dict:
 
 
 class TrainingResumeTest(TestCase):
+    def test_foreign_checkpoint_cannot_roll_back_an_existing_run(self):
+        with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
+            root = Path(directory)
+            recipe, run, other = root / "train.yaml", root / "run", root / "other"
+            args = ["--config", str(recipe)]
+            for output in (other, run):
+                config = _tiny_config(output)
+                config["train"].update(max_steps=2, save_every=1, log_every=1)
+                recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+                main(args)
+            foreign = run / "copied.pt"
+            foreign.write_bytes((other / "ckpt_000001.pt").read_bytes())
+            before = {p.name: p.read_bytes() for p in run.iterdir()}
+            with self.assertRaisesRegex(ValueError, "does not match the training run"):
+                main([*args, "--resume", str(foreign)])
+            self.assertEqual(before, {p.name: p.read_bytes() for p in run.iterdir()})
+            config["train"]["output_dir"] = str(root / "fork")
+            recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+            main([*args, "--resume", str(foreign)])
+            ids = {json.loads((d / "training_run.json").read_text())["run_id"] for d in (run, other, root / "fork")}
+            self.assertEqual(len(ids), 3)
+
+    def test_best_selection_rejects_reused_filenames_and_changed_execution_precision(self):
+        with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
+            root = Path(directory)
+            recipe, run = root / "train.yaml", root / "run"
+            config = _tiny_config(run)
+            config["train"].update(lr=0.0, max_steps=2)
+            config["benchmark"]["every"] = 1
+            recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+            args = ["--config", str(recipe)]
+            main(args)
+            first, second = run / "ckpt_000001.pt", run / "ckpt_000002.pt"
+            original = first.read_bytes()
+            for change in ("identity", "candidate_precision", "renamed", "precision"):
+                with self.subTest(change=change):
+                    first.write_bytes(original)
+                    target = first if change in ("identity", "candidate_precision") else second
+                    state = torch.load(target, weights_only=True)
+                    if change == "identity":
+                        state["benchmark"]["best"]["score_id"] = "another_run"
+                    elif change == "renamed":
+                        target = first
+                    else:
+                        state["benchmark"]["runtime"]["dtype"] = "torch.float16"
+                    torch.save(state, target)
+                    destination = run if change == "renamed" else root / change
+                    config["train"].update(max_steps=3, output_dir=str(destination))
+                    recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+                    main([*args, "--resume", str(first if change == "renamed" else second)])
+                    best = json.loads((destination / "best_benchmark.json").read_text())
+                    self.assertEqual(best["step"], 3)
+
     def test_recipe_cannot_grant_a_four_step_sampler_to_untrained_or_baseline_weights(self):
         with TemporaryDirectory() as directory, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             root = Path(directory)

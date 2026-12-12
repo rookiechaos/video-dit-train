@@ -9,14 +9,14 @@ import torch
 import yaml
 
 from src.checkpoint import (
-    archive_resume_tail, preserve_best_checkpoint, read_checkpoint, restore_checkpoint, save_checkpoint,
-    validate_fresh_training_output,
+    archive_resume_tail, preserve_best_checkpoint, read_checkpoint, record_training_run, restore_checkpoint,
+    save_checkpoint, training_run_id, validate_fresh_training_output,
 )
 from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_dataloader
 from src.distillation import (
     distilled_guidance_scale, distilled_sampling_steps, inherited_sampler, load_velocity_distillation,
-    on_policy_euler_probability,
+    on_policy_euler_probability, validate_distillation_resume,
 )
 from src.dmd import build_dmd
 from src.dmd_training import DMDTraining
@@ -153,6 +153,7 @@ def _train(
         validate_fresh_training_output(resolved_output)
     init_state = read_checkpoint(args.init_from) if args.init_from else None
     if init_state is not None:
+        validate_distillation_resume(init_state, None)
         if (inherited := inherited_sampler(init_state["config"])) is not None:
             cfg["post_training"] = inherited
     student_sampling_steps = distillation.student_sampling_steps if distillation is not None else None
@@ -192,6 +193,9 @@ def _train(
         **optimizer_options,
     )
     checkpoint = read_checkpoint(args.resume) if args.resume else None
+    run_id = training_run_id(
+        out_dir, in_place=in_place_resume, source_id=checkpoint.get("run_id") if checkpoint else None,
+    ) if rt.is_main else None
     max_steps = int(t_cfg["max_steps"])
     schedule_steps = exact_schedule_steps(checkpoint, max_steps) if exact_resume else max_steps
     scheduler = build_warmup_cosine_scheduler(
@@ -207,7 +211,10 @@ def _train(
     exact_state = None
     saved_config = None
     if checkpoint is not None:
-        start_step = restore_checkpoint(checkpoint, model, ema, optimizer, scheduler, rt)
+        validate_distillation_resume(checkpoint, distillation)
+        start_step = restore_checkpoint(
+            checkpoint, model, ema, optimizer, scheduler, rt, inherit_ema_interval="ema_update_every" not in t_cfg,
+        )
         resumed_benchmark = checkpoint.get("benchmark") or {}
         resumed_dmd = checkpoint.get("dmd")
         saved_config = checkpoint.get("config", {})
@@ -338,6 +345,7 @@ def _train(
     if rt.is_main:
         cache_provenance = training_cache_provenance(
             train_loader.dataset, parents=(args.resume, args.init_from, teacher_path),
+            benchmark_enabled=evaluation is not None,
         )
     if exact_resume:
         exact_identity = exact_training_identity(
@@ -357,7 +365,7 @@ def _train(
         best = None
         if evaluation is not None:
             evaluation.restore_best(
-                resumed_benchmark, Path(args.resume), out_dir, m_cfg, resume_model_config or {},
+                resumed_benchmark, Path(args.resume), out_dir, m_cfg, resume_model_config or {}, start_step,
             )
             if evaluation.best is not None:
                 best = preserve_best_checkpoint(out_dir, evaluation.best)
@@ -374,6 +382,8 @@ def _train(
         new_run=not in_place_resume,
     )
     resources.callback(logger.close)
+    if not in_place_resume and run_id is not None:
+        record_training_run(out_dir, run_id, rt)
 
     training_frames = m_cfg.num_frames
     if dmd is not None:
@@ -637,10 +647,13 @@ def _train(
                 checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
                 benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint,
                 cache_provenance=cache_provenance, effective_action_dropout=effective_dropout,
+                distillation_identity=distillation.identity if distillation is not None else None, run_id=run_id,
             )
             if rt.is_main:
                 if evaluation is not None:
-                    evaluation.write_reports(checkpoint_path, step, benchmark_result, rt, m_cfg.quantization)
+                    evaluation.write_reports(
+                        checkpoint_path, step, benchmark_result, rt, m_cfg.quantization, cache_provenance=cache_provenance,
+                    )
                 print(f"[Checkpoint] Saved step {step} -> {checkpoint_path}")
 
 

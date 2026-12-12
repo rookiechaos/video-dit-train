@@ -21,6 +21,7 @@ from src.benchmark_results import write_json
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
 from src.model import DiTConfig
+from src.pusht_provenance import benchmark_split_metadata
 
 
 BLOCK_FRAMES = 4
@@ -29,7 +30,7 @@ HORIZONS = (16, 32, 64)
 ARMS = ("flow_matching", "ema_history", "self_rollout")
 
 
-def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
+def _build_config(source_config: dict, args: argparse.Namespace, *, source: dict | None = None) -> dict:
     template = source_config if args.config is None else yaml.safe_load(args.config.read_text(encoding="utf-8"))
     if not isinstance(template, dict) or any(
         not isinstance(template.get(key), dict) for key in ("model", "train", "data")
@@ -66,10 +67,16 @@ def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
         "three_block_rollout": False,
     }
     required_horizon = benchmark_required_horizon(rollout_options)
-    available = [
-        len(build_benchmark_dataset(template, model_cfg, split, required_horizon, BLOCK_FRAMES))
-        for split in ("val", "test")
-    ]
+    available = []
+    for split in ("val", "test"):
+        dataset = build_benchmark_dataset(template, model_cfg, split, required_horizon, BLOCK_FRAMES)
+        if source is not None:
+            # Avoid training three arms before discovering an unusable held-out split.
+            benchmark_split_metadata(
+                args.checkpoint.resolve(), source, template["data"].get("data_dir", ""), dataset,
+                allow_unverified=args.allow_unverified_splits,
+            )
+        available.append(len(dataset))
     num_samples = min(num_samples, *available)
     if num_samples < 2:
         raise ValueError("Both evaluation splits must contain at least two complete rollouts.")
@@ -150,11 +157,11 @@ def _compare(args: argparse.Namespace) -> Path:
         raise ValueError("The source checkpoint must have metadata for four-step Euler distillation.")
     if any(not isinstance(state.get(key), dict) or not state[key] for key in ("model", "ema")):
         raise ValueError("The source checkpoint must contain both model and EMA weights.")
+    base = _build_config(config, args, source=state)
     del state
     with source.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
 
-    base = _build_config(config, args)
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=False)
     horizons = tuple(h for h in HORIZONS if h <= args.rollout_horizon)
@@ -189,6 +196,8 @@ def _compare(args: argparse.Namespace) -> Path:
             evaluation_options = ("--rollout-horizon", str(args.rollout_horizon))
         else:
             evaluation_options = ("--protocol-from", str(reference_path))
+        if args.allow_unverified_splits:
+            evaluation_options += ("--allow-unverified-splits",)
         evaluation_seconds = _run(
             ROOT / "scripts" / "eval_benchmark.py", "--checkpoint", str(checkpoint), "--split", "test", "--weights", "model",
             "--sampling-steps", str(SAMPLING_STEPS), "--output", str(report_path), *evaluation_options,
@@ -210,6 +219,8 @@ def _compare(args: argparse.Namespace) -> Path:
             "mean_training_step_ms": fmean(step_times),
             "metrics": scores,
         }
+        if "training_split_verified" in report:
+            result["training_split_verified"] = report["training_split_verified"]
         for key in ("sampler_aligned_clip_fraction", "generated_history_clip_fraction", "self_rollout_clip_fraction"):
             fractions = [row[key] for row in records if key in row]
             if fractions:
@@ -233,6 +244,8 @@ def _compare(args: argparse.Namespace) -> Path:
                 paired_cases.append(pair)
             result["paired_cases"] = paired_cases
         suite["results"][arm] = result
+    if "training_split_verified" in reference:
+        suite["all_training_splits_verified"] = all(arm["training_split_verified"] for arm in suite["results"].values())
     summary_path = output / "summary.json"
     write_json(summary_path, suite)
     return summary_path
@@ -245,6 +258,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory for the three arms and summary")
     parser.add_argument("--steps", type=int, required=True, help="Training optimizer steps per arm")
     parser.add_argument("--num-samples", type=int, help="Maximum number of cases per evaluation split")
+    parser.add_argument("--allow-unverified-splits", action="store_true",
+                        help="Allow missing PushT training evidence and mark the comparison unverified")
     parser.add_argument("--rollout-horizon", type=int, default=64, help="Benchmark rollout length (default 64)")
     args = parser.parse_args(argv)
     if args.steps < 1 or args.rollout_horizon < BLOCK_FRAMES:

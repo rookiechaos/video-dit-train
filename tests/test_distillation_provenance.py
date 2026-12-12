@@ -1,4 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+import hashlib
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -96,3 +98,99 @@ class DistillationProvenanceTest(TestCase):
             self.assertIn("action dropout", stderr.getvalue())
             evaluate([*args, "--guidance-scale", "1"])
             evaluate([*args, "--check"])
+
+    def test_resume_pins_teacher_content_weights_and_sampler_across_relocation(self):
+        teacher = self.train("teacher", 1)
+        original = teacher.read_bytes()
+        replacement = torch.load(teacher, weights_only=True)
+        replacement["ema"]["unpatch.bias"].add_(1)
+        for mode in ("velocity", "cfg", "euler"):
+            with self.subTest(mode=mode):
+                recipe = {"mode": mode, "teacher_checkpoint": str(teacher)}
+                self.config["distillation"] = recipe
+                student = self.train(mode, 1)
+                saved = torch.load(student, weights_only=True)
+                identity = saved["distillation_identity"]
+                self.assertEqual(identity["teacher_sha256"], hashlib.sha256(original).hexdigest())
+                self.assertEqual(identity["teacher_weights"], "ema")
+                self.assertEqual(identity["mode"], mode)
+                metrics = student.parent / "metrics.jsonl"
+                before = metrics.read_bytes()
+                torch.save(replacement, teacher)
+                with self.assertRaisesRegex(ValueError, "same teacher"):
+                    self.train(mode, 2, "--resume", str(student))
+                self.assertEqual(metrics.read_bytes(), before)
+                teacher.write_bytes(original)
+                changes = [{"teacher_weights": "model"}]
+                if mode == "cfg":
+                    changes.append({"guidance_scale": 2.5})
+                if mode == "euler":
+                    changes.append({"teacher_sampling_steps": 4})
+                for change in changes:
+                    self.config["distillation"] = {**recipe, **change}
+                    with self.assertRaisesRegex(ValueError, "same teacher"):
+                        self.train(mode, 2, "--resume", str(student))
+
+                teacher = teacher.rename(self.root / f"{mode}_relocated.pt")
+                self.config["distillation"] = {**recipe, "teacher_checkpoint": str(teacher)}
+                resumed = self.train(mode, 2, "--resume", str(student))
+                self.assertEqual(torch.load(resumed, weights_only=True)["distillation_identity"], identity)
+
+    def test_inconsistent_euler_metadata_cannot_relabel_a_student_or_its_teacher_role(self):
+        path = self.train("teacher", 1)
+        self.config["distillation"] = {"mode": "euler", "teacher_checkpoint": str(path), "teacher_sampling_steps": 8}
+        student = self.train("student", 1)
+        state = torch.load(student, weights_only=True)
+        state["config"]["distillation"]["teacher_sampling_steps"] = 4
+        torch.save(state, student)
+        del self.config["distillation"]
+        for flag in ("--resume", "--init-from"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "distillation identity"):
+                self.train("fork", 2, flag, str(student))
+        with self.assertRaisesRegex(ValueError, "distillation identity"):
+            load_model(student)
+        error = StringIO()
+        with redirect_stderr(error), self.assertRaises(SystemExit):
+            evaluate(["--checkpoint", str(student)])
+        self.assertIn("distillation identity", error.getvalue())
+        with self.assertRaisesRegex(ValueError, "distillation identity"):
+            load_velocity_distillation(
+                {"mode": "euler", "teacher_checkpoint": student, "teacher_sampling_steps": 2},
+                DiTConfig.from_mapping(self.config["model"]), self.runtime,
+            )
+
+    def test_teacher_requires_trained_finite_weights_and_the_requested_action_branches(self):
+        path = self.train("teacher", 1)
+        state = torch.load(path, weights_only=True)
+        config = DiTConfig.from_mapping(state["config"]["model"])
+        student = CausalVideoDiT(config)
+
+        def load(mode, *, student_cfg=config):
+            teacher = {"mode": mode, "teacher_checkpoint": path}
+            if mode == "dmd":
+                return build_dmd(teacher, student, self.runtime, guidance_scale=None)
+            return load_velocity_distillation(teacher, student_cfg, self.runtime)
+
+        invalid_weights = {**state["ema"], "unpatch.bias": torch.full_like(state["ema"]["unpatch.bias"], float("nan"))}
+        for invalid, message in (
+            ({"step": 0}, "positive training step"),
+            ({"effective_action_dropout": 1.0}, "dropped every action"),
+            ({"ema": invalid_weights}, "Nonfinite"),
+        ):
+            torch.save({**state, **invalid}, path)
+            for mode in ("velocity", "cfg", "euler", "dmd"):
+                with self.subTest(mode=mode, message=message), self.assertRaisesRegex(ValueError, message):
+                    load(mode)
+
+        torch.save({**state, "effective_action_dropout": 0.0}, path)
+        with self.assertRaisesRegex(ValueError, "student model.action_dropout to 0"):
+            load("velocity")
+        self.assertIsNotNone(load("velocity", student_cfg=replace(config, action_dropout=0.0)))
+        self.assertIsNotNone(load("euler"))
+        with patch("src.distillation.torch.load", wraps=torch.load) as reads:
+            self.assertIsNotNone(load("dmd"))
+            self.assertEqual(reads.call_count, 1)
+        for policy in ({"guidance_scale": 2.5}, {"sampling_steps": 4}):
+            torch.save({**state, "config": {**state["config"], "post_training": policy}}, path)
+            with self.assertRaisesRegex(ValueError, "standard flow teacher"):
+                load("velocity", student_cfg=replace(config, action_dropout=0.0))

@@ -61,6 +61,7 @@ def _run_benchmark(
     protocol_from: Path | None = None,
     test_settings_from: Path | None = None,
     rollout_horizon: int | None = None,
+    allow_unverified_splits: bool = False,
 ) -> dict:
     command = [
         sys.executable, str(Path(__file__).with_name("eval_benchmark.py")),
@@ -73,6 +74,8 @@ def _run_benchmark(
         command.extend(("--test-settings-from", str(test_settings_from)))
     if rollout_horizon is not None:
         command.extend(("--rollout-horizon", str(rollout_horizon)))
+    if allow_unverified_splits:
+        command.append("--allow-unverified-splits")
     subprocess.run(command, check=True)
     return json.loads(output.read_text(encoding="utf-8"))
 
@@ -240,7 +243,12 @@ def _run(args: argparse.Namespace) -> None:
             weights = benchmark_selection_weights(settings, default_weights=default_weights)
             if val_selection is not None and weights != val_selection["weights"]:
                 raise ValueError("All validation candidates must use the same selection weights. Set --weights to override.")
-            val = _run_benchmark(checkpoint, data_dir, output, split="val", weights=weights, protocol_from=reference)
+            val = _run_benchmark(
+                checkpoint, data_dir, output, split="val", weights=weights, protocol_from=reference,
+                allow_unverified_splits=args.allow_unverified_splits,
+            )
+            if val.get("cache_manifest_sha256") != manifest_sha256 or val.get("training_split_verified") is not verified[checkpoint]:
+                raise ValueError("The training or evaluation split changed after validation preflight.")
             selection = resolve_benchmark_selection(settings, val["protocol"], default_weights=weights)
             if reference is None:
                 reference, val_protocol, val_selection = output, val["protocol"], selection
@@ -248,8 +256,6 @@ def _run(args: argparse.Namespace) -> None:
                 raise ValueError("All validation candidates must use the same generation and data protocol.")
             elif selection != val_selection:
                 raise ValueError("All validation candidates must use the same selection metric. Set --selection-metric to override.")
-            val["training_split_verified"] = verified[checkpoint]
-            write_json(output, val)
             candidates.append({
                 "checkpoint": str(checkpoint), "step": val["step"],
                 "training_split_verified": verified[checkpoint],
@@ -263,7 +269,10 @@ def _run(args: argparse.Namespace) -> None:
         test = _run_benchmark(
             checkpoint, data_dir, test_path, split="test", weights=weights,
             test_settings_from=reference, rollout_horizon=args.rollout_horizon,
+            allow_unverified_splits=args.allow_unverified_splits,
         )
+        if test.get("cache_manifest_sha256") != manifest_sha256 or test.get("training_split_verified") is not verified[checkpoint]:
+            raise ValueError("The training or evaluation split changed after validation selection.")
         protocol = test["protocol"]
         _score(test, benchmark_primary_metric(protocol))
         if not protocol["rollout_horizon"]:
@@ -279,7 +288,6 @@ def _run(args: argparse.Namespace) -> None:
             state, benchmark, manifest, stage / "videos", weights=weights,
             num_videos=args.num_videos, decode_batch_size=args.decode_batch_size,
         ) if args.num_videos else []
-        test["training_split_verified"] = verified[checkpoint]
         write_json(test_path, test)
         write_json(stage / "selection.json", {
             "schema_version": 1,

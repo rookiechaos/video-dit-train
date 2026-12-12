@@ -14,6 +14,7 @@ from src.runtime import RuntimeContext, sync_device
 
 
 _CHECKPOINT_ARTIFACT = re.compile(r"ckpt_(\d+)\.(pt|benchmark\.json)")
+_RUN_RECORD = "training_run.json"
 
 
 def validate_fresh_training_output(out_dir: Path) -> None:
@@ -24,13 +25,43 @@ def validate_fresh_training_output(out_dir: Path) -> None:
         raise ValueError(f"train.output_dir must be a directory: {out_dir}.")
     for path in out_dir.iterdir():
         if (
-            path.name in {"metrics.jsonl", "best_benchmark.json", "archived_checkpoints", "inherited_best", "xla_profile.json"}
+            path.name in {_RUN_RECORD, "metrics.jsonl", "best_benchmark.json", "archived_checkpoints",
+                          "inherited_best", "xla_profile.json"}
             or _CHECKPOINT_ARTIFACT.fullmatch(path.name)
         ):
             raise ValueError(
                 f"Training artifact {path} already exists. Choose a fresh train.output_dir "
                 "or resume a checkpoint in that directory."
             )
+
+
+def training_run_id(out_dir: Path, *, in_place: bool, source_id: str | None) -> str | None:
+    """Reject a foreign checkpoint before an in-place rollback can move files or truncate logs."""
+    record = out_dir / _RUN_RECORD
+    if not in_place:
+        return uuid4().hex
+    if not record.exists() and source_id is None:
+        # A legacy directory has no persistent identity. Fork it to start a tracked run.
+        return None
+    if record.is_file():
+        saved = json.loads(record.read_bytes())
+        if isinstance(saved, dict) and isinstance(source_id, str) and saved.get("run_id") == source_id:
+            return source_id
+    raise ValueError(
+        f"The checkpoint does not match the training run in {out_dir}. "
+        "Resume into a fresh train.output_dir or restore the original training_run.json."
+    )
+
+
+def record_training_run(out_dir: Path, run_id: str, rt: RuntimeContext) -> None:
+    record = {
+        "run_id": run_id, "device": rt.device_type, "dtype": str(rt.dtype),
+        "torch_version": str(torch.__version__), "world_size": rt.world_size,
+        "data_replicas": rt.data_world_size, "dist_strategy": rt.dist_strategy,
+    }
+    if rt.device_type == "cuda":
+        record.update(device_name=torch.cuda.get_device_name(rt.device), cuda_version=torch.version.cuda)
+    write_json(out_dir / _RUN_RECORD, record)
 
 
 def preserve_best_checkpoint(out_dir: Path, best: dict) -> dict | None:
@@ -61,7 +92,7 @@ def preserve_best_checkpoint(out_dir: Path, best: dict) -> dict | None:
         # Older forks used a mutable path. Do not attach their score to replacement weights.
         state = torch.load(copy, map_location="cpu", weights_only=True, mmap=True)
         recorded = (state.get("benchmark") or {}).get("best") or {}
-        if (state.get("step") != best["step"]
+        if (state.get("step") != best["step"] or recorded.get("score_id") != best.get("score_id")
                 or any(recorded.get(key) != best[key] for key in ("step", "metric", "value", "split"))
                 or recorded.get("weights", "model") != best.get("weights", "model")):
             return None
@@ -184,6 +215,8 @@ def save_checkpoint(
     exact_training: dict | None = None,
     cache_provenance: dict | None = None,
     effective_action_dropout: float | None = None,
+    distillation_identity: dict | None = None,
+    run_id: str | None = None,
 ) -> None:
     xla = rt.device_type == "xla"
     if xla:
@@ -219,6 +252,7 @@ def save_checkpoint(
             "step": step,
             "model": model_state,
             "ema": ema.state_dict(),
+            "ema_update_every": ema.update_every,
             "optimizer": optim_state,
             "scheduler": scheduler.state_dict(),
             "scaler": rt.scaler.state_dict(),
@@ -236,6 +270,10 @@ def save_checkpoint(
             state["cache_provenance"] = cache_provenance
         if effective_action_dropout is not None:
             state["effective_action_dropout"] = effective_action_dropout
+        if distillation_identity is not None:
+            state["distillation_identity"] = distillation_identity
+        if run_id is not None:
+            state["run_id"] = run_id
         with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:
             temporary = Path(staging) / path.name
             if xla:
@@ -251,7 +289,12 @@ def save_checkpoint(
 
 
 def read_checkpoint(path: str | Path) -> dict:
-    return torch.load(path, map_location="cpu", weights_only=True)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict):
+        raise ValueError(f"Invalid checkpoint at {path}.")
+    if "step" in state and (type(state["step"]) is not int or state["step"] < 1):
+        raise ValueError(f"Expected a positive integer training step in {path}.")
+    return state
 
 
 def load_checkpoint(
@@ -272,7 +315,6 @@ def _optimizer_state_to_load(
     weights, saved = ckpt["model"], ckpt["optimizer"]
     sharded = rt.dist_strategy == "fsdp"
     destination = [] if sharded else _parameter_names(raw_model, optimizer)
-    xla = rt.device_type == "xla" or ckpt.get("config", {}).get("train", {}).get("device") == "xla"
     groups = []
     key_to_name = {}
     name_to_key = {}
@@ -300,11 +342,10 @@ def _optimizer_state_to_load(
                 raise ValueError("Optimizer parameter names differ from the destination model.")
             group["params"] = list(range(len(name_to_key), len(name_to_key) + len(ordered)))
             name_to_key.update(zip(ordered, group["params"], strict=True))
-        if xla:
-            # Step tensors must follow the destination optimizer's capturable policy.
-            group.update(
-                capturable=current.get("capturable", False), foreach=current.get("foreach"), fused=current.get("fused"),
-            )
+        # Execution options and placement of step tensors belong to the destination backend.
+        for option in ("capturable", "foreach", "fused"):
+            if option in current:
+                group[option] = current[option]
         groups.append(group)
 
     count = sum(len(group["params"]) for group in saved["param_groups"])
@@ -334,7 +375,18 @@ def restore_checkpoint(
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     rt: RuntimeContext,
+    *,
+    inherit_ema_interval: bool = False,
 ) -> int:
+    if type(ckpt.get("step")) is not int or ckpt["step"] < 1:
+        raise ValueError("Resume requires a checkpoint with a positive integer training step.")
+    if inherit_ema_interval:
+        # FSDP and replicated training have different default update intervals.
+        saved_interval = ckpt.get("ema_update_every", (ckpt.get("ema_schedule") or {}).get("update_every"))
+        if saved_interval is not None:
+            if type(saved_interval) is not int or saved_interval < 1:
+                raise ValueError("Invalid EMA update interval in checkpoint.")
+            ema.update_every = saved_interval
     ema.load_schedule_state_dict(ckpt.get("ema_schedule"))
     raw_model = model.module if hasattr(model, "module") else model
     optim_state = _optimizer_state_to_load(ckpt, raw_model, optimizer, rt)

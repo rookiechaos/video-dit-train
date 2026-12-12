@@ -1,14 +1,12 @@
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-import hashlib
 from pathlib import Path
-from pickle import UnpicklingError
 
 import torch
 import torch.nn.functional as F
 
-from src.distillation import distilled_guidance_scale, distilled_sampling_steps, load_velocity_distillation, supports_cfg_teacher
+from src.distillation import is_standard_teacher, load_frozen_teacher, supports_cfg_teacher
 from src.guidance import cfg_velocity, validate_guidance_scale
 from src.model import CausalVideoDiT
 from src.runtime import RuntimeContext
@@ -153,33 +151,13 @@ def build_dmd(
     if not t_min < t_max <= 1.0:
         raise ValueError("DMD requires 0 <= distillation.t_min < distillation.t_max <= 1.")
 
-    try:
-        before = checkpoint.stat()
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
-    except (OSError, RuntimeError, ValueError, EOFError, UnpicklingError) as exc:
-        raise ValueError(f"Could not read DMD teacher checkpoint {checkpoint}.") from exc
-    saved_config = state.get("config") if isinstance(state, Mapping) else None
-    if not isinstance(saved_config, Mapping):
-        raise ValueError("DMD teacher checkpoint must contain its training configuration.")
-    saved_distillation = saved_config.get("distillation") or {}
-    if (
-        distilled_sampling_steps(saved_config) is not None or distilled_guidance_scale(saved_config) is not None
-        or (isinstance(saved_distillation, Mapping) and saved_distillation.get("mode") == "dmd")
-    ):
+    real, state, digest = load_frozen_teacher(checkpoint, weights_key, student.cfg)
+    if not is_standard_teacher(state):
         raise ValueError("DMD requires a standard flow-matching teacher without baked guidance or Euler distillation.")
-    real = load_velocity_distillation({
-        "mode": "velocity", "teacher_checkpoint": checkpoint, "teacher_weights": weights_key,
-    }, student.cfg, rt)
-    assert real is not None
-    if scale != 1.0 and not supports_cfg_teacher(state, real.teacher.cfg):
+    if scale != 1.0 and not supports_cfg_teacher(state, real.cfg):
         raise ValueError("DMD teacher CFG requires model.action_dropout strictly between 0 and 1 in the teacher checkpoint.")
     del state
-    with checkpoint.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    after = checkpoint.stat()
-    if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
-        raise ValueError(f"The DMD teacher checkpoint changed while loading {checkpoint}.")
 
     fake = deepcopy(student).requires_grad_(True).train().to(rt.device)
-    return DMD(real.teacher, fake, checkpoint, digest, weights_key, scale, weight, fake_lr, t_min, t_max, rt.dtype,
+    return DMD(real.to(rt.device), fake, checkpoint, digest, weights_key, scale, weight, fake_lr, t_min, t_max, rt.dtype,
                fake_updates_per_student_step=fake_updates)

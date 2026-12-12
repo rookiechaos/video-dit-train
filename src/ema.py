@@ -21,6 +21,8 @@ class EMAModel:
                 or not math.isfinite(half_life_clips) or half_life_clips <= 0
             ):
                 raise ValueError("train.ema_half_life_clips must be a finite positive number.")
+        if type(update_every) is not int or update_every < 1:
+            raise ValueError("train.ema_update_every must be a positive integer.")
         self.decay = decay
         self.warmup_steps = warmup_steps
         self.update_every = update_every

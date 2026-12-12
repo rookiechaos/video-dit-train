@@ -67,6 +67,8 @@ python scripts/paired_physics.py score --manifest runs/cf_world_cases.json --pre
 
 External track exports use the baseline prediction JSON layout. Keep `schema_version: 1`, `suite: cf-world`, each case ID and seed, and `branches.factual` and `branches.counterfactual`. Each branch provides `target` and `distractor` tracks as `[frames, features]`. Include `background` when specified in the manifest. Target tracks must align with the truth's time grid. Nuisance tracks may have different lengths. [Dynamic time warping](https://doi.org/10.1109/TASSP.1978.1163055)
 
+The baseline command records the SHA-256 of the original manifest bytes in `manifest_sha256`. Both paired-physics suites verify this field before CLI scoring. Preserve the exact manifest file alongside predictions. External predictions without this field still use case IDs and seeds for matching.
+
 ## 5. DeconfoundJudge
 
 Install scikit-learn in the experiment environment. Feed one JSON object per score with `model`, `score`, and a dictionary of numeric `features`. Use the same feature names in every row. `group_id` keeps repeated prompts in the same cross-fitting fold. For style stress tests, set `variant` and provide one score for each matching model and group in each variant.
@@ -92,3 +94,5 @@ python scripts/paired_physics.py score --manifest runs/chronos_cases.json --pred
 ```
 
 External predictions retain the case IDs and seeds. Each branch reports `return_state`, `occluded`, and `returned`. A camera failure may carry a null return state. The flags can come from an external camera tracker or SLAM. Report both the conditional metric and the joint metric when comparing systems with different camera success rates.
+
+All lags within one `group_id` must share the same scenario, seed, treatment, and departure states. A change of exactly `--epsilon` counts as a trend. A failed camera return excludes both adjacent lag comparisons from conditional accuracy and counts as a failure for joint success.

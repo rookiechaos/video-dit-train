@@ -62,6 +62,8 @@ The baseline checker requires each episode's sliding windows to cover the config
 
 Keep the original `run_manifest.json` alongside legacy baseline checkpoints. If training evidence is unavailable, `--allow-unverified-splits` permits exploratory scoring. Inspect `training_split_verified` in each report and `all_training_splits_verified` in `selection.json` before comparing runs. A conflicting manifest or known overlap always stops evaluation.
 
+The same checks apply to `scripts/eval_benchmark.py` and `scripts/compare_self_rollout.py`. Pairing a protocol or reusing validation settings for test still checks each checkpoint's training sources and the reference cache digest when recorded. A new checkpoint without training evidence cannot borrow a legacy manifest from its directory. Historical reports without split evidence remain replayable with `--check`. Custom caches without split manifests produce unverified scores. Training with a PushT benchmark also rejects known conflicts in the parent checkpoints before selecting a validation best.
+
 The launcher, direct training, and PushT evaluator share the same split and window checks. They use the original preprocessing window length, even when a smaller model crops each clip. An evaluation-only copy may omit the sliding clips if it contains the full validation and test episodes.
 
 ## Prepare video latents
@@ -306,6 +308,10 @@ Keep these settings and the cache fixed across an interrupted run and its restar
 Set `distillation.teacher_checkpoint` to a repository checkpoint to enable distillation. An empty path disables it. The trainer defaults to the teacher's `ema` weights, and `teacher_weights: model` selects its regular weights. Set a separate output directory for the student. The teacher must match the student's latent channels, spatial size, and action dimension and support at least as many frames. Each rank loads a full frozen teacher on its device. Resume student training with the student's config and the same teacher file. [Distillation implementation](src/distillation.py)
 
 In velocity, CFG, and Euler modes, `distillation.weight` blends the teacher target with the original flow-matching objective. `0.0` skips the teacher, and `1.0` uses the teacher target alone. The default weight is `0.5` for velocity mode and `1.0` for CFG and Euler modes. In DMD, a positive `weight` scales only the student objective.
+
+Teacher loading checks the selected tensors for finite values and rejects a recorded training step below one. Velocity distillation requires a standard flow teacher. If the student drops actions, the teacher needs a trained null-action branch. Euler and DMD require a conditional branch. CFG training and guided EMA history generation require both branches when mixing conditional and unconditional predictions.
+
+New velocity, CFG, and Euler checkpoints bind the teacher file's SHA-256, weight choice, guidance and step budget to the objective. Continuing the same mode with `--resume` rejects a replaced teacher even if the path is unchanged. With `restart_stream`, moving an identical teacher file is safe. Exact resume also checks the saved configuration. DMD retains its own teacher and optimizer state checks. Older checkpoints without a digest cannot establish which teacher bytes were used.
 
 The trainer derives `post_training` from the weights loaded by `--init-from` or `--resume`. A fresh training YAML that sets this reserved field is rejected. The scaling script strips it when writing a new recipe. For self-rollout or DMD, supply a checkpoint that actually carries the four-step sampler.
 
@@ -599,6 +605,30 @@ torchrun --standalone --nproc-per-node=4 scripts/eval_benchmark.py \
 
 The evaluator warms up each backend before measuring forecast latency. For training throughput, compare warmed `step_time_ms` with the same checkpoint, batch, accumulation, and rank topology.
 
+## Measure training throughput
+
+Use a new output directory for each invocation. Add `--dry-run` to inspect the resolved jobs without creating files or starting workers.
+
+```bash
+# NVIDIA sm_80+ with PyTorch 2.13+ and Triton
+python scripts/benchmark_training.py --config configs/cuda_compression.yaml \
+  --output-dir runs/cuda_matrix --flex
+
+# Local reference on MPS, CPU or CUDA
+python scripts/benchmark_training.py --config configs/mps_local.yaml \
+  --output-dir runs/local_matrix
+
+# Single-host Cloud TPU with the prepared PushT cache
+python scripts/benchmark_training.py --config configs/tpu_pusht.yaml \
+  --output-dir runs/tpu_matrix --processes both --warmup-steps 10 --steps 20
+```
+
+Each job launches the regular trainer from scratch. The harness takes the model shape, data, seed, learning rate, weight decay, precision preference and context augmentation from the recipe. It uses plain flow matching, one EMA update per optimizer step and a fixed logging cadence. On a local device, it compares dense, dense W8A8, dense W4A16, sparse gather and sparse gather with W8A8 at the configured batch size. `--flex` adds two CUDA FlexAttention variants. QAT simulates quantization during training. These timings do not measure integer inference speed or generation quality.
+
+The TPU jobs use dense BF16 and compare microbatch × accumulation of `4×2` and `8×1` at eight clips per replica. Choose `--processes 1`, `all` or `both`. With both and multiple visible devices, `scaling_efficiency` divides the all-device token rate by the matched single-device rate times the replica count. Use `configs/tpu_synthetic.yaml` for a data-free check.
+
+The default window excludes 10 warmup steps and measures 20 synchronized updates, including data fetch and gradient checks. Validation and checkpoint writes occur after the timed window. `summary.json` reports median and p95 step time, total tokens and clips per elapsed training second, runtime metadata and CUDA peak allocated memory where available. `throughput_ratio` uses dense unquantized training or the matching TPU `4×2` job as the baseline. Missing steps, skipped optimizer updates and nonfinite metrics invalidate the comparison. Each job retains its resolved YAML, log and final checkpoint. [Timing harness](scripts/benchmark_training.py)
+
 ## Cloud TPU with PyTorch/XLA
 
 Use one Linux x86-64 TPU VM with glibc 2.31 or newer, Python 3.11, and the PyTorch/XLA 2.9 runtime. Multi-device training requires one TPU device per process, as on TPU v4. Create a separate environment for the pinned Torch and XLA packages. [PyTorch/XLA 2.9 packages](https://pypi.org/project/torch-xla/2.9.0/)
@@ -630,7 +660,9 @@ Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
 
-AdamW state is matched by model parameter name when resuming across single-device, DDP, and FSDP runs. Legacy numbered checkpoints use the original single parameter group's model order. Exact resume still requires the original topology.
+AdamW state is matched by model parameter name when resuming across single-device, DDP, and FSDP runs. Legacy numbered checkpoints use the original single parameter group's model order. The destination optimizer supplies backend-specific execution flags. The saved EMA update interval carries over when the YAML omits it. Exact resume still requires the original topology.
+
+Keep `training_run.json` with new runs. It records the initial runtime and the ID embedded in the checkpoints. In-place resume checks that ID before changing logs or archiving later weights. Legacy directories with neither ID retain their previous behavior. Resume into a fresh directory to create a separate run from a copied checkpoint. New benchmark checkpoints record the execution backend, precision, parallel layout and a unique ID for each best score. A runtime change or a mismatched best checkpoint starts a fresh comparison.
 
 Use a fresh output directory for a new run, a warm start, or a resume from another directory. The trainer checks for existing checkpoints, reports, logs, and rollback archives. Resuming from an earlier checkpoint in its own output directory truncates metric records after the restored step. Later checkpoints and their reports move into `archived_checkpoints/` so the top-level `ckpt_*.pt` glob selects the active branch. To resume from an archived PushT checkpoint, pass its explicit path and choose a fresh output directory. The launcher verifies the original run's cache fingerprint.
 
@@ -690,7 +722,7 @@ Run the same checks from the repository root in a Linux environment with a CPU b
 
 ```bash
 python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements.txt ruff==0.15.18
+python -m pip install -r requirements.txt ruff==0.15.18 "scikit-learn>=1.3"
 python -m pip check
 ruff check --select F,E9 train.py src scripts tests
 python -m compileall -q train.py src scripts tests
@@ -698,7 +730,7 @@ bash -n scripts/slurm_v100.sh
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 GLOO_SOCKET_IFNAME=lo python -m unittest discover -s tests -v
 ```
 
-On macOS use `lo0` for loopback and install PyTorch as described in the quickstart. The distributed tests use two local workers to compare AdamW and EMA across checkpoint conversions and to replay dense, Ring, and Ulysses forecasts. Other tests cover PushT recovery after moving a cache, CFG eligibility, sparse causal forecasts, and exact resume with compression schedules. CUDA, Triton, and TPU performance still need device-specific checks.
+On macOS use `lo0` for loopback and install PyTorch as described in the quickstart. The distributed tests use two local workers to compare AdamW and EMA across checkpoint conversions and to replay dense, Ring, and Ulysses forecasts. Other tests cover PushT recovery, teacher identity, exact resume, paired physics, Chronos, DoFlow, TwinFlow and grouped judge evaluation. CUDA-only tests exercise FlexAttention gradients and BF16 optimizer updates with W8A8 and W4A16. Hardware throughput requires a separate [timing run](#measure-training-throughput).
 
 ## Repository layout
 

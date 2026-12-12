@@ -3,6 +3,7 @@ import unittest
 import torch
 from torch.torch_version import TorchVersion
 
+from src.model import CausalVideoDiT, DiTConfig
 from src.vsa_cuda import _block_mask_from_indices, flex_sparse_attention
 
 
@@ -62,6 +63,51 @@ class VSAFlexTest(unittest.TestCase):
             torch.testing.assert_close(actual_grad, expected_grad, rtol=0.03, atol=0.006)
         self.assertEqual(actual_grads[1][0, 0, 128:192].count_nonzero().item(), 0)
         self.assertEqual(actual_grads[2][0, 0, 128:192].count_nonzero().item(), 0)
+
+
+class VSAQuantizedTrainingTest(unittest.TestCase):
+    def _check_update(self, device, backend, tile):
+        size = 4 * tile  # Four spatial tiles, with two selected per query.
+        for mode in ("w8a8", "w4a16"):
+            with self.subTest(mode=mode), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(37)
+                model = CausalVideoDiT(DiTConfig(
+                    in_channels=1, action_dim=2, action_dropout=0, num_frames=2, spatial_size=size,
+                    patch_size=2, hidden_dim=64, depth=1, num_heads=2, spatial_attention="vsa",
+                    vsa_tile_size=tile, vsa_top_k=2, vsa_backend=backend, quantization=mode,
+                ))
+                with torch.no_grad():
+                    # Expose gradients through the initially zero residual and output paths.
+                    model.blocks[0].adaLN[-1].weight.normal_(std=0.1)
+                    model.unpatch.weight.normal_(std=0.1)
+                model.to(device)
+                optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0)
+                spatial, temporal = model.blocks[0].attn_s, model.blocks[0].attn_t
+                self.assertEqual(spatial.qkv.mode, mode)
+                before = spatial.qkv.weight.detach().clone()
+                x = torch.randn(1, 1, 2, size, size).to(device)
+                times = torch.rand(1, 2).to(device)
+                actions = torch.randn(1, 2, 2).to(device)
+                with torch.autocast(device, dtype=torch.bfloat16):
+                    prediction = model(x, times, actions)
+                    loss = (prediction.float() - x).square().mean()
+                self.assertTrue(torch.isfinite(loss))
+                loss.backward()
+                for layer in (spatial.qkv, spatial.vsa.gate, temporal.qkv):
+                    grad = layer.weight.grad
+                    self.assertIsNotNone(grad)
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertGreater(grad.abs().sum().item(), 0)
+                optimizer.step()
+                self.assertTrue(torch.isfinite(spatial.qkv.weight).all())
+                self.assertFalse(torch.equal(before, spatial.qkv.weight))
+
+    def test_cpu_gather_qat_update(self):
+        self._check_update("cpu", "gather", tile=2)
+
+    @unittest.skipUnless(_cuda_flex_available(), "Requires an NVIDIA CUDA GPU with sm_80 or newer.")
+    def test_cuda_flex_qat_update(self):
+        self._check_update("cuda", "flex", tile=8)
 
 
 if __name__ == "__main__":

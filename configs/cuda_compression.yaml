@@ -1,0 +1,30 @@
+# Synthetic training workload with four 8x8 tiles per frame.
+model:
+  in_channels: 4
+  spatial_size: 32
+  patch_size: 2
+  num_frames: 8
+  action_dim: 2
+  hidden_dim: 128
+  depth: 2
+  num_heads: 4
+  vsa_tile_size: 8
+  vsa_top_k: 2
+
+data:
+  data_dir: ""
+  synthetic_samples: 128
+  num_workers: 0
+
+train:
+  output_dir: ./runs/cuda_dense
+  batch_size: 2
+  grad_accum: 1
+  lr: 0.0003
+  seed: 42
+  dist_strategy: none
+  max_steps: 30
+  warmup_steps: 10
+  log_every: 1
+  val_every: 30
+  save_every: 30

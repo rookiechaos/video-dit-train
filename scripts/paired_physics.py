@@ -48,19 +48,22 @@ def main() -> None:
             if args.output.resolve() in inputs:
                 raise ValueError("Choose an output path distinct from the input files.")
             manifest_bytes = args.manifest.read_bytes()
+            manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
             manifest = json.loads(manifest_bytes)
             if args.command == "baseline":
                 result = baseline_predictions(manifest, args.method)
             else:
                 predictions_bytes = args.predictions.read_bytes()
                 predictions = json.loads(predictions_bytes)
+                if isinstance(predictions, dict) and predictions.get("manifest_sha256", manifest_digest) != manifest_digest:
+                    raise ValueError("Prediction manifest_sha256 differs from the supplied manifest.")
                 epsilon = {"epsilon": args.epsilon} if args.epsilon is not None else {}
                 if isinstance(manifest, dict) and manifest.get("suite") == "cf-world":
                     result = score_cf_world(manifest, predictions, alpha=args.alpha, beta=args.beta, **epsilon)
                 else:
                     result = score_chronos(manifest, predictions, **epsilon)
                 result["predictions_sha256"] = hashlib.sha256(predictions_bytes).hexdigest()
-            result["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+            result["manifest_sha256"] = manifest_digest
         write_json(args.output, result)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         parser.error(str(exc))

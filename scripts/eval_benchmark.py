@@ -20,9 +20,12 @@ from src.benchmark import (
 )
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
-from src.distillation import distilled_guidance_scale, distilled_sampling_steps, supports_cfg_teacher
+from src.distillation import (
+    distilled_guidance_scale, distilled_sampling_steps, supports_cfg_teacher, validate_distillation_resume,
+)
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
+from src.pusht_provenance import benchmark_split_metadata
 from src.quantization import QUANTIZATION_MODES
 from src.runtime import ULYSSES_QKV_PACK_BACKENDS, cleanup_runtime, launch_tpu, setup_runtime, wrap_model
 
@@ -88,7 +91,7 @@ def _resolve_guidance(
     return mode, scale
 
 
-def _read_report_protocol(path: Path, flag: str, split: str) -> dict:
+def _read_report_protocol(path: Path, flag: str, split: str) -> tuple[dict, str | None]:
     report = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(report, dict) or not isinstance(report.get("protocol"), dict):
         raise ValueError(f"{flag} requires a benchmark report with a protocol.")
@@ -101,7 +104,7 @@ def _read_report_protocol(path: Path, flag: str, split: str) -> dict:
         raise ValueError(f"{flag} requires a supported report with data identity. Re-evaluate the reference checkpoint without --check.")
     if version == BENCHMARK_PROTOCOL_VERSION and protocol.get("three_block_rollout") is not True:
         raise ValueError("Benchmark protocol version 4 requires three_block_rollout: true.")
-    return protocol
+    return protocol, report.get("cache_manifest_sha256")
 
 
 def _test_seed(seed: int) -> int:
@@ -178,6 +181,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     protocol_sources.add_argument("--test-settings-from", type=Path, help="Use validation forecast settings with new test cases")
     parser.add_argument("--timing", action="store_true", help="Warm up once, then measure synchronized forecast latency")
     parser.add_argument("--data-dir", help="Location of the latent cache if it moved since training")
+    parser.add_argument("--allow-unverified-splits", action="store_true",
+                        help="Allow missing PushT training evidence and mark the report unverified")
     parser.add_argument("--output", type=Path, help="Path for the replay report. Defaults to JSON on stdout.")
     parser.add_argument("--check", action="store_true", help="Verify against the saved training benchmark report")
     parser.add_argument("--rtol", type=float, default=1e-4, help="Relative replay tolerance")
@@ -246,6 +251,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
 
     try:
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
+        validate_distillation_resume(state, None)
         cfg = dict(state["config"])
         if args.data_dir is not None:
             cfg["data"] = {**cfg["data"], "data_dir": args.data_dir}
@@ -285,8 +291,9 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         elif (student_steps := distilled_sampling_steps(cfg)) is not None:
             benchmark_cfg["sampling_steps"] = student_steps
         guidance_mode, guidance_scale = args.guidance_mode, args.guidance_scale
+        reference_manifest = saved.get("cache_manifest_sha256") if args.check else None
         if args.test_settings_from is not None:
-            reference = _read_report_protocol(args.test_settings_from, "--test-settings-from", "val")
+            reference, reference_manifest = _read_report_protocol(args.test_settings_from, "--test-settings-from", "val")
             benchmark_cfg.update(_test_settings_from_validation(reference))
             guidance_mode, guidance_scale = benchmark_cfg["guidance_mode"], benchmark_cfg["guidance_scale"]
         elif args.split == "test" and args.protocol_from is None:
@@ -296,7 +303,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         benchmark_cfg.update({name: override for name, override in growing_overrides.items() if override is not None})
         protocol = saved_protocol if args.split == "val" else None
         if args.protocol_from is not None:
-            reference = _read_report_protocol(args.protocol_from, "--protocol-from", args.split)
+            reference, reference_manifest = _read_report_protocol(args.protocol_from, "--protocol-from", args.split)
             protocol = {**reference, "sampling_steps": benchmark_cfg.get("sampling_steps", 8)}
         mode, scale = _resolve_guidance(
             benchmark_cfg, distilled_guidance_scale(cfg), guidance_mode, guidance_scale
@@ -326,6 +333,12 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         dataset = build_benchmark_dataset(
             cfg, model_cfg, args.split, benchmark_required_horizon(options), options.get("context_frames", 4)
         )
+        split_metadata = benchmark_split_metadata(
+            checkpoint_path, state, cfg["data"].get("data_dir", ""), dataset,
+            allow_unverified=args.allow_unverified_splits or (args.check and not saved.get("training_split_verified")),
+        )
+        if reference_manifest is not None and reference_manifest != split_metadata.get("cache_manifest_sha256"):
+            raise ValueError("The reference report belongs to a different evaluation cache manifest.")
         benchmark = build_quality_benchmark(
             benchmark_cfg, dataset, model_cfg, cfg["train"]["batch_size"],
             protocol=protocol, upgrade_protocol=not args.check,
@@ -380,6 +393,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             checkpoint_path, state["step"], benchmark, result, rt, weights=weight_source, split=args.split,
             quantization=model_cfg.quantization, selection=selection,
         )
+        report.update(split_metadata)
         _require_finite_scores(report["metrics"], "metrics")
         _require_finite_scores(report["cases"], "cases")
         if args.kv_cache:

@@ -91,6 +91,34 @@ def _cross_backend_resume(rank, root):
 
 
 class OptimizerCheckpointTest(unittest.TestCase):
+    def test_resume_uses_destination_adamw_backend_and_saved_ema_cadence(self):
+        source = _bundle()
+        _step(*source)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.pt"
+            save_checkpoint(path, *source, 1, {})
+            state = read_checkpoint(path)
+        state["optimizer"]["param_groups"][0].update(capturable=True, fused=True)
+        destination = _bundle()
+        destination[1].update_every = 10
+        restore_checkpoint(state, *destination, inherit_ema_interval=True)
+        self.assertEqual(destination[1].update_every, 2)
+        self.assertFalse(destination[2].param_groups[0]["capturable"])
+        self.assertFalse(destination[2].param_groups[0]["fused"])
+        _step(*source)
+        _step(*destination)
+        torch.testing.assert_close(destination[0].state_dict(), source[0].state_dict())
+        torch.testing.assert_close(destination[1].state_dict(), source[1].state_dict())
+        torch.testing.assert_close(destination[2].state_dict(), source[2].state_dict())
+
+    def test_invalid_checkpoint_steps_cannot_start_training(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "source.pt"
+            for step in (0, -1, 1.5, True):
+                torch.save({"step": step}, path)
+                with self.subTest(step=step), self.assertRaisesRegex(ValueError, "positive integer"):
+                    read_checkpoint(path)
+
     def test_reordered_plain_optimizer_uses_saved_names(self):
         model, ema, _, _, rt = _bundle()
         optimizer = torch.optim.AdamW(reversed(list(model.parameters())))

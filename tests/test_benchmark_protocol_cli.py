@@ -13,11 +13,13 @@ from unittest.mock import patch
 import torch
 
 from scripts.compare_self_rollout import _build_config as build_comparison
+from scripts.compare_self_rollout import main as compare_self_rollout
 from scripts.eval_benchmark import main as evaluate_benchmark
 from scripts.eval_pusht import _run as evaluate_pusht
 from src.benchmark import resolve_benchmark_selection
 from src.model import CausalVideoDiT, DiTConfig
 from src.runtime import NoOpScaler, RuntimeContext
+from train import main as train
 
 
 class BenchmarkProtocolCLITest(unittest.TestCase):
@@ -248,6 +250,107 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
             self.run_pusht(checkpoint=[first, second], data_dir=data_dir, output_dir=self.root / "conflict")
         self.run_pusht(checkpoint=[first, second], data_dir=data_dir, output_dir=self.root / "overridden",
                        weights="ema", selection_metric=metric)
+
+    def test_generic_cli_rejects_cross_run_overlap_even_on_paired_and_manifestless_replays(self):
+        cache = self.make_pusht_cache()
+        anchor = self.save_checkpoint("anchor.pt", 1, self.options, data_dir=cache)
+        report = self.evaluate(anchor)
+        self.assertTrue(report["training_split_verified"])
+        reference = self.root / "reference.json"
+        reference.write_text(json.dumps(report), encoding="utf-8")
+        candidate = self.save_checkpoint("other.pt", 2, self.options, data_dir=self.root / "old_cache")
+        state = torch.load(candidate, weights_only=True)
+        arguments = ("--data-dir", str(cache), "--allow-unverified-splits")
+        for episode, problem in ((0, "trained on held-out"), (100, "different PushT cache manifest")):
+            state["cache_provenance"] = {
+                "version": 1, "manifest_sha256s": ["f" * 64], "train_episode_ids": [episode], "verified": True,
+            }
+            torch.save(state, candidate)
+            for extra in ((), ("--protocol-from", str(reference)), ("--split", "test", "--test-settings-from", str(reference))):
+                errors = StringIO()
+                with self.subTest(episode=episode, flags=extra), redirect_stderr(errors), self.assertRaises(SystemExit):
+                    evaluate_benchmark(("--checkpoint", str(candidate), *arguments, *extra))
+                self.assertIn(problem, errors.getvalue())
+        (cache / "cache_manifest.json").unlink()
+        state["cache_provenance"]["train_episode_ids"] = [1]
+        torch.save(state, candidate)
+        with self.assertRaises(SystemExit):
+            self.evaluate(candidate, *arguments)
+
+    def test_generic_cli_marks_unknown_training_and_keeps_legacy_check_and_custom_caches(self):
+        cache = self.make_pusht_cache()
+        student = self.save_checkpoint("student.pt", 1, self.options, data_dir=cache)
+        verified = self.evaluate(student)
+        self.save_checkpoint(student.name, 1, self.options, data_dir=cache, protocol=verified["protocol"])
+        (self.root / "run_manifest.json").unlink()
+        with self.assertRaises(SystemExit):
+            self.evaluate(student)
+        exploratory = self.evaluate(student, "--allow-unverified-splits")
+        self.assertFalse(exploratory["training_split_verified"])
+        student.with_suffix(".benchmark.json").write_text(json.dumps(verified), encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.evaluate(student, "--check")
+        legacy = {k: v for k, v in verified.items() if k not in ("training_split_verified", "cache_manifest_sha256")}
+        student.with_suffix(".benchmark.json").write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(self.evaluate(student, "--check"), exploratory)
+        (cache / "cache_manifest.json").unlink()
+        custom = self.evaluate(student)
+        self.assertFalse(custom["training_split_verified"])
+        self.assertNotIn("cache_manifest_sha256", custom)
+        self.assertEqual(custom["metrics"], verified["metrics"])
+
+    def test_reference_manifest_must_match_even_when_forecast_tensors_are_identical(self):
+        cache = self.make_pusht_cache()
+        checkpoint = self.save_checkpoint("student.pt", 1, self.options, data_dir=cache)
+        report = self.evaluate(checkpoint)
+        path = self.root / "report.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        manifest = cache / "cache_manifest.json"
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        (self.root / "run_manifest.json").write_text(json.dumps({"cache": {"cache_manifest_sha256": digest}}))
+        self.assertEqual(self.evaluate(checkpoint)["protocol"], report["protocol"])
+        with self.assertRaises(SystemExit):
+            self.evaluate(checkpoint, "--protocol-from", str(path))
+        with self.assertRaises(SystemExit):
+            self.evaluate(checkpoint, "--split", "test", "--test-settings-from", str(path))
+
+    def test_comparison_preflights_parent_provenance_and_propagates_legacy_override(self):
+        cache = self.make_pusht_cache()
+        (self.root / "run_manifest.json").unlink()
+        for split, episode in (("train", 100), ("val", 0)):
+            directory = cache / split
+            directory.mkdir()
+            for index in range(2):
+                torch.save({"latent": torch.zeros(2, 16, 4, 4), "action": torch.zeros(16, 2),
+                            "episode_index": episode}, directory / f"clip_{index}.pt")
+        checkpoint = self.save_checkpoint("source.pt", 1, self.options, data_dir=cache)
+        state = torch.load(checkpoint, weights_only=True)
+        state["config"]["post_training"] = {"sampling_steps": 4}
+        state["config"]["train"].update(lr=0.001, val_batches=1)
+        torch.save(state, checkpoint)
+        output = self.root / "comparison"
+        args = ["--checkpoint", str(checkpoint), "--output-dir", str(output), "--steps", "1", "--rollout-horizon", "4"]
+
+        def run(script, *command):
+            if script.name == "train.py":
+                train(list(command))
+            else:
+                evaluate_benchmark(command)
+            return 0.1
+
+        with (
+            patch("scripts.compare_self_rollout._run", side_effect=run),
+            patch("train.setup_runtime", return_value=self.setup_runtime.return_value),
+            redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+        ):
+            with self.assertRaises(SystemExit):
+                compare_self_rollout(args)
+            self.assertFalse(output.exists())
+            compare_self_rollout([*args, "--allow-unverified-splits"])
+        summary = json.loads((output / "summary.json").read_bytes())
+        self.assertFalse(summary["all_training_splits_verified"])
+        self.assertTrue(all(not arm["training_split_verified"] for arm in summary["results"].values()))
 
     def test_pusht_checks_every_candidate_before_evaluating_even_when_allowing_unknown_sources(self):
         data_dir = self.make_pusht_cache()

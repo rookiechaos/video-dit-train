@@ -4,6 +4,7 @@ from unittest.mock import patch
 import torch
 
 from src.history_training import build_generated_history, build_student_rollout, generated_history_enabled
+from src.model import DiTConfig
 from src.noise import SamplerAlignedNoise
 from src.runtime import NoOpScaler, RuntimeContext
 
@@ -18,6 +19,16 @@ class GeneratedHistoryScheduleTest(unittest.TestCase):
 
     def build_history(self, config):
         return build_generated_history(config, self.sampler, None, torch.nn.Identity(), self.runtime, 42, single_pass=True)
+
+    def test_cfg_history_requires_both_branches_even_with_benchmark_disabled(self):
+        ema = torch.nn.Identity()
+        options = {"enabled": False, "guidance_mode": "cfg", "guidance_scale": 2.0}
+        for dropout in (0.0, 1.0):
+            ema.cfg = DiTConfig(action_dropout=dropout)
+            with self.assertRaisesRegex(ValueError, "action_dropout"):
+                build_generated_history(
+                    {"generated_history_prob": 0.2}, self.sampler, options, ema, self.runtime, 42, single_pass=False,
+                )
 
     def test_interpolates_between_schedule_knots_and_holds_final_value(self):
         history = self.build_history({"generated_history_prob_schedule": [

@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from src.distillation import supports_cfg_teacher
+from src.distillation import supports_cfg_teacher, validate_distillation_resume
 from src.model import CausalVideoDiT, DiTConfig
 
 
@@ -11,6 +11,7 @@ def load_model(
     checkpoint: Path, weights: str = "ema", device: str = "cpu", *, require_cfg: bool = False,
 ) -> CausalVideoDiT:
     state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=True)
+    validate_distillation_resume(state, None)
     cfg = state["config"]
     model_cfg = DiTConfig.from_mapping(cfg["model"])
     if require_cfg and not supports_cfg_teacher(state, model_cfg):

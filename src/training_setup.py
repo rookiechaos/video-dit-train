@@ -67,7 +67,7 @@ def initialize_models(
                 f"| weight={distillation.weight:g}"
             )
 
-    ema_update_every = int(t_cfg.get("ema_update_every", 10 if rt.dist_strategy == "fsdp" else 1))
+    ema_update_every = t_cfg.get("ema_update_every", 10 if rt.dist_strategy == "fsdp" else 1)
     ema = EMAModel(
         unwrapped_model=raw_model,
         rt=rt,

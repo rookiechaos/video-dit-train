@@ -127,11 +127,21 @@ class PushTProvenanceTest(TestCase):
             path = self.root / "config.yaml"
             path.write_text(yaml.safe_dump(self.config), encoding="utf-8")
             args = ["--config", str(path)] + (["--init-from", str(parent)] if parent else [])
+            if parent:
+                with patch("train.setup_runtime", return_value=rt), redirect_stdout(StringIO()):
+                    with self.assertRaisesRegex(ValueError, "trained on held-out"):
+                        main(args)
+                self.assertFalse(output.exists())
+                # Mixing training sources without checkpoint selection still retains all evidence.
+                self.config["benchmark"]["enabled"] = False
+                path.write_text(yaml.safe_dump(self.config), encoding="utf-8")
             with patch("train.setup_runtime", return_value=rt), redirect_stdout(StringIO()):
                 main(args)
             parent = output / "ckpt_000001.pt"
             state = torch.load(parent, weights_only=True)
             self.assertEqual(state["cache_provenance"]["train_episode_ids"], list(range(6)))
+            self.assertEqual(state["cache_provenance"]["current_manifest_sha256"],
+                             hashlib.sha256((cache / "cache_manifest.json").read_bytes()).hexdigest())
             with self.assertRaisesRegex(ValueError, "trained on held-out"):
                 verify_training_split(parent, state, digest, {2, 3, 4, 5}, allow_unverified=True)
 
@@ -196,9 +206,18 @@ class PushTProvenanceTest(TestCase):
         synthetic = CachedVideoActionDataset("", "train", 4, config)
         record = training_cache_provenance(synthetic, parents=(parent,))
         self.assertFalse(record["verified"])
+        self.assertIsNone(record["current_manifest_sha256"])
         with self.assertRaisesRegex(ValueError, "trained on held-out"):
             verify_training_split(self.root / "intermediate.pt", {"cache_provenance": record},
                                   record["manifest_sha256s"][0], {1}, allow_unverified=True)
+
+    def test_current_run_cannot_borrow_an_adjacent_legacy_manifest(self):
+        path = self.root / "foreign.pt"
+        digest = "a" * 64
+        (self.root / "run_manifest.json").write_text(json.dumps({"cache": {"cache_manifest_sha256": digest}}))
+        self.assertTrue(verify_training_split(path, {}, digest, set(), allow_unverified=False))
+        with self.assertRaisesRegex(ValueError, "Cannot verify"):
+            verify_training_split(path, {"run_id": "foreign"}, digest, set(), allow_unverified=False)
 
     def test_direct_training_must_not_trust_replaced_clip_or_missing_parent_evidence(self):
         cache = self.make_cache("valid")

@@ -46,6 +46,8 @@ class DiTConfig:
         self.num_heads = int(self.num_heads)
         self.mlp_ratio = float(self.mlp_ratio)
         self.action_dim = int(self.action_dim)
+        if isinstance(self.action_dropout, bool) or not 0 <= float(self.action_dropout) <= 1:
+            raise ValueError("model.action_dropout must be a probability between 0 and 1.")
         self.action_dropout = float(self.action_dropout)
         self.grad_checkpoint = bool(self.grad_checkpoint)
         assert self.hidden_dim % self.num_heads == 0, "hidden_dim must be divisible by num_heads"
