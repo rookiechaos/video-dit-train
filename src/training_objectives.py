@@ -14,7 +14,7 @@ def temporal_delta_loss(
     x0: torch.Tensor,
     frame_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compare adjacent clean latent differences where both frames are supervised."""
+    """Average the supervised adjacent-frame loss within each clip, then across clips."""
     if xt.ndim != 5 or xt.shape != velocity.shape or xt.shape != x0.shape:
         raise ValueError("Noisy latents, velocities, and clean latents must share [B, C, T, H, W] shape.")
     if t.shape != (xt.shape[0], xt.shape[2]):
@@ -28,8 +28,11 @@ def temporal_delta_loss(
         valid_pairs = frame_mask[:, 1:] & frame_mask[:, :-1]
         delta_error = delta_error.masked_fill(~valid_pairs[:, None, :, None, None], 0.0)
     pair_losses = F.smooth_l1_loss(delta_error, torch.zeros_like(delta_error), reduction="none").mean(dim=(1, 3, 4))
-    count = max(1, pair_losses.numel()) if frame_mask is None else valid_pairs.sum(dtype=pair_losses.dtype).clamp_min(1)
-    return pair_losses.sum() / count
+    if frame_mask is None:
+        clip_losses = pair_losses.sum(dim=1) / max(1, pair_losses.shape[1])
+    else:
+        clip_losses = pair_losses.sum(dim=1) / valid_pairs.sum(dim=1, dtype=pair_losses.dtype).clamp_min(1)
+    return clip_losses.sum() / max(1, xt.shape[0])
 
 
 @dataclass(frozen=True)

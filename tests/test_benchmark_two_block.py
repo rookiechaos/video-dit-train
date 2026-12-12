@@ -73,9 +73,11 @@ class TwoBlockBenchmarkTest(unittest.TestCase):
         options = {**self.options, "rollout_horizon": 0}
         self.assertEqual(benchmark_required_horizon(options), 0)
         legacy = self.build(options).protocol
+        self.assertEqual(legacy["version"], 3)
         enabled = {**options, "two_block_rollout": True}
         self.assertEqual(benchmark_required_horizon(enabled), 8)
         new = self.build(enabled).protocol
+        self.assertEqual(new["version"], 3)
         self.assertTrue(new["two_block_rollout"])
         self.assertEqual(self.build(options, protocol=new).protocol, new)
         self.assertEqual(self.build(enabled, protocol=legacy).protocol, legacy)

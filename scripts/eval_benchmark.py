@@ -8,7 +8,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from src.benchmark import BENCHMARK_PROTOCOL_VERSION, benchmark_required_horizon, build_quality_benchmark
+from src.benchmark import (
+    BENCHMARK_DATA_IDENTITY_VERSION,
+    BENCHMARK_PROTOCOL_VERSION,
+    benchmark_required_horizon,
+    build_quality_benchmark,
+)
 from src.benchmark_results import benchmark_record, write_json
 from src.data import build_benchmark_dataset
 from src.distillation import distilled_guidance_scale, distilled_sampling_steps
@@ -16,6 +21,9 @@ from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.quantization import QUANTIZATION_MODES
 from src.runtime import ULYSSES_QKV_PACK_BACKENDS, cleanup_runtime, launch_tpu, setup_runtime, wrap_model
+
+
+_FORECAST_FIELDS = ("context_frames", "prediction_frames", "sampling_steps", "rollout_horizon", "batch_size", "seed")
 
 
 def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> None:
@@ -76,6 +84,41 @@ def _resolve_guidance(
     return mode, scale
 
 
+def _read_report_protocol(path: Path, flag: str, split: str) -> dict:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or not isinstance(report.get("protocol"), dict):
+        raise ValueError(f"{flag} requires a benchmark report with a protocol.")
+    if report.get("split") != split:
+        raise ValueError(f"{flag} requires a report for the {split!r} split.")
+    protocol = report["protocol"]
+    version = protocol.get("version")
+    if (type(version) is not int or not BENCHMARK_DATA_IDENTITY_VERSION <= version <= BENCHMARK_PROTOCOL_VERSION
+            or not isinstance(protocol.get("data_identity"), dict)):
+        raise ValueError(f"{flag} requires a supported report with data identity. Re-evaluate the reference checkpoint without --check.")
+    if version == BENCHMARK_PROTOCOL_VERSION and protocol.get("three_block_rollout") is not True:
+        raise ValueError("Benchmark protocol version 4 requires three_block_rollout: true.")
+    return protocol
+
+
+def _test_settings_from_validation(protocol: dict) -> dict:
+    fields = (*_FORECAST_FIELDS, "guidance_mode", "guidance_scale")
+    if missing := set(fields) - protocol.keys():
+        raise ValueError(f"Validation protocol is missing settings {', '.join(sorted(missing))}.")
+    case_ids = protocol.get("case_ids")
+    if not isinstance(case_ids, list) or len(case_ids) < 2:
+        raise ValueError("Validation protocol must contain at least two cases.")
+    seed = protocol["seed"]
+    if type(seed) is not int or seed < 0:
+        raise ValueError("Validation protocol must contain a nonnegative integer seed.")
+    return {
+        **{name: protocol[name] for name in fields},
+        **{name: protocol.get(name, False) for name in ("counterfactual", "two_block_rollout", "three_block_rollout")},
+        "num_samples": len(case_ids),
+        # Change the low seed bits used by the CPU generator for the held-out split.
+        "seed": (seed + (1 << 31)) % (1 << 64),
+    }
+
+
 def _eval_tpu_worker(_index: int, argv: tuple[str, ...]) -> None:
     main(argv, tpu_worker=True)
 
@@ -103,7 +146,9 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
                         help="Override the local packing kernel used by Ulysses")
     parser.add_argument("--device", choices=("auto", "xla"), default="auto", help="Use TPU explicitly or select the local accelerator")
     parser.add_argument("--processes", choices=("1", "all"), help="Number of TPU workers for --device xla")
-    parser.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
+    protocol_sources = parser.add_mutually_exclusive_group()
+    protocol_sources.add_argument("--protocol-from", type=Path, help="Reuse cases and forecast settings from a report on this split")
+    protocol_sources.add_argument("--test-settings-from", type=Path, help="Use validation forecast settings with new test cases")
     parser.add_argument("--timing", action="store_true", help="Warm up once, then measure synchronized forecast latency")
     parser.add_argument("--data-dir", help="Location of the latent cache if it moved since training")
     parser.add_argument("--output", type=Path, help="Path for the replay report. Defaults to JSON on stdout.")
@@ -142,6 +187,13 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     for name, override in growing_overrides.items():
         if override is not None and (args.split != "test" or args.protocol_from is not None):
             parser.error(f"--{name.replace('_', '-')} requires a new test protocol. Use --split test without --protocol-from.")
+    if args.test_settings_from is not None:
+        if args.split != "test":
+            parser.error("--test-settings-from requires --split test.")
+        if any(override is not None for override in (
+            args.guidance_mode, args.guidance_scale, args.sampling_steps, args.counterfactual, *growing_overrides.values(),
+        )):
+            parser.error("--test-settings-from fixes forecast settings. Use --rollout-horizon to change the sliding horizon.")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("Replay tolerances must be finite and nonnegative.")
 
@@ -150,6 +202,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     protected = {checkpoint_path, report_path, checkpoint_path.parent / "best_benchmark.json"}
     if args.protocol_from is not None:
         protected.add(args.protocol_from)
+    if args.test_settings_from is not None:
+        protected.add(args.test_settings_from)
     if args.output is not None and args.output.resolve() in {path.resolve() for path in protected}:
         parser.error("--output must differ from the checkpoint and input reports.")
     if args.check and not report_path.is_file():
@@ -187,8 +241,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
                 rtol=args.rtol, atol=args.atol, field="runtime.quantization",
             )
         if saved_protocol is not None:
-            fields = ("context_frames", "prediction_frames", "sampling_steps", "rollout_horizon", "batch_size", "seed")
-            benchmark_cfg.update({field: saved_protocol[field] for field in fields if field in saved_protocol})
+            benchmark_cfg.update({field: saved_protocol[field] for field in _FORECAST_FIELDS if field in saved_protocol})
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
             benchmark_cfg["guidance_scale"] = saved_protocol.get("guidance_scale", 1.0)
             benchmark_cfg["counterfactual"] = saved_protocol.get("counterfactual", False)
@@ -197,21 +250,20 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
                 benchmark_cfg["num_samples"] = len(saved_protocol["case_ids"])
         elif (student_steps := distilled_sampling_steps(cfg)) is not None:
             benchmark_cfg["sampling_steps"] = student_steps
+        guidance_mode, guidance_scale = args.guidance_mode, args.guidance_scale
+        if args.test_settings_from is not None:
+            reference = _read_report_protocol(args.test_settings_from, "--test-settings-from", "val")
+            benchmark_cfg.update(_test_settings_from_validation(reference))
+            guidance_mode, guidance_scale = benchmark_cfg["guidance_mode"], benchmark_cfg["guidance_scale"]
         if args.rollout_horizon is not None:
             benchmark_cfg["rollout_horizon"] = args.rollout_horizon
         benchmark_cfg.update({name: override for name, override in growing_overrides.items() if override is not None})
         protocol = saved_protocol if args.split == "val" else None
         if args.protocol_from is not None:
-            reference = json.loads(args.protocol_from.read_text(encoding="utf-8"))
-            if not isinstance(reference, dict) or not isinstance(reference.get("protocol"), dict):
-                raise ValueError("--protocol-from requires a benchmark report with a protocol.")
-            if reference.get("split") != args.split:
-                raise ValueError(f"--protocol-from requires a report for the {args.split!r} split.")
-            if reference["protocol"].get("version") != BENCHMARK_PROTOCOL_VERSION:
-                raise ValueError("--protocol-from requires a report with data identity. Re-evaluate the reference checkpoint without --check.")
-            protocol = {**reference["protocol"], "sampling_steps": benchmark_cfg.get("sampling_steps", 8)}
+            reference = _read_report_protocol(args.protocol_from, "--protocol-from", args.split)
+            protocol = {**reference, "sampling_steps": benchmark_cfg.get("sampling_steps", 8)}
         mode, scale = _resolve_guidance(
-            benchmark_cfg, distilled_guidance_scale(cfg), args.guidance_mode, args.guidance_scale
+            benchmark_cfg, distilled_guidance_scale(cfg), guidance_mode, guidance_scale
         )
         benchmark_cfg.update(guidance_mode=mode, guidance_scale=scale)
         if protocol is not None and (

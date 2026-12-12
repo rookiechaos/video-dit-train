@@ -19,13 +19,36 @@ class TemporalDeltaLossTest(unittest.TestCase):
         clean = xt.float().reshape(2, 4) - t * velocity.detach().float().reshape(2, 4)
         clean_diff, target_diff = clean.diff(dim=1), x0.float().reshape(2, 4).diff(dim=1)
         valid = frame_mask[:, :-1] & frame_mask[:, 1:]
-        expected = F.smooth_l1_loss(clean_diff[valid], target_diff[valid])
+        losses = F.smooth_l1_loss(clean_diff, target_diff, reduction="none")
+        expected = (losses.masked_fill(~valid, 0.0).sum(dim=1) / valid.sum(dim=1)).mean()
         torch.testing.assert_close(actual, expected)
         self.assertEqual(actual.dtype, torch.float32)
 
         actual.backward()
         self.assertGreater(velocity.grad.abs().sum().item(), 0.0)
         self.assertEqual(velocity.grad[:, :, -1].count_nonzero().item(), 0)
+
+    def test_loss_and_gradient_stay_equal_when_clips_move_between_microbatches(self):
+        clean = torch.zeros(3, 1, 4, 1, 1)
+        noisy = clean.clone()
+        noisy[1, :, -1] = 2.0
+        velocity = torch.zeros_like(clean, requires_grad=True)
+        times = torch.ones(3, 4)
+        mask = torch.tensor([
+            [True, True, True, True],
+            [False, False, True, True],
+            [False, False, False, False],
+        ])
+        joint = temporal_delta_loss(noisy, times, velocity, clean, mask)
+        examples = zip(noisy.split(1), times.split(1), velocity.split(1), clean.split(1), mask.split(1), strict=True)
+        split = torch.stack([temporal_delta_loss(*example) for example in examples]).mean()
+
+        torch.testing.assert_close(joint, torch.tensor(0.5))
+        torch.testing.assert_close(split, joint)
+        joint_gradient, = torch.autograd.grad(joint, velocity)
+        split_gradient, = torch.autograd.grad(split, velocity)
+        torch.testing.assert_close(split_gradient, joint_gradient)
+        self.assertNotEqual(joint_gradient[1, :, -1].item(), 0.0)
 
     def test_no_supervised_pair_returns_differentiable_zero(self):
         latents = torch.zeros(1, 1, 3, 1, 1)
@@ -38,6 +61,8 @@ class TemporalDeltaLossTest(unittest.TestCase):
 
         one_frame = temporal_delta_loss(latents[:, :, :1], torch.ones(1, 1), velocity[:, :, :1], latents[:, :, :1])
         self.assertEqual(one_frame.item(), 0.0)
+        one_frame.backward()
+        self.assertEqual(velocity.grad.count_nonzero().item(), 0)
 
 
 class _BlobVelocity(torch.nn.Module):

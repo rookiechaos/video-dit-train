@@ -1,10 +1,70 @@
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import torch
+from src.benchmark_results import write_json
 from src.ema import EMAModel
 from src.runtime import RuntimeContext, sync_device
+
+
+_CHECKPOINT_ARTIFACT = re.compile(r"ckpt_(\d+)\.(pt|benchmark\.json)")
+
+
+def archive_resume_tail(
+    out_dir: Path,
+    resume_path: str | Path | None,
+    *,
+    start_step: int,
+    max_steps: int,
+    best_benchmark: dict | None,
+) -> tuple[Path | None, dict | None]:
+    """Archive the abandoned tail of an in-place resume and restore its active best score."""
+    if resume_path is None or max_steps <= start_step:
+        return None, best_benchmark
+    out_dir = out_dir.resolve()
+    if Path(resume_path).resolve().parent != out_dir:
+        return None, best_benchmark
+
+    future = []
+    for path in out_dir.iterdir():
+        match = _CHECKPOINT_ARTIFACT.fullmatch(path.name)
+        if match and int(match[1]) > start_step and path.is_file():
+            future.append(path)
+    if best_benchmark is not None:
+        best_checkpoint = (out_dir / best_benchmark["checkpoint"]).resolve()
+        best_match = _CHECKPOINT_ARTIFACT.fullmatch(best_checkpoint.name)
+        if not best_checkpoint.is_file() or (
+            best_checkpoint.parent == out_dir and best_match and int(best_match[1]) > start_step
+        ):
+            best_benchmark = None
+
+    archive_root = out_dir / "archived_checkpoints"
+    pending = archive_root / f".after_{start_step:06d}_pending"
+    if any(path != pending for path in archive_root.glob(".after_*_pending")):
+        raise RuntimeError("An interrupted rollback is pending. Resume from the checkpoint that started that rollback first.")
+    best_path = out_dir / "best_benchmark.json"
+    archive = None
+    if future or pending.exists():
+        # Retain this directory after a failed rename so a retry rejoins weights and sidecars.
+        pending.mkdir(parents=True, exist_ok=True)
+        files = sorted(future, key=lambda path: (path.suffix != ".pt", path.name))
+        if best_path.is_file():
+            files.insert(0, best_path)
+        for path in files:
+            destination = pending / path.name
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(f"Rollback archive already contains {destination}.")
+        for path in files:
+            path.rename(pending / path.name)
+        archive = archive_root / f"after_{start_step:06d}_{uuid4().hex}"
+        pending.rename(archive)
+
+    if best_benchmark is not None and (archive is not None or not best_path.exists()):
+        write_json(best_path, best_benchmark)
+    return archive, best_benchmark
 
 
 def _retire_benchmark_reports(path: Path) -> None:

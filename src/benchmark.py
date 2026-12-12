@@ -15,7 +15,8 @@ from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_
 from src.sampling import Forecast, forecast_latents, rollout_growing_prefix, rollout_latents
 
 
-BENCHMARK_PROTOCOL_VERSION = 3
+BENCHMARK_DATA_IDENTITY_VERSION = 3
+BENCHMARK_PROTOCOL_VERSION = 4
 
 
 def _cpu_generator(seed: int) -> torch.Generator:
@@ -144,7 +145,7 @@ class QualityBenchmark:
         }
         if self.protocol_version >= 2:
             record.update(guidance_mode=self.guidance_mode, guidance_scale=self.guidance_scale)
-        if self.protocol_version >= 3:
+        if self.protocol_version >= BENCHMARK_DATA_IDENTITY_VERSION:
             record["data_identity"] = self.data_identity
         if self.counterfactual:
             record["counterfactual"] = True
@@ -410,7 +411,7 @@ def build_quality_benchmark(
     protocol: dict | None = None,
     upgrade_protocol: bool = False,
 ) -> QualityBenchmark | None:
-    """Build the fixed benchmark and optionally attach identity to a legacy protocol."""
+    """Build the fixed benchmark and optionally normalize a legacy protocol."""
     if config is None:
         config = {}
     if not isinstance(config, dict):
@@ -422,17 +423,17 @@ def build_quality_benchmark(
         return None
 
     options = config if protocol is None else protocol
-    version = BENCHMARK_PROTOCOL_VERSION
+    version = BENCHMARK_DATA_IDENTITY_VERSION
     if protocol is not None:
         required = {"version", "case_ids", "noise_seeds", "context_frames", "prediction_frames", "sampling_steps",
                     "batch_size", "seed", "rollout_horizon"}
         if (not isinstance(protocol, dict) or type(protocol.get("version")) is not int or
-                protocol["version"] not in (1, 2, BENCHMARK_PROTOCOL_VERSION)):
+                not 1 <= protocol["version"] <= BENCHMARK_PROTOCOL_VERSION):
             raise ValueError("Unsupported benchmark protocol version.")
         version = protocol["version"]
         if version >= 2:
             required.update(("guidance_mode", "guidance_scale"))
-        if version >= 3:
+        if version >= BENCHMARK_DATA_IDENTITY_VERSION:
             required.add("data_identity")
         if missing := required - protocol.keys():
             raise ValueError(f"Benchmark protocol is missing fields {', '.join(sorted(missing))}.")
@@ -453,7 +454,9 @@ def build_quality_benchmark(
     if context_frames + prediction_frames > model_cfg.num_frames:
         raise ValueError("benchmark.context_frames + benchmark.prediction_frames must fit model.num_frames.")
     rollout_horizon, two_block_horizon, three_block_horizon = _rollout_horizons(options, prediction_frames)
-    if (two_block_horizon or three_block_horizon) and version < 3 and not upgrade_protocol:
+    if version == BENCHMARK_PROTOCOL_VERSION and not three_block_horizon:
+        raise ValueError("Benchmark protocol version 4 requires three_block_rollout: true.")
+    if (two_block_horizon or three_block_horizon) and version < BENCHMARK_DATA_IDENTITY_VERSION and not upgrade_protocol:
         raise ValueError("Growing-prefix rollout requires benchmark protocol version 3.")
     for blocks, horizon in ((2, two_block_horizon), (3, three_block_horizon)):
         if horizon and context_frames + horizon > model_cfg.num_frames:
@@ -463,7 +466,7 @@ def build_quality_benchmark(
     if not isinstance(counterfactual, bool):
         raise ValueError("benchmark.counterfactual must be a boolean.")
     if counterfactual:
-        if version < 3 and not upgrade_protocol:
+        if version < BENCHMARK_DATA_IDENTITY_VERSION and not upgrade_protocol:
             raise ValueError("Counterfactual evaluation requires benchmark protocol version 3.")
         if not isinstance(dataset, CachedVideoActionDataset) or not dataset.is_synthetic:
             raise ValueError("benchmark.counterfactual currently requires synthetic blob data.")
@@ -492,15 +495,16 @@ def build_quality_benchmark(
         noise_seeds = [(seed + index) % (1 << 64) for index in clip_indices]
 
     data_identity = None
-    if version >= 3 or upgrade_protocol:
+    if version >= BENCHMARK_DATA_IDENTITY_VERSION or upgrade_protocol:
         frames = context_frames + max(prediction_frames, rollout_horizon, two_block_horizon, three_block_horizon)
         data_identity = benchmark_data_identity(dataset, clip_indices, frames)
-        if protocol is not None and version >= 3 and protocol["data_identity"] != data_identity:
+        if protocol is not None and version >= BENCHMARK_DATA_IDENTITY_VERSION and protocol["data_identity"] != data_identity:
             raise ValueError(
                 "Benchmark data does not match the saved protocol. "
                 "Use the original cache or matching synthetic generator settings."
             )
-        version = BENCHMARK_PROTOCOL_VERSION
+        if protocol is None or upgrade_protocol:
+            version = BENCHMARK_PROTOCOL_VERSION if three_block_horizon else BENCHMARK_DATA_IDENTITY_VERSION
 
     return QualityBenchmark(
         dataset=dataset,

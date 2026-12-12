@@ -10,9 +10,12 @@ import yaml
 import torch
 import torch.nn.functional as F
 
-from src.benchmark import benchmark_primary_metric, benchmark_required_horizon, build_quality_benchmark
+from src.benchmark import (
+    BENCHMARK_DATA_IDENTITY_VERSION, BENCHMARK_PROTOCOL_VERSION, benchmark_primary_metric,
+    benchmark_required_horizon, build_quality_benchmark,
+)
 from src.benchmark_results import benchmark_record, write_json
-from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
+from src.checkpoint import archive_resume_tail, read_checkpoint, restore_checkpoint, save_checkpoint
 from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import (
@@ -593,15 +596,19 @@ def main(argv=None, *, tpu_worker: bool = False):
             f"frames={generated_history.generated_frames} | sampling_steps={generated_history.sampling_steps}"
         )
     best_benchmark = None
-    if (rt.is_main and benchmark_protocol is not None and benchmark_protocol == resumed_benchmark.get("protocol")
+    previous_protocol = resumed_benchmark.get("protocol")
+    if (previous_protocol is not None and previous_protocol.get("version") == BENCHMARK_DATA_IDENTITY_VERSION
+            and previous_protocol.get("three_block_rollout") is True):
+        previous_protocol = {**previous_protocol, "version": BENCHMARK_PROTOCOL_VERSION}
+    if (rt.is_main and benchmark_protocol is not None and benchmark_protocol == previous_protocol
             and resumed_benchmark.get("best")):
         previous_best = resumed_benchmark["best"]
-        resume_path = Path(args.resume)
+        resume_path = Path(args.resume).resolve()
         best_path = resume_path.parent / previous_best["checkpoint"]
         active_settings = _benchmark_model_settings(m_cfg)
         resume_settings = _benchmark_model_settings(DiTConfig.from_mapping(resume_model_config or {}))
         same_settings = active_settings == resume_settings
-        if same_settings and active_settings != ("none", None) and best_path.resolve() != resume_path.resolve():
+        if same_settings and active_settings != ("none", None) and best_path.resolve() != resume_path:
             try:
                 # A best checkpoint may come from an earlier stage with different model settings.
                 best_config = torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["config"]["model"]
@@ -609,7 +616,7 @@ def main(argv=None, *, tpu_worker: bool = False):
             except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError):
                 same_settings = False
         if same_settings and best_path.is_file():
-            best_benchmark = {**previous_best, "checkpoint": os.path.relpath(best_path, out_dir)}
+            best_benchmark = {**previous_best, "checkpoint": os.path.relpath(best_path.resolve(), out_dir.resolve())}
 
     max_steps = int(t_cfg["max_steps"])
     grad_accum = int(t_cfg.get("grad_accum", 1))
@@ -622,9 +629,17 @@ def main(argv=None, *, tpu_worker: bool = False):
     if val_batches < 1:
         raise ValueError("train.val_batches must be at least 1.")
     save_every = int(t_cfg.get("save_every", 500))
+    if min(log_every, val_every, save_every) < 1:
+        raise ValueError("Training log, validation, and checkpoint intervals must be positive.")
     ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
+    if args.resume and rt.is_main:
+        archive, best_benchmark = archive_resume_tail(
+            out_dir, Path(args.resume), start_step=start_step, max_steps=max_steps, best_benchmark=best_benchmark,
+        )
+        if archive is not None:
+            print(f"[Resume] Archived checkpoints after step {start_step} -> {archive}")
     logger = MetricLogger(out_dir, rt, resume_step=start_step if args.resume and max_steps > start_step else None)
 
     training_frames = m_cfg.num_frames
@@ -634,10 +649,20 @@ def main(argv=None, *, tpu_worker: bool = False):
         student_sampling_steps is not None or "rollout_context_frames" in t_cfg or three_block_training
     ):
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
-    tokens_per_sample = training_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
+    patch_tokens_per_frame = (m_cfg.spatial_size // m_cfg.patch_size) ** 2
     local_batch_clips = train_loader.batch_size * grad_accum
     global_batch_clips = local_batch_clips * rt.data_world_size
-    global_batch_tokens = global_batch_clips * tokens_per_sample
+    global_batch_tokens = global_batch_clips * training_frames * patch_tokens_per_frame
+    student_frames = training_frames
+    if dmd is not None:
+        student_frames = 2 * dmd_block_frames
+    elif self_rollout is not None:
+        student_frames -= self_rollout.sampler.context_frames
+    base_student_forward_tokens = global_batch_clips * student_frames * patch_tokens_per_frame
+    pair_forward_tokens_per_micro = 0
+    if pair_window is not None:
+        pair_frames = pair_window.context_frames + pair_window.prediction_frames
+        pair_forward_tokens_per_micro = 2 * train_loader.batch_size * rt.data_world_size * pair_frames * patch_tokens_per_frame
     data_batch = slice(rt.data_rank * local_batch_clips, (rt.data_rank + 1) * local_batch_clips)
     active_compression = compression.target
 
@@ -804,14 +829,22 @@ def main(argv=None, *, tpu_worker: bool = False):
 
         metrics = {}
         if log_train_step:
-            tok_s = global_batch_tokens / max(dt, 1e-6)
+            elapsed = max(dt, 1e-6)
+            data_tok_s = round(global_batch_tokens / elapsed, 1)
+            num_paired = sum(paired_micros) if paired_micros is not None else 0
+            counterfactual_forward_tokens = num_paired * pair_forward_tokens_per_micro
+            student_forward_tokens = base_student_forward_tokens + counterfactual_forward_tokens
             lr_now = scheduler.get_last_lr()[0]
             metrics.update({
                 "train_loss": round(float(step_loss), 6),
                 "grad_norm": round(gnorm_val, 4) if finite_grad else -1.0,
                 "lr": lr_now,
                 "step_time_ms": round(dt * 1000.0, 2),
-                "tokens_per_sec": round(tok_s, 1),
+                "data_tokens": global_batch_tokens,
+                "data_tokens_per_sec": data_tok_s,
+                "tokens_per_sec": data_tok_s,
+                "student_training_forward_tokens": student_forward_tokens,
+                "student_training_forward_tokens_per_sec": round(student_forward_tokens / elapsed, 1),
                 **get_memory_metrics(rt),
             })
             if aligned_clips is not None:
@@ -831,8 +864,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                     for count, loss_sum in zip(counts, loss_sums, strict=True)
                 ]
             if paired_micros is not None:
-                num_paired = sum(paired_micros)
                 metrics["counterfactual_pair_fraction"] = round(num_paired / grad_accum, 6)
+                metrics["counterfactual_forward_tokens"] = counterfactual_forward_tokens
                 if num_paired:
                     metrics["counterfactual_flow_loss"] = round(pair_flow_total / num_paired, 6)
                     metrics["counterfactual_effect_loss"] = round(pair_effect_total / num_paired, 6)
@@ -865,7 +898,7 @@ def main(argv=None, *, tpu_worker: bool = False):
                 if "train_loss" in metrics:
                     msg += (
                         f" | loss={metrics['train_loss']:.4f} | gnorm={metrics['grad_norm']:.2f} "
-                        f"| tok/s={metrics['tokens_per_sec']:.0f}"
+                        f"| data tok/s={metrics['data_tokens_per_sec']:.0f}"
                     )
                     if "peak_mem_mb" in metrics:
                         msg += f" | peak mem={metrics['peak_mem_mb']:.0f} MiB"

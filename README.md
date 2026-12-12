@@ -56,7 +56,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/eval_pusht.py \
   --data-dir data/pusht_baseline --output-dir runs/pusht_cuda_eval
 ```
 
-The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. [PushT evaluator](scripts/eval_pusht.py)
+The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The held-out test uses the validation sampler settings, draws its own test cases and noise, and accepts an explicit sliding rollout horizon override. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. [PushT evaluator](scripts/eval_pusht.py)
 
 ## Prepare video latents
 
@@ -365,7 +365,7 @@ The protocol fixes the held-out case IDs, initial noise seeds, action pairings, 
 
 Set `benchmark.two_block_rollout: true` or use `--split test --two-block-rollout` for a new offline test protocol to measure a growing prefix. The second forecast retains the full observed prefix and the first block at their original frame positions. The generated-history and recorded-history conditions share the same cases and noise. This policy requires `context_frames + 2 * prediction_frames` to fit inside `model.num_frames`. It can run alongside the sliding rollout.
 
-Protocol version 3 records a SHA-256 fingerprint of the selected latent and action prefixes and records the settings used to generate synthetic trajectories. Evaluation and resume verify the referenced data when building the benchmark. A relocated cache works when its scored tensors match. For synthetic comparisons, use matching `model.num_frames`, latent shape, and action dimension. Keep the cache fixed throughout the run.
+Protocol versions 3 and 4 record a SHA-256 fingerprint of the selected latent and action prefixes and the settings used to generate synthetic trajectories. New three-block reports use version 4 so earlier evaluators reject the unsupported policy. Legacy version 3 reports still support exact replay, including early three-block runs. Evaluation and resume verify the referenced data when building the benchmark. A relocated cache works when its scored tensors match. For synthetic comparisons, use matching `model.num_frames`, latent shape, and action dimension. Keep the cache fixed throughout the run.
 
 | Metric | Meaning |
 | --- | --- |
@@ -405,7 +405,7 @@ python scripts/eval_benchmark.py \
   --output runs/mps_benchmark/replay_000100.json
 ```
 
-Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. `--check` supports version 1 and 2 protocols with their original settings. To use an older checkpoint as a pairing reference, evaluate it without `--check` to write a version 3 report with a data fingerprint.
+Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. To use a version 1 or 2 checkpoint as a pairing reference, evaluate it without `--check` to write a report with a data fingerprint. Use `--split test --test-settings-from <validation-report>` to inherit forecast settings while selecting fresh test cases and noise.
 
 `best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses the longest enabled growing-prefix score with generated history, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the growing-prefix settings on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
 
@@ -582,7 +582,7 @@ Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
 
-Resuming from an earlier step in the same output directory truncates metric records after the restored step and can replace later checkpoints. The saver removes the benchmark report for replaced weights and clears a best-checkpoint entry if it points to those weights. Use a separate output directory to preserve both runs.
+Resuming from an earlier checkpoint in the same output directory truncates metric records after the restored step. Later checkpoints and their reports move into `archived_checkpoints/` so the top-level `ckpt_*.pt` glob selects the active branch. The archived checkpoints remain available by explicit path.
 
 ```bash
 python train.py --config configs/mps_local.yaml \
@@ -591,7 +591,7 @@ python train.py --config configs/mps_local.yaml \
 
 Validation measures flow-matching MSE with fixed noise and sample-weighted reduction. Distributed validation excludes sampler padding from metric totals. Single-device and DDP paths also evaluate EMA weights. FSDP stores EMA on rank 0's CPU and records validation for the trainable model.
 
-Rank 0 appends `metrics.jsonl` at the configured intervals. Training loss reflects the active objective. `tokens_per_sec` measures training throughput, `peak_mem_mb` reports peak allocated CUDA tensor memory, and `current_mem_mb` reports sampled MPS tensor memory. The values in both memory fields are MiB.
+Rank 0 appends `metrics.jsonl` at the configured intervals. Training loss reflects the active objective. `data_tokens_per_sec` measures latent patch tokens from the base training clips per second, and `tokens_per_sec` is its legacy name. `student_training_forward_tokens` and `student_training_forward_tokens_per_sec` count logical input tokens in gradient-carrying student forwards, including both branches of counterfactual pairs. For cached training, this counts the forecast input. For DMD, this counts the two differentiable denoising calls. `peak_mem_mb` reports peak allocated CUDA tensor memory, and `current_mem_mb` reports sampled MPS tensor memory. The values in both memory fields are MiB.
 
 ```bash
 python -m pip install matplotlib
