@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from src.benchmark import benchmark_primary_metric, benchmark_required_horizon, build_quality_benchmark
 from src.benchmark_results import benchmark_record, write_json
 from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
+from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_benchmark_dataset, build_dataloader
 from src.distillation import (
     VelocityDistillation, distilled_guidance_scale, distilled_sampling_steps,
@@ -25,7 +26,7 @@ from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, cfg_velocity, validate_guid
 from src.history_training import GeneratedContext, build_generated_history, build_student_rollout
 from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, TemporalKVCache, sample_action_drop_mask
-from src.noise import build_sampler_aligned_noise
+from src.noise import EULER_STEP_SAMPLERS, build_sampler_aligned_noise
 from src.runtime import (
     all_reduce_sum,
     cleanup_runtime,
@@ -39,6 +40,7 @@ from src.runtime import (
     sync_device,
     wrap_model,
 )
+from src.training_objectives import counterfactual_pair_loss, temporal_delta_loss
 
 
 def build_warmup_cosine_scheduler(
@@ -104,6 +106,18 @@ def _velocity_mse(
     return (frame_error.sum(dim=1) / frame_mask.sum(dim=1)).mean()
 
 
+@torch.no_grad()
+def _record_euler_step_mse(
+    prediction: torch.Tensor, target: torch.Tensor, frame_mask: torch.Tensor,
+    step_indices: torch.Tensor, totals: torch.Tensor,
+) -> None:
+    squared = _velocity_mse(prediction, target, frame_mask, "none")
+    per_clip = squared.mean(dim=(1, 3, 4)).sum(dim=1) / frame_mask.sum(dim=1)
+    selected = step_indices[:, None] == torch.arange(totals.shape[1], device=step_indices.device)
+    totals[0].add_(selected.sum(dim=0))
+    totals[1].add_(torch.where(selected, per_clip[:, None], 0.0).sum(dim=0))
+
+
 def compute_loss(
     model: torch.nn.Module,
     x0: torch.Tensor,
@@ -118,6 +132,8 @@ def compute_loss(
     prepared_noise: tuple[torch.Tensor, torch.Tensor] | None = None,
     generated_context: GeneratedContext | None = None,
     history_cache: TemporalKVCache | None = None,
+    temporal_delta_weight: float = 0.0,
+    euler_step_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     B, _, T, _, _ = x0.shape
     if generator is not None:
@@ -161,12 +177,22 @@ def compute_loss(
 
     v_pred = v_pred.float()
     if history_cache is not None:
-        target = (x1[:, :, future] - x0[:, :, future]).float()
-        return _velocity_mse(v_pred, target, frame_mask[:, future], reduction)
-    if distillation is None:
-        return _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, reduction)
+        x0, x1, xt = x0[:, :, future], x1[:, :, future], xt[:, :, future]
+        t = t[:, future]
+        frame_mask = frame_mask[:, future]
+    if distillation is None or history_cache is not None:
+        target = (x1 - x0).float()
+        if euler_step_stats is not None:
+            _record_euler_step_mse(v_pred, target, frame_mask, *euler_step_stats)
+        loss = _velocity_mse(v_pred, target, frame_mask, reduction)
+        if temporal_delta_weight:
+            loss = loss + temporal_delta_weight * temporal_delta_loss(xt, t, v_pred, x0, frame_mask)
+        return loss
 
-    teacher_loss = _velocity_mse(v_pred, v_teacher.float(), frame_mask, reduction)
+    target = v_teacher.float()
+    if euler_step_stats is not None:
+        _record_euler_step_mse(v_pred, target, frame_mask, *euler_step_stats)
+    teacher_loss = _velocity_mse(v_pred, target, frame_mask, reduction)
     if distillation.weight == 1.0:
         return teacher_loss
     flow_loss = _velocity_mse(v_pred, (x1 - x0).float(), frame_mask, reduction)
@@ -282,9 +308,25 @@ def main(argv=None, *, tpu_worker: bool = False):
     use_xla = rt.device_type == "xla"
 
     m_cfg = DiTConfig.from_mapping(cfg["model"])
+    compression = build_compression_schedule(t_cfg, m_cfg)
+    compression_scheduled = "qat_start_step" in t_cfg or "vsa_top_k_schedule" in t_cfg
+    temporal_delta_weight = validate_guidance_scale(t_cfg.get("temporal_delta_weight", 0.0), "train.temporal_delta_weight")
+    pair_probability = validate_guidance_scale(t_cfg.get("counterfactual_pair_prob", 0.0), "train.counterfactual_pair_prob")
+    pair_weight = validate_guidance_scale(t_cfg.get("counterfactual_weight", 0.1), "train.counterfactual_weight")
+    if pair_probability > 1:
+        raise ValueError("train.counterfactual_pair_prob must be between 0 and 1.")
+    if pair_probability and (cfg["data"].get("data_dir") or use_xla):
+        raise ValueError("Counterfactual action training requires synthetic blob data on CPU, MPS or CUDA.")
+    euler_step_sampling = t_cfg.get("euler_step_sampling", "uniform")
+    if euler_step_sampling not in EULER_STEP_SAMPLERS:
+        raise ValueError("train.euler_step_sampling must be 'uniform' or 'stratified'.")
+    self_rollout_blocks = t_cfg.get("self_rollout_blocks", 2)
+    three_block_training = self_rollout_blocks == 3 and t_cfg.get("self_rollout_prob", 0.0) == 1.0
     distillation_config = cfg.get("distillation")
     use_dmd = isinstance(distillation_config, dict) and distillation_config.get("mode") == "dmd"
     distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
+    if (temporal_delta_weight or pair_probability) and (distillation is not None or use_dmd):
+        raise ValueError("Temporal delta and counterfactual objectives require flow-matching training.")
     if use_dmd:
         if not (args.init_from or args.resume):
             parser.error("DMD requires a four-step student via --init-from or a DMD checkpoint via --resume.")
@@ -363,6 +405,7 @@ def main(argv=None, *, tpu_worker: bool = False):
         decay=float(t_cfg.get("ema_decay", 0.9999)),
         warmup_steps=int(t_cfg.get("warmup_steps", 100)),
         update_every=ema_update_every,
+        half_life_clips=t_cfg.get("ema_half_life_clips"),
     )
     if init_state is not None:
         if ema.ema_model is not None:
@@ -441,11 +484,15 @@ def main(argv=None, *, tpu_worker: bool = False):
     benchmark_data = val_loader.dataset
     replay_protocol = None
     if isinstance(benchmark_config, dict) and benchmark_config.get("enabled") is True:
+        if three_block_training:
+            benchmark_config = {"three_block_rollout": True, **benchmark_config}
         replay_protocol = resumed_benchmark.get("protocol")
-        if replay_protocol is not None and "two_block_rollout" in benchmark_config:
-            if benchmark_config["two_block_rollout"] is not replay_protocol.get("two_block_rollout", False):
-                # Changing the history policy starts a new protocol and checkpoint selection.
-                replay_protocol = None
+        if replay_protocol is not None and any(
+            flag in benchmark_config and benchmark_config[flag] is not replay_protocol.get(flag, False)
+            for flag in ("two_block_rollout", "three_block_rollout")
+        ):
+            # Changing the history policy starts a new protocol and checkpoint selection.
+            replay_protocol = None
         if use_dmd and replay_protocol is None:
             benchmark_config = {"two_block_rollout": True, **benchmark_config}
         if replay_protocol is not None and "counterfactual" in benchmark_config:
@@ -487,6 +534,11 @@ def main(argv=None, *, tpu_worker: bool = False):
     )
     benchmark_protocol = benchmark.protocol if benchmark is not None else None
     sampler_options = benchmark_protocol or benchmark_config
+    pair_window = None
+    if pair_probability:
+        pair_window = build_sampler_aligned_noise(1.0, sampler_options, m_cfg.num_frames)
+        if pair_window.prediction_frames < 2:
+            raise ValueError("Counterfactual action training requires at least two forecast frames.")
     sampler_probability = t_cfg.get("df_sampler_match_prob", 0.0)
     if dmd is not None:
         rollout = build_sampler_aligned_noise(
@@ -500,6 +552,9 @@ def main(argv=None, *, tpu_worker: bool = False):
         sampler_probability = 0.0
     if "rollout_context_frames" in t_cfg:
         sampler_options = {**(sampler_options or {}), "context_frames": t_cfg["rollout_context_frames"]}
+    elif three_block_training:
+        window = build_sampler_aligned_noise(1.0, sampler_options, m_cfg.num_frames)
+        sampler_options = {**(sampler_options or {}), "context_frames": window.context_frames + 2 * window.prediction_frames}
     if inference_steps is not None:
         sampler_options = {**(sampler_options or {}), "sampling_steps": inference_steps}
     if student_sampling_steps is not None:
@@ -507,6 +562,9 @@ def main(argv=None, *, tpu_worker: bool = False):
     sampler_noise = build_sampler_aligned_noise(
         sampler_probability, sampler_options, m_cfg.num_frames
     )
+    stratified_steps = euler_step_sampling == "stratified"
+    if stratified_steps and sampler_noise is None:
+        raise ValueError("Stratified Euler steps require sampler-aligned flow matching or Euler distillation.")
     if sampler_noise is not None and rt.is_main:
         print(
             f"[Sampler-aligned noise] probability={sampler_noise.probability:g} | "
@@ -521,12 +579,14 @@ def main(argv=None, *, tpu_worker: bool = False):
     if self_rollout is not None:
         if distillation is not None or inference_steps != 4:
             raise ValueError("Student self-rollout requires flow-matching post-training of a four-step checkpoint.")
-        if benchmark is not None and benchmark.two_block_rollout:
+        if benchmark_protocol is not None and any(
+            benchmark_protocol.get(flag) for flag in ("two_block_rollout", "three_block_rollout")
+        ):
             if (benchmark.prediction_frames != sampler_noise.prediction_frames
-                    or benchmark.context_frames + benchmark.prediction_frames != sampler_noise.context_frames):
-                raise ValueError("Two-block benchmark history must match the observed prefix and generated block in self-rollout training.")
+                    or benchmark.context_frames != self_rollout.observed_frames):
+                raise ValueError("Growing-prefix benchmark history must match the observed prefix and block length in self-rollout training.")
         if rt.is_main:
-            print(f"[Self rollout] block={sampler_noise.prediction_frames} | sampling_steps={inference_steps}")
+            print(f"[Self rollout] blocks={self_rollout.blocks} | block={sampler_noise.prediction_frames} | sampling_steps={inference_steps}")
     if generated_history is not None and rt.is_main:
         print(
             f"[Generated history] probability={generated_history.probability:g} | "
@@ -571,15 +631,28 @@ def main(argv=None, *, tpu_worker: bool = False):
     if dmd is not None:
         training_frames = dmd_frames
     elif sampler_noise is not None and sampler_noise.probability == 1.0 and (
-        student_sampling_steps is not None or "rollout_context_frames" in t_cfg
+        student_sampling_steps is not None or "rollout_context_frames" in t_cfg or three_block_training
     ):
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     tokens_per_sample = training_frames * ((m_cfg.spatial_size // m_cfg.patch_size) ** 2)
     local_batch_clips = train_loader.batch_size * grad_accum
-    global_batch_tokens = local_batch_clips * rt.data_world_size * tokens_per_sample
+    global_batch_clips = local_batch_clips * rt.data_world_size
+    global_batch_tokens = global_batch_clips * tokens_per_sample
+    data_batch = slice(rt.data_rank * local_batch_clips, (rt.data_rank + 1) * local_batch_clips)
+    active_compression = compression.target
 
     model.train()
     for step in range(start_step + 1, max_steps + 1):
+        if compression_scheduled:
+            stage = compression.at(step)
+            if stage != active_compression:
+                apply_compression(raw_model, stage)
+                apply_compression(ema.ema_model, stage)
+                if dmd is not None:
+                    apply_compression(dmd.fake_model, stage)
+                active_compression = stage
+        run_validation = step % val_every == 0 or step == max_steps
+        run_benchmark = benchmark is not None and (step % benchmark.every == 0 or step == max_steps)
         log_train_step = step % log_every == 0 or step == start_step + 1
         measure_step = not use_xla or log_train_step
         if measure_step:
@@ -594,6 +667,20 @@ def main(argv=None, *, tpu_worker: bool = False):
         generated_clips = 0
         if sampler_noise is not None and log_train_step and (use_xla or rt.is_main):
             aligned_clips = torch.zeros((), dtype=torch.long, device=rt.device)
+        step_seed = (seed + step * 1_000_003) % (1 << 64)
+        euler_totals = None
+        if stratified_steps:
+            grid_generator = torch.Generator(device="cpu").manual_seed((step_seed + 173) % (1 << 64))
+            grid_indices, grid_selected = sampler_noise.stratified_batch(global_batch_clips, generator=grid_generator)
+            grid_indices, grid_selected = grid_indices[data_batch], grid_selected[data_batch]
+            if log_train_step:
+                euler_totals = torch.zeros((2, sampler_noise.sampling_steps), dtype=torch.float32, device=rt.device)
+        paired_micros = None
+        pair_flow_total = pair_effect_total = 0.0
+        if pair_window is not None:
+            # All ranks follow the same auxiliary-forward schedule.
+            pair_selection = torch.Generator(device="cpu").manual_seed((step_seed + 911) % (1 << 64))
+            paired_micros = (torch.rand(grad_accum, generator=pair_selection, device="cpu") < pair_probability).tolist()
 
         for micro_idx in range(grad_accum):
             batch = next(batch_iter)
@@ -607,6 +694,7 @@ def main(argv=None, *, tpu_worker: bool = False):
             prepared_noise = None
             generated_context = None
             history_cache = None
+            euler_step_stats = None
             if sampler_noise is not None:
                 if student_sampling_steps is None:
                     timesteps = sample_df_timesteps(
@@ -614,7 +702,15 @@ def main(argv=None, *, tpu_worker: bool = False):
                     )
                 else:
                     timesteps = x0.new_zeros((x0.shape[0], training_frames), dtype=torch.float32)
-                prepared_noise = sampler_noise.apply(timesteps)
+                if stratified_steps:
+                    batch_size = train_loader.batch_size
+                    micro = slice(micro_idx * batch_size, (micro_idx + 1) * batch_size)
+                    indices, selected = grid_indices[micro], grid_selected[micro]
+                    prepared_noise = sampler_noise.apply(timesteps, step_indices=indices, selected=selected)
+                    if euler_totals is not None:
+                        euler_step_stats = (indices.masked_fill(~selected, -1).to(rt.device), euler_totals)
+                else:
+                    prepared_noise = sampler_noise.apply(timesteps)
                 if aligned_clips is not None:
                     frame_mask = prepared_noise[1]
                     aligned_clips += (~frame_mask[:, 0]).sum()
@@ -647,8 +743,24 @@ def main(argv=None, *, tpu_worker: bool = False):
                     loss = compute_loss(
                         model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
                         distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
-                        history_cache=history_cache,
+                        history_cache=history_cache, temporal_delta_weight=temporal_delta_weight,
+                        euler_step_stats=euler_step_stats,
                     )
+                    if paired_micros is not None and paired_micros[micro_idx]:
+                        pair_seed = (step_seed + 912 + micro_idx * rt.data_world_size + rt.data_rank) % (1 << 64)
+                        pair_generator = torch.Generator(device="cpu").manual_seed(pair_seed)
+                        observed = pair_window.context_frames
+                        prefix = batch["latent"][:, :, :observed].to(rt.device, non_blocking=True)
+                        future_shape = (*prefix.shape[:2], pair_window.prediction_frames, *prefix.shape[3:])
+                        noise = torch.randn(future_shape, generator=pair_generator, device="cpu", dtype=prefix.dtype).to(rt.device)
+                        pair = counterfactual_pair_loss(
+                            model, prefix, batch["action"][:, :observed], noise,
+                            dtype=rt.dtype, generator=pair_generator,
+                        )
+                        loss = loss + pair.flow + pair_weight * pair.effect
+                        if log_train_step:
+                            pair_flow_total += float(pair.flow.detach())
+                            pair_effect_total += float(pair.effect.detach())
                 loss = loss / grad_accum
                 rt.scaler.scale(loss).backward()
                 if use_xla:
@@ -682,7 +794,7 @@ def main(argv=None, *, tpu_worker: bool = False):
 
         if finite_grad and rt.scaler.get_scale() >= scale_before:
             scheduler.step()
-            ema.update(model, step, rt)
+            ema.update(model, step, rt, global_batch_clips=global_batch_clips)
 
         if measure_step:
             sync_device(rt)
@@ -708,22 +820,43 @@ def main(argv=None, *, tpu_worker: bool = False):
                 metrics["generated_history_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
             if self_rollout is not None:
                 metrics["self_rollout_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
+                metrics["self_rollout_blocks"] = self_rollout.blocks
+            if euler_totals is not None:
+                if rt.sequence_rank:
+                    euler_totals.zero_()
+                counts, loss_sums = all_reduce_sum(euler_totals, rt).tolist()
+                metrics["euler_step_counts"] = list(map(int, counts))
+                metrics["euler_step_velocity_mse"] = [
+                    round(loss_sum / count, 6) if count and math.isfinite(loss_sum) else None
+                    for count, loss_sum in zip(counts, loss_sums, strict=True)
+                ]
+            if paired_micros is not None:
+                num_paired = sum(paired_micros)
+                metrics["counterfactual_pair_fraction"] = round(num_paired / grad_accum, 6)
+                if num_paired:
+                    metrics["counterfactual_flow_loss"] = round(pair_flow_total / num_paired, 6)
+                    metrics["counterfactual_effect_loss"] = round(pair_effect_total / num_paired, 6)
+            if compression_scheduled:
+                metrics["train_quantization"] = active_compression.quantization
+                if active_compression.vsa_top_k is not None:
+                    metrics["train_vsa_top_k"] = active_compression.vsa_top_k
             if dmd is not None:
                 metrics["dmd_fake_score_loss"] = round(dmd_fake_loss, 6)
                 metrics["dmd_fake_grad_norm"] = round(fake_grad_norm, 4) if math.isfinite(fake_grad_norm) else -1.0
 
-        if step % val_every == 0 or step == max_steps:
-            val_loss, val_ema_loss = evaluate_val_loss(
-                model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches
-            )
-            metrics["val_loss"] = round(val_loss, 6)
-            if val_ema_loss is not None:
-                metrics["val_ema_loss"] = round(val_ema_loss, 6)
-
         benchmark_result = None
-        if benchmark is not None and (step % benchmark.every == 0 or step == max_steps):
-            benchmark_result = benchmark.evaluate_cases(model, rt)
-            metrics.update(benchmark_result.metrics)
+        if run_validation or run_benchmark:
+            with compression.benchmark(step, raw_model, ema.ema_model):
+                if run_validation:
+                    val_loss, val_ema_loss = evaluate_val_loss(
+                        model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches
+                    )
+                    metrics["val_loss"] = round(val_loss, 6)
+                    if val_ema_loss is not None:
+                        metrics["val_ema_loss"] = round(val_ema_loss, 6)
+                if run_benchmark:
+                    benchmark_result = benchmark.evaluate_cases(model, rt)
+                    metrics.update(benchmark_result.metrics)
 
         if metrics:
             logger.log(step, metrics)

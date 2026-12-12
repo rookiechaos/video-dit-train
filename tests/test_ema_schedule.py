@@ -1,0 +1,70 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import torch
+
+from src.checkpoint import read_checkpoint, restore_checkpoint, save_checkpoint
+from src.ema import EMAModel
+from src.runtime import NoOpScaler, RuntimeContext
+
+
+class EMAScheduleTest(unittest.TestCase):
+    def setUp(self):
+        self.cpu = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+        self.model = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            self.model.weight.zero_()
+
+    def test_device_finite_gate_matches_host_clock_across_skips(self):
+        xla = RuntimeContext(torch.device("cpu"), "xla", torch.float32, NoOpScaler(), False, "xla", 0, 0, 1)
+        host_ema = EMAModel(self.model, self.cpu, update_every=3, half_life_clips=10)
+        device_ema = EMAModel(self.model, xla, update_every=3, half_life_clips=10)
+        with torch.no_grad():
+            self.model.weight.fill_(10)
+        attempts = ((4, True), (10, False), (6, True), (4, True), (6, True), (10, False), (3, True), (10, False), (7, True))
+        for step, (clips, finite) in enumerate(attempts, 1):
+            if finite:
+                host_ema.update(self.model, step, self.cpu, global_batch_clips=clips)
+            device_ema.update(self.model, step, xla, finite=torch.tensor(finite), global_batch_clips=clips)
+            self.assertEqual(host_ema.schedule_state_dict(), device_ema.schedule_state_dict())
+            torch.testing.assert_close(host_ema.state_dict(), device_ema.state_dict())
+            if step in (3, 6):
+                self.assertAlmostEqual(host_ema.ema_model.weight.item(), 5.0)
+        self.assertAlmostEqual(host_ema.ema_model.weight.item(), 8.75)
+
+    def test_checkpoint_resume_preserves_samples_pending_until_cadence(self):
+        optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.01)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda _: 1.0)
+        ema = EMAModel(self.model, self.cpu, update_every=3, half_life_clips=8)
+        ema.update(self.model, 1, self.cpu, global_batch_clips=3)
+        ema.update(self.model, 2, self.cpu, global_batch_clips=2)
+        with TemporaryDirectory(prefix="ema-clock-checkpoint-") as staging:
+            path = Path(staging) / "checkpoint.pt"
+            save_checkpoint(path, self.model, ema, optimizer, scheduler, self.cpu, 2, {})
+            saved = read_checkpoint(path)
+            self.assertEqual(saved["ema_schedule"]["pending_clips"], 5)
+            self.assertEqual(set(saved["ema"]), {"weight"})
+            resumed = EMAModel(self.model, self.cpu, update_every=3, half_life_clips=8)
+            self.assertEqual(restore_checkpoint(saved, self.model, resumed, optimizer, scheduler, self.cpu), 2)
+            mismatched = EMAModel(self.model, self.cpu, update_every=3, half_life_clips=9)
+            with self.assertRaisesRegex(ValueError, "same ema_half_life_clips"):
+                restore_checkpoint(saved, self.model, mismatched, optimizer, scheduler, self.cpu)
+
+        with torch.no_grad():
+            self.model.weight.fill_(10)
+        resumed.update(self.model, 3, self.cpu, global_batch_clips=3)
+        self.assertAlmostEqual(resumed.ema_model.weight.item(), 5.0)
+        self.assertEqual(resumed.schedule_state_dict()["pending_clips"], 0)
+
+    def test_legacy_checkpoint_has_no_sample_decay_clock(self):
+        ordinary = EMAModel(self.model, self.cpu)
+        self.assertIsNone(ordinary.schedule_state_dict())
+        sampled = EMAModel(self.model, self.cpu, update_every=3, half_life_clips=8)
+        sampled.update(self.model, 1, self.cpu, global_batch_clips=3)
+        sampled.load_schedule_state_dict(None)
+        self.assertEqual(sampled.schedule_state_dict()["pending_clips"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

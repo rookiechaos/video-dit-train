@@ -66,6 +66,8 @@ def save_checkpoint(
             "scaler": rt.scaler.state_dict(),
             "config": cfg,
         }
+        if (ema_schedule := ema.schedule_state_dict()) is not None:
+            state["ema_schedule"] = ema_schedule
         if benchmark is not None:
             state["benchmark"] = benchmark
         if dmd is not None:
@@ -107,6 +109,7 @@ def restore_checkpoint(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     rt: RuntimeContext,
 ) -> int:
+    ema.load_schedule_state_dict(ckpt.get("ema_schedule"))
     if rt.dist_strategy == "fsdp":
         from torch.distributed.fsdp import (
             FullStateDictConfig,

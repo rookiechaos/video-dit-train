@@ -1,8 +1,11 @@
+from functools import partial
 import unittest
 
 import torch
 
+from src.history_training import StudentRollout
 from src.model import CausalVideoDiT, DiTConfig
+from src.noise import SamplerAlignedNoise
 from src.sampling import forecast_latents, rollout_cached_blocks
 
 
@@ -114,6 +117,39 @@ class RolloutCacheTest(unittest.TestCase):
                 temporal_grad = self.model.blocks[0].attn_t.qkv.weight.grad
                 self.assertTrue(torch.isfinite(temporal_grad).all())
                 self.assertGreater(temporal_grad.abs().sum().item(), 0)
+
+    def test_three_block_student_rolls_in_two_detached_blocks(self):
+        self.model.train()
+        generator = torch.Generator(device="cpu").manual_seed(40)
+        reference_rng = torch.Generator(device="cpu")
+        reference_rng.set_state(generator.get_state())
+        sampler = SamplerAlignedNoise(1.0, context_frames=6, prediction_frames=2, sampling_steps=4)
+        rollout = StudentRollout(sampler, generator, torch.float32, blocks=3)
+        latents = self.latents.clone().requires_grad_()
+        cache = rollout.history_cache(self.model, latents, self.actions)
+        self.assertEqual(cache.frames, 6)
+        self.assertTrue(self.model.training)
+
+        torch.rand(latents.shape[0], generator=reference_rng, device="cpu")
+        self.model.eval()
+        predict = partial(self.model, action_drop_mask=cache.action_drop_mask)
+        with torch.no_grad():
+            history = latents[:, :, :2]
+            for start in (2, 4):
+                end = start + 2
+                noise = torch.randn(latents[:, :, start:end].shape, generator=reference_rng)
+                block = forecast_latents(predict, history, self.actions[:, :end], noise, 4, torch.float32)
+                history = torch.cat((history, block), dim=2)
+            reference = self.model.prefill_history(history, self.actions[:, :6], action_drop_mask=cache.action_drop_mask)
+        for actual_layer, expected_layer in zip(cache.layers, reference.layers, strict=True):
+            for actual, expected in zip(actual_layer, expected_layer, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+                self.assertFalse(actual.requires_grad)
+
+        self.model.train()
+        self.model(latents[:, :, 6:], self.future_times, self.actions[:, 6:], history_cache=cache).square().mean().backward()
+        self.assertEqual(latents.grad[:, :, :6].abs().sum().item(), 0)
+        self.assertGreater(latents.grad[:, :, 6:].abs().sum().item(), 0)
 
     def test_cache_enforces_capacity_and_conditioning(self):
         cache = self.model.prefill_history(

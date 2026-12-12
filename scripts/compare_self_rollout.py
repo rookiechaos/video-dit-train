@@ -63,6 +63,7 @@ def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
         "prediction_frames": BLOCK_FRAMES,
         "rollout_horizon": args.rollout_horizon,
         "two_block_rollout": True,
+        "three_block_rollout": False,
     }
     required_horizon = benchmark_required_horizon(rollout_options)
     available = [
@@ -90,7 +91,7 @@ def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
         "generated_history_prob": 0.0,
         "self_rollout_prob": 0.0,
     }
-    for key in ("generated_history_frames", "self_rollout_frames"):
+    for key in ("generated_history_frames", "self_rollout_frames", "self_rollout_blocks"):
         config["train"].pop(key, None)
     guidance_scale = distilled_guidance_scale(source_config)
     config["benchmark"] = {

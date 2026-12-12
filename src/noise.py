@@ -3,6 +3,9 @@ from dataclasses import dataclass
 import torch
 
 
+EULER_STEP_SAMPLERS = ("uniform", "stratified")
+
+
 def euler_timesteps(sampling_steps: int) -> tuple[float, ...]:
     """Return the input times for Euler updates from noise to clean latents."""
     if type(sampling_steps) is not int or sampling_steps < 1:
@@ -18,8 +21,25 @@ class SamplerAlignedNoise:
     prediction_frames: int
     sampling_steps: int
 
+    def stratified_batch(
+        self, num_clips: int, *, generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return shuffled step indices and selection flags for an effective batch."""
+        if type(num_clips) is not int or num_clips < 1:
+            raise ValueError("Stratified Euler sampling requires a positive number of clips.")
+        device = generator.device if generator is not None else "cpu"
+        selected = torch.rand(num_clips, device=device, generator=generator) < self.probability
+        clip_order = torch.randperm(num_clips, device=device, generator=generator)
+        step_order = torch.randperm(self.sampling_steps, device=device, generator=generator)
+        selected_ordinals = selected[clip_order].cumsum(0) - 1
+        indices = torch.empty_like(clip_order)
+        # Only selected clips advance the cycle. Randomize which steps get an extra clip.
+        indices[clip_order] = step_order[selected_ordinals.remainder(self.sampling_steps)]
+        return indices, selected
+
     def apply(
         self, t: torch.Tensor, *, generator: torch.Generator | None = None,
+        step_indices: torch.Tensor | None = None, selected: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Replace selected clips' window times and return the supervised-frame mask."""
         window_end = self.context_frames + self.prediction_frames
@@ -28,10 +48,16 @@ class SamplerAlignedNoise:
 
         random_device = t.device if generator is None else generator.device
         batch_size = t.shape[0]
-        selected = torch.rand(batch_size, device=random_device, generator=generator) < self.probability
-        step_indices = torch.randint(self.sampling_steps, (batch_size,), device=random_device, generator=generator)
-        grid = torch.tensor(euler_timesteps(self.sampling_steps), device=random_device, dtype=t.dtype)
-        future_times = grid[step_indices].to(t.device).unsqueeze(1)
+        if selected is None:
+            selected = torch.rand(batch_size, device=random_device, generator=generator) < self.probability
+        elif selected.shape != (batch_size,) or selected.dtype != torch.bool:
+            raise ValueError("Expected Euler selection flags as a boolean tensor of shape [B].")
+        if step_indices is None:
+            step_indices = torch.randint(self.sampling_steps, (batch_size,), device=random_device, generator=generator)
+        elif step_indices.shape != (batch_size,) or step_indices.dtype != torch.long:
+            raise ValueError("Expected Euler step indices as a long tensor of shape [B].")
+        grid = torch.tensor(euler_timesteps(self.sampling_steps), device=step_indices.device, dtype=t.dtype)
+        future_times = grid.index_select(0, step_indices).to(t.device).unsqueeze(1)
         selected = selected.to(t.device).unsqueeze(1)
 
         frames = torch.arange(t.shape[1], device=t.device)

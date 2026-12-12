@@ -42,6 +42,7 @@ def _run_benchmark(
     protocol_from: Path | None = None,
     rollout_horizon: int | None = None,
     two_block_rollout: bool | None = None,
+    three_block_rollout: bool | None = None,
 ) -> dict:
     command = [
         sys.executable, str(Path(__file__).with_name("eval_benchmark.py")),
@@ -54,6 +55,8 @@ def _run_benchmark(
         command.extend(("--rollout-horizon", str(rollout_horizon)))
     if two_block_rollout is not None:
         command.append("--two-block-rollout" if two_block_rollout else "--no-two-block-rollout")
+    if three_block_rollout is not None:
+        command.append("--three-block-rollout" if three_block_rollout else "--no-three-block-rollout")
     subprocess.run(command, check=True)
     return json.loads(output.read_text(encoding="utf-8"))
 
@@ -212,6 +215,7 @@ def _run(args: argparse.Namespace) -> None:
         test = _run_benchmark(
             checkpoint, data_dir, test_path, split="test", weights=args.weights, rollout_horizon=args.rollout_horizon,
             two_block_rollout=val_protocol.get("two_block_rollout", False),
+            three_block_rollout=val_protocol.get("three_block_rollout", False),
         )
         _score(test)
         protocol = test["protocol"]

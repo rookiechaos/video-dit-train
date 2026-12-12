@@ -1,0 +1,105 @@
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+from src.data import simulate_blob
+from src.training_objectives import counterfactual_pair_loss, temporal_delta_loss
+
+
+class TemporalDeltaLossTest(unittest.TestCase):
+    def test_uses_clean_estimates_and_only_adjacent_supervised_frames(self):
+        xt = torch.tensor([[0.0, 1.0, 2.0, 4.0], [0.0, 2.0, 1.0, 4.0]], dtype=torch.bfloat16).reshape(2, 1, 4, 1, 1)
+        x0 = torch.tensor([[0.0, 0.5, 2.0, 3.0], [0.0, 1.0, 1.5, 3.0]], dtype=torch.bfloat16).reshape_as(xt)
+        t = torch.tensor([[0.0, 0.5, 1.0, 0.5], [0.0, 1.0, 0.5, 0.5]])
+        velocity = torch.ones_like(xt, requires_grad=True)
+        frame_mask = torch.tensor([[False, True, True, False], [True, True, True, False]])
+
+        actual = temporal_delta_loss(xt, t, velocity, x0, frame_mask)
+        clean = xt.float().reshape(2, 4) - t * velocity.detach().float().reshape(2, 4)
+        clean_diff, target_diff = clean.diff(dim=1), x0.float().reshape(2, 4).diff(dim=1)
+        valid = frame_mask[:, :-1] & frame_mask[:, 1:]
+        expected = F.smooth_l1_loss(clean_diff[valid], target_diff[valid])
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(actual.dtype, torch.float32)
+
+        actual.backward()
+        self.assertGreater(velocity.grad.abs().sum().item(), 0.0)
+        self.assertEqual(velocity.grad[:, :, -1].count_nonzero().item(), 0)
+
+    def test_no_supervised_pair_returns_differentiable_zero(self):
+        latents = torch.zeros(1, 1, 3, 1, 1)
+        velocity = torch.ones_like(latents, requires_grad=True)
+        mask = torch.tensor([[True, False, True]])
+        actual = temporal_delta_loss(latents, torch.ones(1, 3), velocity, latents, mask)
+        self.assertEqual(actual.item(), 0.0)
+        actual.backward()
+        self.assertEqual(velocity.grad.count_nonzero().item(), 0)
+
+        one_frame = temporal_delta_loss(latents[:, :, :1], torch.ones(1, 1), velocity[:, :, :1], latents[:, :, :1])
+        self.assertEqual(one_frame.item(), 0.0)
+
+
+class _BlobVelocity(torch.nn.Module):
+    def __init__(self, gain):
+        super().__init__()
+        self.gain = torch.nn.Parameter(torch.tensor(gain))
+        self.calls = []
+
+    def forward(self, latents, times, actions, *, action_drop_mask):
+        self.calls.append((latents.detach(), times.detach(), actions.detach(), action_drop_mask.detach()))
+        clean = torch.stack([simulate_blob(plan, latents.shape[-1], latents.shape[1]) for plan in actions])
+        return self.gain * (latents - clean)
+
+
+class CounterfactualPairLossTest(unittest.TestCase):
+    def setUp(self):
+        self.history = torch.tensor([[[0.5, 0.0], [0.0, -0.1]], [[-0.2, 0.7], [0.1, 0.0]]])
+        self.context = torch.stack([simulate_blob(plan, 4, 2) for plan in self.history])
+        self.noise = torch.randn((2, 2, 3, 4, 4), generator=torch.Generator().manual_seed(91))
+
+    def loss(self, model):
+        return counterfactual_pair_loss(
+            model, self.context, self.history, self.noise,
+            dtype=torch.float32, generator=torch.Generator().manual_seed(27),
+        )
+
+    def test_exact_flow_targets_and_effect_match_same_state_branches(self):
+        model = _BlobVelocity(1.0)
+        loss = self.loss(model)
+        self.assertEqual(loss.flow.item(), 0.0)
+        self.assertLess(loss.effect.item(), 1e-12)
+        self.assertEqual(len(model.calls), 1)
+        inputs, times, actions, drop = model.calls[0]
+        positive, negative = actions.chunk(2)
+        torch.testing.assert_close(positive[:, :2], self.history, rtol=0, atol=0)
+        torch.testing.assert_close(negative[:, :2], self.history, rtol=0, atol=0)
+        torch.testing.assert_close(positive[:, 2:], -negative[:, 2:], rtol=0, atol=0)
+        self.assertEqual(drop.count_nonzero().item(), 0)
+        torch.testing.assert_close(inputs[:2, :, :2], self.context, rtol=0, atol=0)
+        torch.testing.assert_close(inputs[2:, :, :2], self.context, rtol=0, atol=0)
+        torch.testing.assert_close(inputs[:2, :, 2:], self.noise, rtol=0, atol=0)
+        torch.testing.assert_close(inputs[2:, :, 2:], self.noise, rtol=0, atol=0)
+        torch.testing.assert_close(times, torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0]]).expand(4, -1))
+        true_first, true_second = (
+            torch.stack([simulate_blob(plan, 4, 2)[:, 2:] for plan in branch]) for branch in (positive, negative)
+        )
+        torch.testing.assert_close(true_first[:, :, 0], true_second[:, :, 0], rtol=0, atol=0)
+        self.assertGreater((true_first[:, :, 1:] - true_second[:, :, 1:]).abs().sum().item(), 0)
+
+    def test_pair_gradient_and_seeded_plan_are_independent_of_default_rng(self):
+        model = _BlobVelocity(0.0)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(3)
+            first = self.loss(model)
+            torch.manual_seed(7)
+            second = self.loss(model)
+        self.assertGreater(first.effect.item(), 0.0)
+        torch.testing.assert_close(first.effect, second.effect, rtol=0, atol=0)
+        torch.testing.assert_close(model.calls[0][2], model.calls[1][2], rtol=0, atol=0)
+        first.effect.backward()
+        self.assertLess(model.gain.grad.item(), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -94,8 +94,9 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         raise ValueError("The baseline requires a rollout benchmark with a horizon at least one forecast block long.")
     if benchmark["context_frames"] + benchmark["prediction_frames"] > model.num_frames:
         raise ValueError("The benchmark history and forecast must fit in the model window.")
-    if benchmark.get("two_block_rollout") and benchmark["context_frames"] + 2 * benchmark["prediction_frames"] > model.num_frames:
-        raise ValueError("The benchmark history and both forecast blocks must fit in the model window.")
+    for blocks, flag in ((2, "two_block_rollout"), (3, "three_block_rollout")):
+        if benchmark.get(flag) and benchmark["context_frames"] + blocks * benchmark["prediction_frames"] > model.num_frames:
+            raise ValueError(f"The benchmark history and {blocks} forecast blocks must fit in the model window.")
 
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     digest = hashlib.sha256(manifest_bytes)

@@ -93,6 +93,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
     parser.add_argument("--rollout-horizon", type=int, help="Set the rollout length for a new held-out test protocol")
     parser.add_argument("--two-block-rollout", action=argparse.BooleanOptionalAction,
                         help="Score a growing two-block prefix in a new held-out test protocol")
+    parser.add_argument("--three-block-rollout", action=argparse.BooleanOptionalAction,
+                        help="Score a growing three-block prefix in a new held-out test protocol")
     parser.add_argument("--counterfactual", action=argparse.BooleanOptionalAction, help="Score synthetic action branches with separate ground truth")
     parser.add_argument("--kv-cache", action="store_true", help="Cache clean history during each dense Euler window")
     parser.add_argument("--sequence-parallel", choices=("none", "ring", "ulysses"), help="Override the checkpoint's temporal attention backend")
@@ -133,8 +135,13 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             parser.error("--rollout-horizon must be nonnegative.")
         if args.split != "test" or args.protocol_from is not None:
             parser.error("--rollout-horizon requires a new test protocol. Use --split test without --protocol-from.")
-    if args.two_block_rollout is not None and (args.split != "test" or args.protocol_from is not None):
-        parser.error("--two-block-rollout requires a new test protocol. Use --split test without --protocol-from.")
+    growing_overrides = {
+        "two_block_rollout": args.two_block_rollout,
+        "three_block_rollout": args.three_block_rollout,
+    }
+    for name, override in growing_overrides.items():
+        if override is not None and (args.split != "test" or args.protocol_from is not None):
+            parser.error(f"--{name.replace('_', '-')} requires a new test protocol. Use --split test without --protocol-from.")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("Replay tolerances must be finite and nonnegative.")
 
@@ -185,15 +192,14 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
             benchmark_cfg["guidance_scale"] = saved_protocol.get("guidance_scale", 1.0)
             benchmark_cfg["counterfactual"] = saved_protocol.get("counterfactual", False)
-            benchmark_cfg["two_block_rollout"] = saved_protocol.get("two_block_rollout", False)
+            benchmark_cfg.update({name: saved_protocol.get(name, False) for name in growing_overrides})
             if args.split == "test":
                 benchmark_cfg["num_samples"] = len(saved_protocol["case_ids"])
         elif (student_steps := distilled_sampling_steps(cfg)) is not None:
             benchmark_cfg["sampling_steps"] = student_steps
         if args.rollout_horizon is not None:
             benchmark_cfg["rollout_horizon"] = args.rollout_horizon
-        if args.two_block_rollout is not None:
-            benchmark_cfg["two_block_rollout"] = args.two_block_rollout
+        benchmark_cfg.update({name: override for name, override in growing_overrides.items() if override is not None})
         protocol = saved_protocol if args.split == "val" else None
         if args.protocol_from is not None:
             reference = json.loads(args.protocol_from.read_text(encoding="utf-8"))

@@ -142,6 +142,27 @@ def rollout_latents(
     return torch.cat(blocks, dim=2)
 
 
+def rollout_growing_prefix(
+    forecast: Forecast,
+    latents: torch.Tensor,
+    actions: torch.Tensor,
+    noise: torch.Tensor,
+    first_block: torch.Tensor,
+    context_frames: int,
+    *,
+    generated: bool,
+) -> torch.Tensor:
+    """Reuse the first block and keep the full clean history at its original positions."""
+    block_frames = first_block.shape[2]
+    observed = latents[:, :, :context_frames]
+    blocks = [first_block]
+    for start in range(block_frames, noise.shape[2], block_frames):
+        end = min(start + block_frames, noise.shape[2])
+        history = torch.cat((observed, *blocks), dim=2) if generated else latents[:, :, :context_frames + start]
+        blocks.append(forecast(history, actions[:, :context_frames + end], noise[:, :, start:end]))
+    return torch.cat(blocks, dim=2)
+
+
 def rollout_two_blocks(
     forecast: Forecast,
     latents: torch.Tensor,
@@ -152,14 +173,11 @@ def rollout_two_blocks(
     *,
     generated: bool,
 ) -> torch.Tensor:
-    """Forecast a second block with the entire clean prefix at its original positions."""
-    block_frames = first_block.shape[2]
-    second_start = context_frames + block_frames
-    history = latents[:, :, :second_start]
-    if generated:
-        history = torch.cat((history[:, :, :context_frames], first_block), dim=2)
-    second = forecast(history, actions[:, :second_start + block_frames], noise[:, :, block_frames:2 * block_frames])
-    return torch.cat((first_block, second), dim=2)
+    """Forecast two blocks with the full clean history."""
+    return rollout_growing_prefix(
+        forecast, latents, actions, noise[:, :, :2 * first_block.shape[2]], first_block, context_frames,
+        generated=generated,
+    )
 
 
 @torch.no_grad()

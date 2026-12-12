@@ -205,6 +205,59 @@ The EMA uses the benchmark Euler grid and guidance settings to generate the last
 
 Use the same starting checkpoint, sampler alignment, and optimizer budget in separate output directories. Set `generated_history_prob: 0.0` for the control. Resume preserves an existing development protocol's rollout length. To evaluate any pair of checkpoints at 64 frames, create the first report with `--split test --rollout-horizon 64`, then evaluate the other checkpoint with `--split test --protocol-from` that report. Compare `benchmark_rollout_generated_mse_h16`, `_h32`, and `_h64`, their recorded-history counterparts, and the held-out action metrics. `generated_history_clip_fraction` reports the observed fraction on rank 0. `step_time_ms` includes EMA sampling. For a cached dataset, use full held-out episodes and omit the synthetic counterfactual setting.
 
+### Additional training settings
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `train.temporal_delta_weight` | `0.0` | Add a Smooth L1 loss on adjacent clean-latent differences, using the clean estimate from the flow prediction. Both frames must be supervised. Try `0.05` or `0.1` with flow matching. |
+| `data.sampler` | `uniform_clip` | `episode_balanced` samples an episode, then a clip within it, with replacement. Cached training clips need `episode_index` from preprocessing. Each synthetic clip represents its own episode. |
+| `train.euler_step_sampling` | `uniform` | `stratified` balances selected clips over the existing Euler grid across the global effective batch. Enable sampler-aligned noise or Euler distillation. Logs include `euler_step_counts` and `euler_step_velocity_mse` in sampler order. |
+| `train.counterfactual_pair_prob` | `0.0` | Fraction of training microbatches that add paired synthetic blob supervision. Both branches use the same observed history and initial noise with randomized opposite actions. The ordinary batch still contributes its flow loss. |
+| `train.counterfactual_weight` | `0.1` | Weight of the paired velocity-difference loss. The paired forward also contributes a velocity loss against each branch's own synthetic target. |
+| `train.self_rollout_blocks` | `2` | Set to `3` with `self_rollout_prob: 1.0` and `df_sampler_match_prob: 1.0` on a four-step student. Denoise two history blocks without gradients, then supervise the third block. |
+| `train.qat_start_step` | `1` | Train with floating-point operands before this step, then use `model.quantization`. The model keeps the same parameter layout throughout. |
+| `train.vsa_top_k_schedule` | Fixed model budget | Specify step and tile-budget pairs, beginning at step 1 and ending at `model.vsa_top_k`. A null budget selects all tiles. |
+| `train.ema_half_life_clips` | Fixed-decay EMA | Set an EMA half-life in global training clips from successful optimizer updates. Count independent data replicas. The checkpoint stores the count pending the next EMA update. |
+
+The paired action objective uses synthetic blob data on CPU, MPS, or CUDA and requires at least two forecast frames. It adds one forward with two branches for each selected microbatch. Use the held-out counterfactual metrics for direction, amplitude, and zero-action drift.
+
+For a 16-frame four-step checkpoint, the following settings supervise frames 13–16 after generating the intervening eight frames from four observed frames. Use `--init-from` with a fresh output directory for a post-training comparison. A configured `train.rollout_context_frames` represents the total observed and generated history, which is 12 in this example.
+
+```yaml
+train:
+  df_sampler_match_prob: 1.0
+  self_rollout_prob: 1.0
+  self_rollout_blocks: 3
+benchmark:
+  enabled: true
+  context_frames: 4
+  prediction_frames: 4
+  sampling_steps: 4
+  three_block_rollout: true
+  rollout_horizon: 64
+```
+
+The three-block benchmark keeps the original frame positions and growing history through all three blocks. It reports per-frame and mean MSE for generated and recorded histories alongside the sliding rollout. Best-checkpoint selection uses the generated-history three-block score when enabled. For checkpoints that used a different policy during training, use `--split test --three-block-rollout` to create a new three-block test protocol.
+
+Set compression stage boundaries in one-based training steps, including skipped optimizer attempts. Benchmarks and validation run with the final quantization and VSA budget at every checkpoint. Training logs distinguish the active training settings from that evaluation target. For EMA half-life, keep `ema_half_life_clips` and `ema_update_every` consistent on resume.
+
+```yaml
+model:
+  spatial_attention: vsa
+  vsa_tile_size: 4
+  vsa_top_k: 2
+  quantization: w8a8
+train:
+  qat_start_step: 250
+  vsa_top_k_schedule:
+    - {step: 1, top_k: null}
+    - {step: 250, top_k: 3}
+    - {step: 500, top_k: 2}
+  ema_half_life_clips: 1024
+```
+
+Use one setting at a time for the first ablations. Match the source weights, training token budget, and held-out protocol. Compare h16, h32, h64, and action gap for flow matching, together with time to the same development score.
+
 ### Distillation modes
 
 | Mode | Student target | Sampling behavior |
@@ -354,7 +407,7 @@ python scripts/eval_benchmark.py \
 
 Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the regular model weights with the saved settings. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. `--check` supports version 1 and 2 protocols with their original settings. To use an older checkpoint as a pairing reference, evaluate it without `--check` to write a version 3 report with a data fingerprint.
 
-`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses the generated-history two-block score when enabled, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the two-block setting on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
+`best_benchmark.json` points to the checkpoint with the lowest development MSE. It uses the longest enabled growing-prefix score with generated history, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the growing-prefix settings on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` to evaluate the EMA weights stored in a checkpoint. Replay checking uses `--weights model`.
 
 ### Compare sampling budgets
 

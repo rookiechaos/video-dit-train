@@ -12,7 +12,7 @@ from src.data import CachedVideoActionDataset, benchmark_data_identity
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import DiTConfig
 from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_device
-from src.sampling import Forecast, forecast_latents, rollout_latents, rollout_two_blocks
+from src.sampling import Forecast, forecast_latents, rollout_growing_prefix, rollout_latents
 
 
 BENCHMARK_PROTOCOL_VERSION = 3
@@ -119,10 +119,15 @@ class QualityBenchmark:
     data_identity: dict | None = None
     counterfactual: bool = False
     two_block_rollout: bool = False
+    three_block_rollout: bool = False
 
     @property
     def two_block_horizon(self) -> int:
         return 2 * self.prediction_frames if self.two_block_rollout else 0
+
+    @property
+    def three_block_horizon(self) -> int:
+        return 3 * self.prediction_frames if self.three_block_rollout else 0
 
     @property
     def protocol(self) -> dict:
@@ -145,6 +150,8 @@ class QualityBenchmark:
             record["counterfactual"] = True
         if self.two_block_rollout:
             record["two_block_rollout"] = True
+        if self.three_block_rollout:
+            record["three_block_rollout"] = True
         return record
 
     def evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> dict[str, float | int]:
@@ -194,9 +201,10 @@ class QualityBenchmark:
         positions = range(data_rank, total_with_padding, data_size)
         context_end = self.context_frames
         block_end = context_end + self.prediction_frames
-        two_block_horizon = self.two_block_horizon
-        clip_end = context_end + max(self.prediction_frames, self.rollout_horizon, two_block_horizon)
-        width = 1 + 2 * (self.prediction_frames + self.rollout_horizon + two_block_horizon)
+        growing_horizons = tuple(horizon for horizon in (self.two_block_horizon, self.three_block_horizon) if horizon)
+        growing_horizon = max(growing_horizons, default=0)
+        clip_end = context_end + max(self.prediction_frames, self.rollout_horizon, growing_horizon)
+        width = 1 + 2 * (self.prediction_frames + self.rollout_horizon + sum(growing_horizons))
         if self.counterfactual:
             width += len(COUNTERFACTUAL_METRICS)
         case_stats = torch.zeros((num_clips, width), device=rt.device, dtype=torch.float32)
@@ -240,11 +248,16 @@ class QualityBenchmark:
                 )
                 sliding_target = target[:, :, :self.rollout_horizon]
                 rollout_errors.extend((_frame_mse(generated_history, sliding_target), _frame_mse(true_history, sliding_target)))
-            if two_block_horizon:
-                two_block_target = target[:, :, :two_block_horizon]
+            if growing_horizon:
+                growing_noise = noise[:, :, :growing_horizon]
+                growing_target = target[:, :, :growing_horizon]
+                growing_errors = []
                 for generated in (True, False):
-                    pair = rollout_two_blocks(forecast, latents, actions, noise, prediction, context_end, generated=generated)
-                    rollout_errors.append(_frame_mse(pair, two_block_target))
+                    prefix = rollout_growing_prefix(
+                        forecast, latents, actions, growing_noise, prediction, context_end, generated=generated,
+                    )
+                    growing_errors.append(_frame_mse(prefix, growing_target))
+                rollout_errors.extend(errors[:, :horizon] for horizon in growing_horizons for errors in growing_errors)
             counterfactual_scores = []
             if self.counterfactual:
                 history_actions = torch.stack([clip["action"][:context_end] for clip in clips])
@@ -271,7 +284,9 @@ class QualityBenchmark:
         control_end = prediction_end + self.prediction_frames
         rollout_fields = []
         rollout_end = control_end
-        for name, horizon in (("rollout", self.rollout_horizon), ("two_block", self.two_block_horizon)):
+        for name, horizon in (
+            ("rollout", self.rollout_horizon), ("two_block", self.two_block_horizon), ("three_block", self.three_block_horizon),
+        ):
             if horizon:
                 for history in ("generated", "real"):
                     rollout_fields.append((f"{name}_{history}_mse", rollout_end, rollout_end + horizon))
@@ -336,14 +351,22 @@ def _read_int(options: dict, name: str, default: int, minimum: int = 1) -> int:
     return value
 
 
-def _rollout_horizons(options: dict, prediction_frames: int) -> tuple[int, int]:
+def _block_rollout_horizon(options: dict, name: str, frames: int) -> int:
+    enabled = options.get(name, False)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"benchmark.{name} must be a boolean.")
+    return frames if enabled else 0
+
+
+def _rollout_horizons(options: dict, prediction_frames: int) -> tuple[int, int, int]:
     rollout_horizon = _read_int(options, "rollout_horizon", 0, minimum=0)
     if rollout_horizon and rollout_horizon < prediction_frames:
         raise ValueError("benchmark.rollout_horizon must be zero or at least benchmark.prediction_frames.")
-    two_block_rollout = options.get("two_block_rollout", False)
-    if not isinstance(two_block_rollout, bool):
-        raise ValueError("benchmark.two_block_rollout must be a boolean.")
-    return rollout_horizon, 2 * prediction_frames if two_block_rollout else 0
+    return (
+        rollout_horizon,
+        _block_rollout_horizon(options, "two_block_rollout", 2 * prediction_frames),
+        _block_rollout_horizon(options, "three_block_rollout", 3 * prediction_frames),
+    )
 
 
 def benchmark_required_horizon(options: dict) -> int:
@@ -352,6 +375,8 @@ def benchmark_required_horizon(options: dict) -> int:
 
 
 def benchmark_primary_metric(protocol: dict) -> str:
+    if protocol.get("three_block_rollout", False):
+        return "benchmark_three_block_generated_mse"
     if protocol.get("two_block_rollout", False):
         return "benchmark_two_block_generated_mse"
     if protocol["rollout_horizon"]:
@@ -427,12 +452,12 @@ def build_quality_benchmark(
     prediction_frames = _read_int(options, "prediction_frames", 8)
     if context_frames + prediction_frames > model_cfg.num_frames:
         raise ValueError("benchmark.context_frames + benchmark.prediction_frames must fit model.num_frames.")
-    rollout_horizon, two_block_horizon = _rollout_horizons(options, prediction_frames)
-    if two_block_horizon:
-        if version < 3 and not upgrade_protocol:
-            raise ValueError("Two-block rollout requires benchmark protocol version 3.")
-        if context_frames + two_block_horizon > model_cfg.num_frames:
-            raise ValueError("benchmark.context_frames + 2 * benchmark.prediction_frames must fit model.num_frames for two-block rollout.")
+    rollout_horizon, two_block_horizon, three_block_horizon = _rollout_horizons(options, prediction_frames)
+    if (two_block_horizon or three_block_horizon) and version < 3 and not upgrade_protocol:
+        raise ValueError("Growing-prefix rollout requires benchmark protocol version 3.")
+    for blocks, horizon in ((2, two_block_horizon), (3, three_block_horizon)):
+        if horizon and context_frames + horizon > model_cfg.num_frames:
+            raise ValueError(f"benchmark.context_frames + {blocks} * benchmark.prediction_frames must fit model.num_frames.")
     seed = _read_int(options, "seed", 2026, minimum=0)
     counterfactual = options.get("counterfactual", False)
     if not isinstance(counterfactual, bool):
@@ -468,7 +493,7 @@ def build_quality_benchmark(
 
     data_identity = None
     if version >= 3 or upgrade_protocol:
-        frames = context_frames + max(prediction_frames, rollout_horizon, two_block_horizon)
+        frames = context_frames + max(prediction_frames, rollout_horizon, two_block_horizon, three_block_horizon)
         data_identity = benchmark_data_identity(dataset, clip_indices, frames)
         if protocol is not None and version >= 3 and protocol["data_identity"] != data_identity:
             raise ValueError(
@@ -495,4 +520,5 @@ def build_quality_benchmark(
         data_identity=data_identity,
         counterfactual=counterfactual,
         two_block_rollout=bool(two_block_horizon),
+        three_block_rollout=bool(three_block_horizon),
     )
