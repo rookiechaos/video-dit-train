@@ -1,4 +1,5 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -9,7 +10,9 @@ from unittest.mock import patch
 import torch
 import yaml
 
+from src.distillation import distilled_sampling_steps, load_velocity_distillation
 from src.logger import MetricLogger
+from src.model import DiTConfig
 from src.runtime import NoOpScaler, RuntimeContext
 from train import main
 
@@ -39,6 +42,69 @@ def _tiny_config(output_dir: Path) -> dict:
 
 
 class TrainingResumeTest(TestCase):
+    def test_recipe_cannot_grant_a_four_step_sampler_to_untrained_or_baseline_weights(self):
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            root = Path(directory)
+            recipe = root / "train.yaml"
+            config = _tiny_config(root / "baseline")
+            config["model"]["num_frames"] = 6
+            recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+            args = ["--config", str(recipe)]
+            with patch("train.setup_runtime", return_value=_cpu_runtime()):
+                main(args)
+                baseline = root / "baseline" / "ckpt_000001.pt"
+                config["post_training"] = {"sampling_steps": 4, "guidance_scale": 3.0}
+                config["train"].update(output_dir=str(root / "new"), max_steps=2, self_rollout_prob=1.0,
+                                       rollout_context_frames=4, df_sampler_match_prob=1.0)
+                recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    main(args)
+                for flag in ("--init-from", "--resume"):
+                    with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "four-step checkpoint"):
+                        main([*args, flag, str(baseline)])
+                self.assertFalse((root / "new").exists())
+
+    def test_conditional_euler_weights_can_roll_out_but_cannot_teach_cfg(self):
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            recipe = root / "train.yaml"
+            config = _tiny_config(root / "baseline")
+            config["model"].update(num_frames=6, action_dropout=0.9)
+            model_cfg = DiTConfig.from_mapping(config["model"])
+            runtime = _cpu_runtime()
+
+            def train(name, *args):
+                config["train"]["output_dir"] = str(root / name)
+                recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+                with patch("train.setup_runtime", return_value=runtime):
+                    main(["--config", str(recipe), *args])
+                return root / name / f"ckpt_{config['train']['max_steps']:06d}.pt"
+
+            baseline = train("baseline")
+            self.assertEqual(torch.load(baseline, weights_only=True)["effective_action_dropout"], 0.9)
+            cfg_teacher = {"mode": "cfg", "teacher_checkpoint": str(baseline)}
+            self.assertIsNotNone(load_velocity_distillation(cfg_teacher, model_cfg, runtime))
+            config["distillation"] = {
+                "mode": "euler", "teacher_checkpoint": str(baseline),
+                "teacher_sampling_steps": 8, "init_from_teacher": False,
+            }
+            student = train("student")
+            saved = torch.load(student, weights_only=True)
+            self.assertEqual(saved.pop("effective_action_dropout"), 0.0)
+            legacy = root / "legacy.pt"
+            torch.save(saved, legacy)
+            for path in (student, legacy):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "action_dropout"):
+                    load_velocity_distillation({"mode": "cfg", "teacher_checkpoint": str(path)}, model_cfg, runtime)
+
+            del config["distillation"]
+            config["train"].update(self_rollout_prob=1.0, rollout_context_frames=4, df_sampler_match_prob=1.0)
+            for flag in ("--init-from", "--resume"):
+                config["train"]["max_steps"] = 2 if flag == "--resume" else 1
+                result = torch.load(train(flag, flag, str(student)), weights_only=True)
+                self.assertEqual(distilled_sampling_steps(result["config"]), 4)
+                self.assertEqual(result["benchmark"]["protocol"]["sampling_steps"], 4)
+
     def test_resuming_retires_future_metrics_and_a_partial_tail(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "metrics.jsonl"
@@ -138,6 +204,7 @@ class TrainingResumeTest(TestCase):
             output = root / "original"
             config = _tiny_config(output)
             config["model"]["num_frames"] = 8
+            config["train"]["lr"] = 0.0  # Equal scores keep the original best.
             config["benchmark"].update(three_block_rollout=True, every=1)
             recipe = root / "train.yaml"
             recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -146,7 +213,6 @@ class TrainingResumeTest(TestCase):
                 checkpoint = output / "ckpt_000001.pt"
                 state = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 state["benchmark"]["protocol"]["version"] = 3
-                state["benchmark"]["best"]["value"] = 0.0
                 torch.save(state, checkpoint)
 
                 config["train"].update(max_steps=2, output_dir=str(output_alias / "resumed"))
@@ -154,7 +220,49 @@ class TrainingResumeTest(TestCase):
                 main(["--config", str(recipe), "--resume", str(checkpoint)])
             resumed = torch.load(root / "resumed" / "ckpt_000002.pt", map_location="cpu", weights_only=True)
             self.assertEqual(resumed["benchmark"]["protocol"]["version"], 4)
-            self.assertEqual(resumed["benchmark"]["best"]["checkpoint"], "../original/ckpt_000001.pt")
+            inherited = resumed["benchmark"]["best"]
+            snapshot = root / "resumed" / inherited["checkpoint"]
+            self.assertTrue(snapshot.is_relative_to(root / "resumed" / "inherited_best"))
+            self.assertEqual(snapshot.read_bytes(), checkpoint.read_bytes())
+            self.assertEqual(inherited["sha256"], hashlib.sha256(snapshot.read_bytes()).hexdigest())
+
+    def test_forked_best_survives_rollback_and_source_filename_reuse(self):
+        with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
+            root = Path(directory).resolve()
+            source, fork = root / "source", root / "fork"
+            config = _tiny_config(source)
+            config["train"].update(lr=0.0, save_every=1)
+            config["benchmark"]["every"] = 2
+
+            def train(out, steps, resume=None):
+                config["train"].update(output_dir=str(out), max_steps=steps)
+                recipe = root / "train.yaml"
+                recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
+                main(["--config", str(recipe)] + (["--resume", str(resume)] if resume else []))
+
+            train(source, 2)
+            original = source / "ckpt_000002.pt"
+            weights = original.read_bytes()
+            report = original.with_suffix(".benchmark.json").read_bytes()
+            train(fork, 3, original)
+            best = json.loads((fork / "best_benchmark.json").read_bytes())
+            pinned = (fork / best["checkpoint"]).resolve()
+            self.assertEqual(best["step"], 2)
+            self.assertTrue(pinned.is_relative_to(fork / "inherited_best"))
+            self.assertEqual(best["sha256"], hashlib.sha256(weights).hexdigest())
+
+            config["benchmark"]["every"] = 3
+            train(source, 3, source / "ckpt_000001.pt")
+            self.assertNotEqual(original.read_bytes(), weights)
+            self.assertFalse(original.with_suffix(".benchmark.json").exists())
+            self.assertEqual(pinned.read_bytes(), weights)
+            self.assertEqual(pinned.with_suffix(".benchmark.json").read_bytes(), report)
+            train(fork, 4, fork / "ckpt_000003.pt")
+            self.assertEqual(json.loads((fork / "best_benchmark.json").read_bytes()), best)
+            pinned.write_bytes(weights + b"changed")
+            with self.assertRaisesRegex(ValueError, "best checkpoint has changed"):
+                train(fork, 5, fork / "ckpt_000003.pt")
+            self.assertTrue((fork / "ckpt_000004.pt").is_file())
 
     def _assert_best_is_reset(self, original_options: dict, resumed_options: dict):
         with TemporaryDirectory() as directory:

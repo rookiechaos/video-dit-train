@@ -21,6 +21,7 @@ import yaml
 from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
 from src.model import DiTConfig
+from src.pusht_provenance import checkpoint_run_dir
 from src.runtime import sdpa_attention_context
 
 
@@ -76,6 +77,8 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         raise ValueError("Unsupported cache manifest version.")
     spec, benchmark = cfg["pusht"], cfg["benchmark"]
     model = DiTConfig.from_mapping(cfg["model"])
+    if type(spec["stride"]) is not int or spec["stride"] < 1:
+        raise ValueError("PushT stride must be a positive integer.")
     for section, source, revision in (
         ("dataset", spec["repo_id"], spec["dataset_revision"]),
         ("vae", spec["vae_id"], spec["vae_revision"]),
@@ -112,23 +115,32 @@ def check_cache(cfg: dict, cache: Path) -> dict:
     for split in ("train", "val", "test"):
         record = manifest["splits"][split]
         episodes = {row["episode_index"]: row for row in record["episodes"]}
-        if not episodes or len(episodes) != len(record["episodes"]) or len(episodes) != record["episode_count"] or seen_episodes.intersection(episodes):
+        if (not episodes or len(episodes) != len(record["episodes"]) or len(episodes) != record["episode_count"]
+                or any(type(key) is not int or key < 0 for key in episodes) or seen_episodes.intersection(episodes)):
             raise ValueError(f"Invalid or overlapping episode membership for {split}.")
         seen_episodes.update(episodes)
-        counts = Counter()
+        starts = {episode_id: Counter() for episode_id in episodes}
         for path in sorted((cache / split).glob("clip_*.pt")):
             item = _read_cache_file(path, cache, digest)
             episode_id = item["episode_index"]
-            if episode_id not in episodes:
+            if type(episode_id) is not int or episode_id not in episodes:
                 raise ValueError(f"Unexpected episode {episode_id} in {path}.")
             _check_clip(item, path, model, model.num_frames, episodes[episode_id])
-            counts[episode_id] += 1
-        expected = {episode_id: entry["clip_count"] for episode_id, entry in episodes.items()}
-        if counts != expected or counts.total() != record["clip_count"]:
+            starts[episode_id][item["frame_index"][0].item()] += 1
+        for episode_id, episode in episodes.items():
+            first = episode["first_frame_index"]
+            frames = episode["frames"]
+            if frames < model.num_frames or episode["last_frame_index"] != first + frames - 1:
+                raise ValueError(f"Invalid frame range for {split} episode {episode_id}.")
+            expected = range(first, first + frames - model.num_frames + 1, spec["stride"])
+            if episode["clip_count"] != len(expected) or starts[episode_id] != Counter(expected):
+                raise ValueError(f"Cached window starts differ from the expected stride for {split} episode {episode_id}.")
+        clip_count = sum(counter.total() for counter in starts.values())
+        if clip_count != record["clip_count"]:
             raise ValueError(f"Cached clip counts differ from the manifest for {split}.")
-        summaries[split] = {"episodes": len(episodes), "clips": counts.total()}
+        summaries[split] = {"episodes": len(episodes), "clips": clip_count}
         if split == "train":
-            if counts.total() < cfg["train"]["batch_size"]:
+            if clip_count < cfg["train"]["batch_size"]:
                 raise ValueError("The cache must contain at least one full training microbatch.")
             continue
 
@@ -138,7 +150,8 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         for path in sorted((cache / "episodes" / split).glob("episode_*.pt")):
             item = _read_cache_file(path, cache, digest)
             episode_id = item["episode_index"]
-            if episode_id not in episodes or episode_id in episode_files or path.name != f"episode_{episode_id:06d}.pt":
+            if (type(episode_id) is not int or episode_id not in episodes or episode_id in episode_files
+                    or path.name != f"episode_{episode_id:06d}.pt"):
                 raise ValueError(f"Invalid or duplicate held-out episode file {path}.")
             episode = episodes[episode_id]
             _check_clip(item, path, model, episode["frames"], episode)
@@ -183,24 +196,12 @@ def _git(*args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _checkpoint_run_dir(checkpoint: Path) -> Path:
-    """Find the original run for a checkpoint inside a completed rollback archive."""
-    parent = checkpoint.parent
-    archive_root = parent.parent
-    if archive_root.name == "archived_checkpoints":
-        archive = re.fullmatch(r"after_([0-9]{6,})_[0-9a-f]{32}", parent.name)
-        step = re.fullmatch(r"ckpt_([0-9]+)\.pt", checkpoint.name)
-        if archive and step and int(step[1]) > int(archive[1]):
-            return archive_root.parent
-    return parent
-
-
 def _train(cfg: dict, config_path: Path, cache_info: dict, resume: Path | None) -> None:
     output = (ROOT / cfg["train"]["output_dir"]).resolve()
     same_run = False
     if resume is not None:
         resume = (ROOT / resume).resolve(strict=True)
-        source_run = _checkpoint_run_dir(resume)
+        source_run = checkpoint_run_dir(resume)
         previous = json.loads((source_run / "run_manifest.json").read_text(encoding="utf-8"))
         if previous["cache"]["cache_sha256"] != cache_info["cache_sha256"]:
             raise ValueError("The resume checkpoint belongs to a different PushT cache.")

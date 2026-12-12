@@ -39,7 +39,7 @@ class ScaleModelTest(unittest.TestCase):
         for recipe in ({}, {"distillation": disabled_euler}):
             with self.subTest(recipe=recipe):
                 scaled, stdout = self.scale({**recipe, "post_training": post_training})
-                self.assertEqual(scaled["post_training"], post_training)
+                self.assertNotIn("post_training", scaled)
                 self.assertEqual(scaled.get("distillation"), recipe.get("distillation"))
                 self.assertNotIn("initialize the resized student", stdout)
 

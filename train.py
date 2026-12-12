@@ -16,7 +16,8 @@ from src.benchmark import (
 )
 from src.benchmark_results import benchmark_record, write_json
 from src.checkpoint import (
-    archive_resume_tail, read_checkpoint, restore_checkpoint, save_checkpoint, validate_fresh_training_output,
+    archive_resume_tail, preserve_best_checkpoint, read_checkpoint, restore_checkpoint, save_checkpoint,
+    validate_fresh_training_output,
 )
 from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_benchmark_dataset, build_dataloader
@@ -32,6 +33,7 @@ from src.history_training import GeneratedContext, build_generated_history, buil
 from src.logger import MetricLogger
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig, TemporalKVCache, sample_action_drop_mask
 from src.noise import EULER_STEP_SAMPLERS, build_sampler_aligned_noise
+from src.pusht_provenance import checkpoint_run_dir, training_cache_provenance
 from src.runtime import (
     all_reduce_sum,
     cleanup_runtime,
@@ -183,8 +185,7 @@ def compute_loss(
         else:
             cfg_distillation = distillation.mode == "cfg"
             euler_distillation = distillation.mode == "euler"
-            drop_rate = 0.0 if cfg_distillation or euler_distillation else distillation.action_dropout
-            drop_mask = sample_action_drop_mask(actions, drop_rate)
+            drop_mask = sample_action_drop_mask(actions, distillation.effective_action_dropout)
             with torch.no_grad():
                 if cfg_distillation:
                     v_teacher = cfg_velocity(distillation.teacher, xt, t, actions, distillation.guidance_scale)
@@ -326,6 +327,10 @@ def main(argv=None, *, tpu_worker: bool = False):
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
+    if "post_training" in cfg and not (args.init_from or args.resume):
+        parser.error("post_training is checkpoint metadata. Remove it or load weights with --init-from or --resume.")
+    # A recipe copied from another run cannot establish the loaded weights' sampler.
+    cfg.pop("post_training", None)
     t_cfg = cfg["train"]
     seed = int(t_cfg.get("seed", 42))
     use_generated_history = generated_history_enabled(t_cfg)
@@ -509,9 +514,14 @@ def main(argv=None, *, tpu_worker: bool = False):
         if exact_resume:
             exact_state = checkpoint["exact_training"]
         resume_model_config = saved_config.get("model")
-        saved_post_training = saved_config.get("post_training")
-        if saved_post_training is not None:
-            cfg["post_training"] = saved_post_training
+        if distillation is None:
+            if saved_config.get("post_training") is not None:
+                cfg["post_training"] = saved_config["post_training"]
+            elif distilled_sampling_steps(saved_config) is not None or distilled_guidance_scale(saved_config) is not None:
+                cfg["post_training"] = {
+                    "sampling_steps": distilled_sampling_steps(saved_config),
+                    "guidance_scale": distilled_guidance_scale(saved_config),
+                }
         del checkpoint
         if rt.is_main:
             print(f"[Resume] Restored model, EMA & optimizer at step {start_step}")
@@ -679,6 +689,9 @@ def main(argv=None, *, tpu_worker: bool = False):
         previous_selection = resumed_benchmark.get("selection") or resolve_benchmark_selection({}, previous_protocol)
         resume_path = Path(args.resume).resolve()
         best_path = resume_path.parent / previous_best["checkpoint"]
+        if previous_best.get("sha256") and not best_path.is_file():
+            # A rollback archives later checkpoints while pinned snapshots stay in the run.
+            best_path = checkpoint_run_dir(resume_path) / previous_best["checkpoint"]
         active_settings = _benchmark_model_settings(m_cfg)
         resume_settings = _benchmark_model_settings(DiTConfig.from_mapping(resume_model_config or {}))
         same_settings = active_settings == resume_settings and selection == previous_selection
@@ -715,10 +728,19 @@ def main(argv=None, *, tpu_worker: bool = False):
     ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
+    teacher = dmd if dmd is not None else distillation
+    teacher_path = teacher.checkpoint if teacher is not None else None
+    effective_dropout = 0.0 if dmd is not None else m_cfg.action_dropout
+    if distillation is not None:
+        effective_dropout = distillation.effective_action_dropout
+    cache_provenance = None
+    if rt.is_main:
+        cache_provenance = training_cache_provenance(
+            train_loader.dataset, parents=(args.resume, args.init_from, teacher_path),
+        )
     if exact_resume:
-        teacher = dmd if dmd is not None else distillation
         exact_identity = exact_training_identity(
-            rt, (train_loader.dataset, val_loader.dataset), teacher.checkpoint if teacher is not None else None,
+            rt, (train_loader.dataset, val_loader.dataset), teacher_path,
         )
         exact_generators = {
             name: rollout.generator for name, rollout in (("ema_history", generated_history), ("student_history", self_rollout))
@@ -730,6 +752,8 @@ def main(argv=None, *, tpu_worker: bool = False):
                 identity=exact_identity, consumed_batches=consumed_batches,
             )
 
+    if best_benchmark is not None and max_steps > start_step:
+        best_benchmark = preserve_best_checkpoint(out_dir, best_benchmark)
     if in_place_resume and rt.is_main:
         archive, best_benchmark = archive_resume_tail(
             out_dir, Path(args.resume), start_step=start_step, max_steps=max_steps, best_benchmark=best_benchmark,
@@ -1076,8 +1100,11 @@ def main(argv=None, *, tpu_worker: bool = False):
                     rt, exact_generators, identity=exact_identity, schedule_steps=schedule_steps,
                     consumed_batches=step * grad_accum,
                 )
-            save_checkpoint(checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
-                            benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint)
+            save_checkpoint(
+                checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
+                benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint,
+                cache_provenance=cache_provenance, effective_action_dropout=effective_dropout,
+            )
             if rt.is_main:
                 if benchmark_result is not None:
                     write_json(

@@ -28,6 +28,7 @@ from src.benchmark import (
 from src.benchmark_results import write_json
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
+from src.pusht_provenance import load_cache_item, verify_training_split
 from src.runtime import cleanup_runtime, setup_runtime
 from src.sampling import forecast_latents, rollout_latents
 
@@ -35,20 +36,8 @@ from src.sampling import forecast_latents, rollout_latents
 VIDEO_PANELS = ("reference", "forecast", "last_frame")
 
 
-def _load_cache_item(path: Path) -> dict:
-    try:
-        item = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    except RuntimeError as exc:
-        if not str(exc).startswith("mmap can only be used with files saved with"):
-            raise
-        item = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(item, dict):
-        raise ValueError(f"Cached sample {path} must contain episode metadata.")
-    return item
-
-
 def _validate_complete_episode(path: Path, episode: dict) -> None:
-    item = _load_cache_item(path)
+    item = load_cache_item(path)
     episode_id = item.get("episode_index")
     if type(episode_id) is not int or episode_id != episode["episode_index"]:
         raise ValueError(f"Held-out episode {path} has an episode_index that differs from the manifest.")
@@ -66,7 +55,7 @@ def _validate_complete_episode(path: Path, episode: dict) -> None:
         raise ValueError(f"Held-out episode {path} does not contain the complete frame range in the manifest.")
 
 
-def _validate_cache_splits(data_dir: Path, manifest: dict) -> None:
+def _validate_cache_splits(data_dir: Path, manifest: dict) -> set[int]:
     if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
         raise ValueError("Unsupported cache manifest version.")
     splits = manifest.get("splits")
@@ -110,9 +99,10 @@ def _validate_cache_splits(data_dir: Path, manifest: dict) -> None:
         for path in sorted((data_dir / split).glob("clip_*.pt")):
             if not path.is_file():
                 continue
-            episode_id = _load_cache_item(path).get("episode_index")
+            episode_id = load_cache_item(path).get("episode_index")
             if type(episode_id) is not int or episode_id not in episodes[split]:
                 raise ValueError(f"Cached {split} clip {path} belongs to an episode outside its manifest split.")
+    return set(episodes["val"]) | set(episodes["test"])
 
 
 def _run_benchmark(
@@ -258,7 +248,8 @@ def _run(args: argparse.Namespace) -> None:
     data_dir = args.data_dir.resolve()
     manifest_bytes = (data_dir / "cache_manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
-    _validate_cache_splits(data_dir, manifest)
+    held_out = _validate_cache_splits(data_dir, manifest)
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     vae_cfg = manifest.get("vae")
     if not isinstance(vae_cfg, dict):
         raise ValueError("The cache manifest must record its VAE.")
@@ -272,6 +263,17 @@ def _run(args: argparse.Namespace) -> None:
     if any(not path.is_file() for path in checkpoints):
         raise ValueError("Each checkpoint must be an existing file.")
 
+    # Check every source before pairing any candidate with the reference protocol.
+    verified, policies = {}, {}
+    for checkpoint in checkpoints:
+        state = load_cache_item(checkpoint)
+        verified[checkpoint] = verify_training_split(
+            checkpoint, state, manifest_sha256, held_out, allow_unverified=args.allow_unverified_splits,
+        )
+        policies[checkpoint] = (
+            dict(state["config"].get("benchmark") or {}), (state.get("benchmark") or {}).get("selection"),
+        )
+        del state
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{output_dir.name}.", dir=output_dir.parent) as work:
         stage = Path(work) / "reports"
@@ -281,9 +283,7 @@ def _run(args: argparse.Namespace) -> None:
         reference, val_protocol, val_selection = None, None, None
         for index, checkpoint in enumerate(checkpoints):
             output = validation / f"{index:03d}_{checkpoint.stem}.json"
-            state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
-            settings = dict(state["config"].get("benchmark") or {})
-            saved_selection = (state.get("benchmark") or {}).get("selection")
+            settings, saved_selection = policies[checkpoint]
             default_weights = saved_selection["weights"] if saved_selection is not None else (
                 "model" if "selection_metric" in settings else "ema"
             )
@@ -302,8 +302,11 @@ def _run(args: argparse.Namespace) -> None:
                 raise ValueError("All validation candidates must use the same generation and data protocol.")
             elif selection != val_selection:
                 raise ValueError("All validation candidates must use the same selection metric. Set --selection-metric to override.")
+            val["training_split_verified"] = verified[checkpoint]
+            write_json(output, val)
             candidates.append({
                 "checkpoint": str(checkpoint), "step": val["step"],
+                "training_split_verified": verified[checkpoint],
                 "value": _score(val, selection["metric"]), "report": str(output.relative_to(stage)),
             })
 
@@ -319,7 +322,7 @@ def _run(args: argparse.Namespace) -> None:
         _score(test, benchmark_primary_metric(protocol))
         if not protocol["rollout_horizon"]:
             raise ValueError("PushT persistence and video reports require a positive test --rollout-horizon.")
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        state = load_cache_item(checkpoint)
         model_cfg = DiTConfig.from_mapping(state["config"]["model"])
         frames = protocol["context_frames"] + benchmark_required_horizon(protocol)
         dataset = CachedEpisodeDataset(str(data_dir), "test", frames, model_cfg)
@@ -330,6 +333,7 @@ def _run(args: argparse.Namespace) -> None:
             state, benchmark, manifest, stage / "videos", weights=weights,
             num_videos=args.num_videos, decode_batch_size=args.decode_batch_size,
         ) if args.num_videos else []
+        test["training_split_verified"] = verified[checkpoint]
         write_json(test_path, test)
         write_json(stage / "selection.json", {
             "schema_version": 1,
@@ -338,7 +342,8 @@ def _run(args: argparse.Namespace) -> None:
             "selected": selected,
             "candidates": candidates,
             "test_report": "test.json",
-            "cache_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "cache_manifest_sha256": manifest_sha256,
+            "all_training_splits_verified": all(verified.values()),
             "videos": videos,
         })
         stage.replace(output_dir)
@@ -354,6 +359,8 @@ def main() -> None:
                         help="Override checkpoint selection weights for all candidates (default: EMA for legacy checkpoints)")
     parser.add_argument("--selection-metric", help="Override the benchmark MSE used to rank every validation candidate")
     parser.add_argument("--rollout-horizon", type=int, help="Override the test rollout length in frames")
+    parser.add_argument("--allow-unverified-splits", action="store_true",
+                        help="Allow missing training split evidence and flag the reports as unverified")
     parser.add_argument("--num-videos", type=int, default=3, help="Decode this many test cases. Use 0 to skip video export.")
     parser.add_argument("--decode-batch-size", type=int, default=8, help="Number of frames per panel in each VAE decode batch")
     args = parser.parse_args()

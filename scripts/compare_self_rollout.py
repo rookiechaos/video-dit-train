@@ -101,6 +101,9 @@ def _build_config(source_config: dict, args: argparse.Namespace) -> dict:
         "num_samples": num_samples,
         "context_frames": BLOCK_FRAMES,
         **rollout_options,
+        # All arms compare the final student on the new two-block protocol.
+        "selection_weights": "model",
+        "selection_metric": "auto",
         "sampling_steps": SAMPLING_STEPS,
         "guidance_mode": "conditional" if guidance_scale is None else "distilled",
         "guidance_scale": 1.0 if guidance_scale is None else guidance_scale,

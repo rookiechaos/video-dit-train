@@ -34,6 +34,8 @@ def main() -> None:
         config["model"].update(hidden_dim=scaled.hidden_dim, depth=scaled.depth, num_heads=scaled.num_heads)
         train_cfg["output_dir"] = str(args.run_dir)
 
+        # Sampler metadata belongs to trained weights and cannot be transferred by resizing a recipe.
+        config.pop("post_training", None)
         # Only active Euler training warm-starts from a shape-matched teacher.
         training_distillation = {"distillation": config.get("distillation")}
         disable_warm_start = scaled != base and distilled_sampling_steps(training_distillation) is not None

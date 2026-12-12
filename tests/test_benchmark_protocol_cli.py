@@ -1,8 +1,10 @@
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
+import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,6 +12,7 @@ from unittest.mock import patch
 
 import torch
 
+from scripts.compare_self_rollout import _build_config as build_comparison
 from scripts.eval_benchmark import main as evaluate_benchmark
 from scripts.eval_pusht import _run as evaluate_pusht
 from src.benchmark import resolve_benchmark_selection
@@ -35,7 +38,7 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
         }
         runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "ddp", 0, 0, 1)
         runtime_patch = patch("scripts.eval_benchmark.setup_runtime", return_value=runtime)
-        runtime_patch.start()
+        self.setup_runtime = runtime_patch.start()
         self.addCleanup(runtime_patch.stop)
 
     def save_checkpoint(self, name, step, options, *, data_dir="", protocol=None, selection=None, ema_weights=None):
@@ -58,6 +61,41 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(StringIO()):
             evaluate_benchmark(("--checkpoint", str(checkpoint), *arguments))
         return json.loads(output.getvalue())
+
+    def test_fresh_test_noise_is_independent_but_pairing_keeps_reference_seeds(self):
+        checkpoint = self.save_checkpoint("student.pt", 1, self.options)
+        validation = self.evaluate(checkpoint)
+        reference = self.root / "reference.json"
+        reference.write_text(json.dumps(validation), encoding="utf-8")
+        self.save_checkpoint(checkpoint.name, 1, self.options, protocol=validation["protocol"])
+        fresh = self.evaluate(checkpoint, "--split", "test")
+        from_validation = self.evaluate(checkpoint, "--split", "test", "--test-settings-from", str(reference))
+        self.assertEqual(fresh, from_validation)
+        self.assertTrue(set(fresh["protocol"]["noise_seeds"]).isdisjoint(validation["protocol"]["noise_seeds"]))
+        reference.write_text(json.dumps(fresh), encoding="utf-8")
+        self.assertEqual(self.evaluate(checkpoint, "--split", "test", "--protocol-from", str(reference)), fresh)
+
+    def test_torchrun_can_evaluate_single_device_weights(self):
+        checkpoint = self.save_checkpoint("single.pt", 1, self.options)
+        state = torch.load(checkpoint, weights_only=True)
+        state["config"]["train"]["dist_strategy"] = "none"
+        torch.save(state, checkpoint)
+        with patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "2"}):
+            for backend in ("ring", "ulysses"):
+                self.evaluate(checkpoint, "--sequence-parallel", backend, "--sequence-parallel-size", "2")
+                self.assertEqual(self.setup_runtime.call_args.kwargs["dist_strategy"], "ddp")
+                self.assertEqual(self.setup_runtime.call_args.kwargs["sequence_parallel"], backend)
+
+    def test_comparison_resets_source_selection_for_short_two_block_runs(self):
+        source = {
+            "model": asdict(self.model_cfg), "data": {}, "train": {"batch_size": 2},
+            "benchmark": {**self.options, "selection_weights": "ema",
+                          "selection_metric": "benchmark_rollout_generated_mse_h64", "rollout_horizon": 64},
+        }
+        args = Namespace(config=None, num_samples=2, rollout_horizon=16, steps=1)
+        options = build_comparison(source, args)["benchmark"]
+        self.assertEqual(resolve_benchmark_selection(options, options),
+                         {"weights": "model", "metric": "benchmark_two_block_generated_mse"})
 
     def test_legacy_three_block_check_and_current_pairing(self):
         options = {**self.options, "three_block_rollout": True, "rollout_horizon": 15}
@@ -132,7 +170,10 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
             records[split] = {"episode_count": len(entries), "episodes": entries}
         manifest = {"schema_version": 1, "splits": records,
                     "vae": {"repo_id": "unused/test", "revision": "0" * 40, "scaling_factor": 1.0}}
-        (data_dir / "cache_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        raw = json.dumps(manifest).encode()
+        (data_dir / "cache_manifest.json").write_bytes(raw)
+        cache = {"cache_manifest_sha256": hashlib.sha256(raw).hexdigest()}
+        (self.root / "run_manifest.json").write_text(json.dumps({"cache": cache}), encoding="utf-8")
         return data_dir
 
     def run_pusht(self, **options):
@@ -141,7 +182,10 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
             self.assertEqual(Path(command[1]).name, "eval_benchmark.py")
             evaluate_benchmark(command[2:])
 
-        defaults = {"weights": None, "selection_metric": None, "rollout_horizon": 5, "num_videos": 0}
+        defaults = {
+            "weights": None, "selection_metric": None, "rollout_horizon": 5, "num_videos": 0,
+            "allow_unverified_splits": False,
+        }
         with patch("scripts.eval_pusht.subprocess.run", side_effect=run_evaluator), redirect_stdout(StringIO()):
             evaluate_pusht(Namespace(**(defaults | options)))
 
@@ -204,6 +248,54 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
             self.run_pusht(checkpoint=[first, second], data_dir=data_dir, output_dir=self.root / "conflict")
         self.run_pusht(checkpoint=[first, second], data_dir=data_dir, output_dir=self.root / "overridden",
                        weights="ema", selection_metric=metric)
+
+    def test_pusht_checks_every_candidate_before_evaluating_even_when_allowing_unknown_sources(self):
+        data_dir = self.make_pusht_cache()
+        anchor = self.save_checkpoint("anchor.pt", 1, self.options, data_dir=data_dir)
+        candidate = self.save_checkpoint("candidate.pt", 2, self.options, data_dir=data_dir)
+        state = torch.load(candidate, weights_only=True)
+        output_dir = self.root / "reports"
+        for episode, message in ((0, "trained on held-out"), (10, "trained on held-out"), (100, "different PushT")):
+            with self.subTest(episode=episode), patch("scripts.eval_pusht._run_benchmark") as evaluate:
+                state["cache_provenance"] = {
+                    "version": 1, "manifest_sha256s": ["0" * 64], "train_episode_ids": [episode], "verified": True,
+                }
+                torch.save(state, candidate)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.run_pusht(checkpoint=[anchor, candidate], data_dir=data_dir, output_dir=output_dir,
+                                   allow_unverified_splits=True)
+                evaluate.assert_not_called()
+                self.assertFalse(output_dir.exists())
+
+    def test_pusht_missing_provenance_requires_explicit_opt_in_and_flags_reports(self):
+        data_dir = self.make_pusht_cache()
+        (self.root / "run_manifest.json").unlink()
+        student = self.save_checkpoint("student.pt", 2, self.options, data_dir=data_dir)
+        output_dir = self.root / "reports"
+        with self.assertRaisesRegex(ValueError, "Cannot verify the training split"):
+            self.run_pusht(checkpoint=[student], data_dir=data_dir, output_dir=output_dir)
+        self.assertFalse(output_dir.exists())
+        self.run_pusht(checkpoint=[student], data_dir=data_dir, output_dir=output_dir, allow_unverified_splits=True)
+        selection = json.loads((output_dir / "selection.json").read_bytes())
+        self.assertFalse(selection["all_training_splits_verified"])
+        self.assertFalse(selection["selected"]["training_split_verified"])
+        validation = json.loads((output_dir / selection["selected"]["report"]).read_bytes())
+        self.assertFalse(validation["training_split_verified"])
+        self.assertFalse(json.loads((output_dir / "test.json").read_bytes())["training_split_verified"])
+
+    def test_pusht_legacy_archive_checks_original_manifest_even_after_cache_relocation(self):
+        cache = self.make_pusht_cache()
+        student = self.save_checkpoint("ckpt_000003.pt", 3, self.options, data_dir=cache)
+        archive = self.root / "archived_checkpoints" / ("after_000001_" + "d" * 32)
+        archive.mkdir(parents=True)
+        student = student.rename(archive / student.name)
+        data_dir = cache.rename(self.root / "relocated")
+        self.run_pusht(checkpoint=[student], data_dir=data_dir, output_dir=self.root / "reports")
+        manifest = data_dir / "cache_manifest.json"
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "different PushT cache manifest"):
+            self.run_pusht(checkpoint=[student], data_dir=data_dir, output_dir=self.root / "again",
+                           allow_unverified_splits=True)
 
     def test_pusht_rejects_validation_episode_copied_into_test_split(self):
         data_dir = self.make_pusht_cache()

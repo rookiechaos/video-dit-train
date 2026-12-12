@@ -58,6 +58,10 @@ CUDA_VISIBLE_DEVICES=0 python scripts/eval_pusht.py \
 
 The evaluator checks that the train, validation, and test episode IDs in the manifest are disjoint and that the held-out episode files match their declared split and frame ranges. The evaluation directory contains paired validation reports, `selection.json`, and `test.json` with the selected model's rollout MSE and a last-observed-frame persistence baseline. The held-out test uses the validation sampler settings, draws its own test cases and noise, and accepts an explicit sliding rollout horizon override. The default export decodes three test episodes with the pinned VAE. MP4 panels show the recorded trajectory, the generated-history forecast, and the persistence forecast from left to right. Set the same benchmark selection policy in training and offline evaluation when comparing experiments. [PushT evaluator](scripts/eval_pusht.py)
 
+The baseline checker requires each episode's sliding windows to cover the configured stride exactly once. For caches with a PushT manifest, training records the manifest SHA-256 and the episode IDs found in the training clips. This record includes the sources of resumed weights, warm starts, and distillation teachers. Before scoring any candidate, `eval_pusht.py` checks every candidate against the evaluation manifest and held-out episodes. Moving an unchanged cache preserves its identity.
+
+Keep the original `run_manifest.json` alongside legacy baseline checkpoints. If training evidence is unavailable, `--allow-unverified-splits` permits exploratory scoring. Inspect `training_split_verified` in each report and `all_training_splits_verified` in `selection.json` before comparing runs. A conflicting manifest or known overlap always stops evaluation.
+
 ## Prepare video latents
 
 ### Encode PushT
@@ -301,6 +305,8 @@ Set `distillation.teacher_checkpoint` to a repository checkpoint to enable disti
 
 In velocity, CFG, and Euler modes, `distillation.weight` blends the teacher target with the original flow-matching objective. `0.0` skips the teacher, and `1.0` uses the teacher target alone. The default weight is `0.5` for velocity mode and `1.0` for CFG and Euler modes. In DMD, a positive `weight` scales only the student objective.
 
+The trainer derives `post_training` from the weights loaded by `--init-from` or `--resume`. A fresh training YAML that sets this reserved field is rejected. The scaling script strips it when writing a new recipe. For self-rollout or DMD, supply a checkpoint that actually carries the four-step sampler.
+
 ### Distill velocity into a smaller model
 
 Copy `configs/mps_local.yaml` to `configs/mps_velocity_distill.yaml`. Set `model.hidden_dim: 128`, `model.depth: 1`, and `train.output_dir: runs/mps_velocity_distill`. Replace the distillation block and train after the quickstart checkpoint exists.
@@ -320,6 +326,8 @@ python train.py --config configs/mps_velocity_distill.yaml
 ### Distill fixed-scale classifier-free guidance
 
 Start from an ordinary checkpoint trained with `0 < model.action_dropout < 1`. The teacher's two forwards use the same latent and timestep inputs. Its null-action branch supplies `v_uncond`, and its recorded-action branch supplies `v_cond`. The student receives the recorded actions and regresses `v_uncond + guidance_scale * (v_cond - v_uncond)`. A scale of zero selects the null-action velocity, and one selects the recorded-action velocity.
+
+New checkpoints store the effective action dropout used by the objective. CFG and Euler distillation both disable student action dropout. A student with baked guidance or a learned Euler step count cannot serve as a two-branch CFG teacher, even when a legacy recipe specifies a positive dropout.
 
 Copy `configs/mps_local.yaml` to `configs/mps_cfg_distill.yaml`, set `train.output_dir: runs/mps_cfg_distill`, and replace the distillation block.
 
@@ -371,6 +379,8 @@ python scripts/compare_self_rollout.py \
 The script writes each arm's config, checkpoints, validation and test reports, and `summary.json` with the source SHA-256, paired two-block and sliding rollout errors, action metrics, and timing. `--config` can point to the same model with a different training cache or batch size. Use separate validation and test episodes long enough for the shared rollout protocol on cached data. The training roll-ins and evaluation both use four Euler steps. All arms measure the growing eight-frame history for the second-block forecast and the sliding history for long-horizon errors through h64.
 
 The shared `src.sampling.rollout_latents` handles sliding windows. `rollout_cached_blocks` keeps absolute positions within a model window and appends clean chunks to the existing cache. The cache is bounded by `model.num_frames`. The CPU regression compares appended caches and forecasts with full causal recomputation and checks that second-block gradients stop at the cached history.
+
+The comparison evaluates the final student weights in all three arms. It selects on generated-history two-block MSE even when the source recipe selected EMA weights or a longer rollout horizon.
 
 ### Post-train a four-step student with DMD
 
@@ -438,6 +448,8 @@ python scripts/eval_benchmark.py \
 Create this checkpoint by training a copy of the local config with `benchmark.enabled: true` and `train.output_dir: runs/mps_benchmark`. `--check` uses the validation split and the saved training report's forecast settings and model or EMA weights. Use `--data-dir` to locate a relocated cache, and match the distributed topology and precision for numerical replay. `--rtol` and `--atol` control the comparison tolerance. To use a version 1 or 2 checkpoint as a pairing reference, evaluate it without `--check` to write a report with a data fingerprint. Use `--split test --test-settings-from <validation-report>` to inherit forecast settings while selecting fresh test cases and noise.
 
 `best_benchmark.json` points to the checkpoint with the lowest development MSE. The automatic policy uses the longest enabled growing-prefix score with generated history, then the generated-history sliding rollout score when available, and the first-block score for short forecasts. Explicitly changing the growing-prefix settings on resume starts a new evaluation protocol. Resuming a version 1 or 2 run attaches a fingerprint to its saved cases and starts checkpoint selection from the next evaluation. To score a selected checkpoint on independent cases, run the evaluator with `--split test` and the checkpoint path in `best_benchmark.json`. For real data this requires the held-out caches described above. Use `--weights ema` or `--weights model` to override the weight source for a fresh report.
+
+New test reports use a distinct seed for case selection and forecast noise. Both `--split test` and `--test-settings-from` offset the validation seed by 2³¹ modulo 2⁶⁴. To reuse a previous test report's exact cases and noise, including reports from before this change, pass `--split test --protocol-from <test-report>`. The measured comparison below used the earlier seed convention.
 
 ### Compare sampling budgets
 
@@ -555,6 +567,8 @@ For a local correctness check, apply the same settings to a copy of the syntheti
 
 Benchmark reports record the backend and group size. Launch `scripts/eval_benchmark.py --check` with the saved backend and the same process count for numerical replay. For a single-device evaluation, pass `--sequence-parallel none` to use dense SDPA with the same model weights. Use `--sequence-parallel` and `--sequence-parallel-size` to compare backends on a shared benchmark protocol.
 
+When launched with multiple workers, the evaluator uses DDP for a checkpoint trained with `dist_strategy: none`. This lets you compare Ring and Ulysses without changing the saved training configuration.
+
 #### Triton Q/K/V packing for Ulysses
 
 Set `train.ulysses_qkv_pack: triton` to use handwritten CUDA kernels for the local layout transforms before and after the Q/K/V exchange. The kernels also apply the inverse transforms to gradients. Use Linux, NVIDIA Ampere or newer GPUs (sm_80+), and a Triton build compatible with the installed PyTorch. The default `torch` works on V100 and CPU Gloo. [Triton compatibility](https://github.com/triton-lang/triton#compatibility)
@@ -612,7 +626,11 @@ Rank zero writes the checkpoint using regular CPU tensors. Resume with `scripts/
 
 `ckpt_<step>.pt` contains model and EMA weights, optimizer and scheduler states, scaling state, the current step, and configuration. Benchmark-enabled checkpoints also store the frozen protocol and best-checkpoint state. Resume uses the supplied YAML and restores training state from the checkpoint. Use compatible model and optimizer settings and a `train.max_steps` above the saved step. The data iterator and random streams restart on resume. [Checkpoint loader](src/checkpoint.py)
 
+AdamW state is matched by model parameter name when resuming across single-device, DDP, and FSDP runs. Legacy numbered checkpoints use the original single parameter group's model order. Exact resume still requires the original topology.
+
 Use a fresh output directory for a new run, a warm start, or a resume from another directory. The trainer checks for existing checkpoints, reports, logs, and rollback archives. Resuming from an earlier checkpoint in its own output directory truncates metric records after the restored step. Later checkpoints and their reports move into `archived_checkpoints/` so the top-level `ckpt_*.pt` glob selects the active branch. To resume from an archived PushT checkpoint, pass its explicit path and choose a fresh output directory. The launcher verifies the original run's cache fingerprint.
+
+When a new run inherits a comparable validation best, it copies the checkpoint and any available report into `inherited_best/<sha256>/` and records the digest in `best_benchmark.json`. Allow space for one extra checkpoint. Rolling back the source directory can then reuse the original filename without changing the new run's best weights.
 
 ```bash
 python train.py --config configs/mps_local.yaml \

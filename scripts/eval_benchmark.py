@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -103,6 +104,13 @@ def _read_report_protocol(path: Path, flag: str, split: str) -> dict:
     return protocol
 
 
+def _test_seed(seed: int) -> int:
+    if type(seed) is not int or seed < 0:
+        raise ValueError("The validation seed must be a nonnegative integer.")
+    # The CPU generator uses the low 32 bits. Reserve a different range for test noise.
+    return (seed + (1 << 31)) % (1 << 64)
+
+
 def _test_settings_from_validation(protocol: dict) -> dict:
     fields = (*_FORECAST_FIELDS, "guidance_mode", "guidance_scale")
     if missing := set(fields) - protocol.keys():
@@ -110,15 +118,11 @@ def _test_settings_from_validation(protocol: dict) -> dict:
     case_ids = protocol.get("case_ids")
     if not isinstance(case_ids, list) or len(case_ids) < 2:
         raise ValueError("Validation protocol must contain at least two cases.")
-    seed = protocol["seed"]
-    if type(seed) is not int or seed < 0:
-        raise ValueError("Validation protocol must contain a nonnegative integer seed.")
     return {
         **{name: protocol[name] for name in fields},
         **{name: protocol.get(name, False) for name in ("counterfactual", "two_block_rollout", "three_block_rollout")},
         "num_samples": len(case_ids),
-        # Change the low seed bits used by the CPU generator for the held-out split.
-        "seed": (seed + (1 << 31)) % (1 << 64),
+        "seed": _test_seed(protocol["seed"]),
     }
 
 
@@ -285,6 +289,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             reference = _read_report_protocol(args.test_settings_from, "--test-settings-from", "val")
             benchmark_cfg.update(_test_settings_from_validation(reference))
             guidance_mode, guidance_scale = benchmark_cfg["guidance_mode"], benchmark_cfg["guidance_scale"]
+        elif args.split == "test" and args.protocol_from is None:
+            benchmark_cfg["seed"] = _test_seed(benchmark_cfg.get("seed", 2026))
         if args.rollout_horizon is not None:
             benchmark_cfg["rollout_horizon"] = args.rollout_horizon
         benchmark_cfg.update({name: override for name, override in growing_overrides.items() if override is not None})
@@ -340,7 +346,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         strategy = train_cfg.get("dist_strategy", "ddp")
         if use_xla:
             strategy = "xla"
-        elif strategy == "xla":
+        elif strategy == "xla" or (strategy == "none" and int(os.environ.get("WORLD_SIZE", "1")) > 1):
+            # Replicate single-device weights when the evaluator is launched with torchrun.
             strategy = "ddp"
         rt = setup_runtime(
             prefer_fp16=not use_xla and bool(train_cfg.get("prefer_fp16", False)),

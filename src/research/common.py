@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from src.distillation import distilled_guidance_scale
+from src.distillation import supports_cfg_teacher
 from src.model import CausalVideoDiT, DiTConfig
 
 
@@ -13,7 +13,7 @@ def load_model(
     state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=True)
     cfg = state["config"]
     model_cfg = DiTConfig.from_mapping(cfg["model"])
-    if require_cfg and (distilled_guidance_scale(cfg) is not None or not 0 < model_cfg.action_dropout < 1):
+    if require_cfg and not supports_cfg_teacher(state, model_cfg):
         raise ValueError("This experiment requires separate conditional and null-action branches. Use a baseline with action dropout.")
     model = CausalVideoDiT(model_cfg)
     model.load_state_dict(state[weights])

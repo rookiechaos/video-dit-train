@@ -218,6 +218,19 @@ def _top_blocks(scores, count):
     return (scores.shape[1] - 1 - order[:, :count]).sort(dim=1).values
 
 
+def _causal_anchors(scores: torch.Tensor, history_scores: torch.Tensor, count: int) -> torch.Tensor:
+    """Refresh above-average motion in time order and spend exactly the per-block budget."""
+    frames = scores.shape[1]
+    positions = torch.arange(frames, device=scores.device)
+    # Compare each score only with retained history and the earlier scores in this block.
+    prior = torch.cat((history_scores.sum(dim=1, keepdim=True), scores[:, :-1]), dim=1)
+    threshold = prior.cumsum(dim=1) / (history_scores.shape[1] + positions)
+    candidates = torch.where(scores > threshold, positions, frames).sort(dim=1).values
+    # Anchor j must fire by frames - count + j, even if no candidate has arrived.
+    # Later candidates can never displace an earlier decision.
+    return torch.minimum(candidates[:, :count], positions[-count:])
+
+
 def _prefix_branch(model, clip, actions, start, history, drop, *, capture):
     end = start + clip.shape[2]
     time = clip.new_zeros((clip.shape[0], clip.shape[2]))
@@ -422,7 +435,7 @@ def forecast_stream(
                             [c - u for c, u in zip(cond_mediators, null_mediators, strict=True)],
                             future_projector, motion_heads, batch,
                         )
-                        anchors = _top_blocks(scores, n_anchors)
+                        anchors = _causal_anchors(scores, cache.scores, n_anchors)
             else:
                 uncond = _cached_velocity(model, block, times, block_actions, cache, drop=True)
                 cond = _cached_velocity(model, block, times, block_actions, cache, drop=False)
@@ -442,5 +455,6 @@ def forecast_stream(
         "prefill_branch_evaluations": prefills, "denoise_branch_evaluations": 2 * steps * len(forecasts),
         "prefill_temporal_query_key_slots": prefix_slots, "denoise_temporal_query_key_slots": future_slots,
         "anchor_fraction": anchor_fraction, "appearance_refresh": appearance_refresh,
+        "anchor_policy": "prefix_mean" if anchor_fraction < 1 else "all",
         "reused_temporal_queries": reused,
     }

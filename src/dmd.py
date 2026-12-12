@@ -8,7 +8,7 @@ from pickle import UnpicklingError
 import torch
 import torch.nn.functional as F
 
-from src.distillation import distilled_guidance_scale, distilled_sampling_steps, load_velocity_distillation
+from src.distillation import distilled_guidance_scale, distilled_sampling_steps, load_velocity_distillation, supports_cfg_teacher
 from src.guidance import cfg_velocity, validate_guidance_scale
 from src.model import CausalVideoDiT
 from src.runtime import RuntimeContext
@@ -167,14 +167,13 @@ def build_dmd(
         or (isinstance(saved_distillation, Mapping) and saved_distillation.get("mode") == "dmd")
     ):
         raise ValueError("DMD requires a standard flow-matching teacher without baked guidance or Euler distillation.")
-    del state
-
     real = load_velocity_distillation({
         "mode": "velocity", "teacher_checkpoint": checkpoint, "teacher_weights": weights_key,
     }, student.cfg, rt)
     assert real is not None
-    if scale != 1.0 and not 0.0 < real.teacher.cfg.action_dropout < 1.0:
+    if scale != 1.0 and not supports_cfg_teacher(state, real.teacher.cfg):
         raise ValueError("DMD teacher CFG requires model.action_dropout strictly between 0 and 1 in the teacher checkpoint.")
+    del state
     with checkpoint.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     after = checkpoint.stat()

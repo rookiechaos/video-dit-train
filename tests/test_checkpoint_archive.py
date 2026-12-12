@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from src.checkpoint import archive_resume_tail
+from src.checkpoint import archive_resume_tail, validate_fresh_training_output
 
 
 class CheckpointArchiveTest(unittest.TestCase):
@@ -66,6 +66,29 @@ class CheckpointArchiveTest(unittest.TestCase):
         self.assertEqual(other_checkpoint.read_bytes(), b"different run")
         self.assertEqual(self.best_path.read_text(), '{"step": 3}')
         self.assertFalse((self.run / "archived_checkpoints").exists())
+
+    def test_only_profiles_from_the_retained_steps_remain_active(self):
+        profile = self.run / "xla_profile.json"
+        profile.write_text('{"step_first":1,"step_last":2}', encoding="utf-8")
+        self.assertIsNone(self.rollback()[0])
+        self.assertTrue(profile.exists())
+        for record in ('{"step_first":2,"step_last":5}', '{}', 'partial'):
+            with self.subTest(record=record):
+                profile.write_text(record, encoding="utf-8")
+                archive, _ = self.rollback()
+                self.assertEqual((archive / profile.name).read_text(encoding="utf-8"), record)
+                self.assertFalse(profile.exists())
+
+    def test_fresh_runs_do_not_reuse_profiles_or_inherited_snapshots(self):
+        for artifact in ("xla_profile.json", "inherited_best"):
+            with self.subTest(artifact=artifact), TemporaryDirectory() as directory:
+                path = Path(directory) / artifact
+                if path.suffix:
+                    path.touch()
+                else:
+                    path.mkdir()
+                with self.assertRaisesRegex(ValueError, "fresh train.output_dir"):
+                    validate_fresh_training_output(path.parent)
 
     def test_retry_rejoins_an_archived_checkpoint_and_its_sidecar(self):
         future = self.make_checkpoint(3)

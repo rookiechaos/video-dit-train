@@ -28,6 +28,10 @@ class VelocityDistillation:
     on_policy_euler_prob: float = 0.0
 
     @property
+    def effective_action_dropout(self) -> float:
+        return self.action_dropout if self.mode == "velocity" else 0.0
+
+    @property
     def student_sampling_steps(self) -> int | None:
         if self.teacher_sampling_steps is None:
             return None
@@ -106,6 +110,18 @@ def distilled_sampling_steps(full_cfg: Mapping) -> int | None:
     if steps is not None and (type(steps) is not int or steps < 1):
         raise ValueError("post_training.sampling_steps must be a positive integer.")
     return steps
+
+
+def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig) -> bool:
+    """Check the actual training objective before using separate CFG branches."""
+    cfg = checkpoint["config"]
+    if distilled_sampling_steps(cfg) is not None or distilled_guidance_scale(cfg) is not None:
+        return False
+    recipe = cfg.get("distillation")
+    if isinstance(recipe, Mapping) and recipe.get("mode") == "dmd":
+        return False
+    dropout = checkpoint.get("effective_action_dropout", model_cfg.action_dropout)
+    return type(dropout) in (int, float) and 0.0 < dropout < 1.0
 
 
 @torch.no_grad()
@@ -244,10 +260,11 @@ def load_velocity_distillation(
         raise ValueError(f"Invalid model configuration in teacher checkpoint {checkpoint}.") from exc
 
     if mode == "cfg":
-        if distilled_guidance_scale(saved_config) is not None:
-            raise ValueError(f"CFG distillation requires a standard teacher. {checkpoint} already uses distilled guidance.")
-        if not 0.0 < teacher_cfg.action_dropout < 1.0:
-            raise ValueError(f"CFG teacher checkpoint {checkpoint} requires model.action_dropout strictly between 0 and 1.")
+        if not supports_cfg_teacher(state, teacher_cfg):
+            raise ValueError(
+                f"CFG distillation requires a standard teacher with effective action_dropout strictly between "
+                f"0 and 1, without distilled guidance or Euler steps: {checkpoint}."
+            )
     elif mode == "euler":
         guidance_scale = distilled_guidance_scale(saved_config)
         if "guidance_scale" in config and _euler_guidance_scale(config) != guidance_scale:

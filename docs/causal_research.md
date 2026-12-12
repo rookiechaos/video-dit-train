@@ -24,7 +24,11 @@ python scripts/causal_cache.py forecast \
   --output runs/causal_cache.pt
 ```
 
-The input contains `context [B,C,H_t,H,W]`, `actions [B,H_t+F,A]`, and `noise [B,C,F,H,W]`. An optional `target` tensor matches the shape of `noise`. Forecasting compares full history, recent-window retention, and score-based retention using matched inputs. Kept K/V entries preserve their original frame positions and retain the scores computed when ingested. Enabling anchor sparsity or a refresh interval above one adds a fourth variant. Its first step is dense. Later steps recompute motion heads on top-ranked future frame blocks from the preceding CFG K/V differences and refresh appearance head outputs at the configured interval. Reports include retained frame IDs, warm median wall time, denoising and prefill calls, exact temporal attention slots, reused temporal queries, and MSE against the full-history forecast. The current positional table bounds each experiment to the configured frame capacity.
+The input contains `context [B,C,H_t,H,W]`, `actions [B,H_t+F,A]`, and `noise [B,C,F,H,W]`. An optional `target` tensor matches the shape of `noise`. Forecasting compares full history, recent-window retention, and score-based retention using matched inputs. Kept K/V entries preserve their original frame positions and retain the scores computed when ingested.
+
+Enabling anchor sparsity or a refresh interval above one adds a fourth variant. The first Euler step in each block is dense. Subsequent steps refresh appearance heads at the configured interval and recompute motion heads on exactly `ceil(block_frames * anchor_fraction)` frames per sample, using the actual length of the final block. The `prefix_mean` policy scans scores from the preceding step's CFG K/V differences in time order. It selects a frame when its score exceeds the mean of retained history and earlier frames in the block, until the budget is spent. If the remaining budget equals the number of remaining frames, it selects them all. With the block length fixed, later actions and noise cannot change earlier refresh decisions.
+
+Reports include the anchor policy, retained frame IDs, warm median wall time, denoising and prefill calls, exact temporal attention slots, reused temporal queries, and MSE against the full-history forecast. The current positional table bounds each experiment to the configured frame capacity.
 
 ## 2. Do-Flow
 
