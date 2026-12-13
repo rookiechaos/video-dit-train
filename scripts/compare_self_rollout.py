@@ -22,9 +22,10 @@ from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import build_benchmark_dataset
 from src.distillation import (
     distilled_guidance_scale, distilled_sampling_steps, validate_checkpoint_guidance, validate_distillation_resume,
+    validate_weight_tensors,
 )
 from src.model import DiTConfig
-from src.pusht_provenance import benchmark_split_metadata
+from src.pusht_provenance import benchmark_split_metadata, score_windows
 
 
 BLOCK_FRAMES = 4
@@ -64,6 +65,7 @@ def _build_config(source_config: dict, args: argparse.Namespace, *, source: tupl
     if type(num_samples) is not int or num_samples < 2:
         raise ValueError("At least two benchmark samples are required.")
     rollout_options = {
+        "context_frames": BLOCK_FRAMES,
         "prediction_frames": BLOCK_FRAMES,
         "rollout_horizon": args.rollout_horizon,
         "two_block_rollout": True,
@@ -77,7 +79,7 @@ def _build_config(source_config: dict, args: argparse.Namespace, *, source: tupl
             # Avoid training three arms before discovering an unusable held-out split.
             benchmark_split_metadata(
                 *source, template["data"].get("data_dir", ""), dataset,
-                allow_unverified=args.allow_unverified_splits, score_frames=2 * BLOCK_FRAMES,
+                allow_unverified=args.allow_unverified_splits, score_frames=score_windows(rollout_options),
             )
         available.append(len(dataset))
     num_samples = min(num_samples, *available)
@@ -111,7 +113,6 @@ def _build_config(source_config: dict, args: argparse.Namespace, *, source: tupl
         "enabled": True,
         "every": args.steps,
         "num_samples": num_samples,
-        "context_frames": BLOCK_FRAMES,
         **rollout_options,
         # All arms compare the final student on the new two-block protocol.
         "selection_weights": "model",
@@ -174,6 +175,11 @@ def _compare_snapshot(args: argparse.Namespace, source: Path, snapshot: Path, di
     model_cfg = DiTConfig.from_mapping(config["model"])
     for weights in ("model", "ema"):
         validate_checkpoint_guidance(state, model_cfg, 1.0, "History comparison", weights_key=weights)
+    # Check both policies before the more expensive scan of the full weight sets.
+    for weights in ("model", "ema"):
+        validate_weight_tensors(
+            state[weights], context=f"History comparison {weights}", require_projection="action_branch_counts" in state,
+        )
     base = _build_config(config, args, source=(snapshot, state))
     del state
     output.mkdir(parents=True, exist_ok=False)

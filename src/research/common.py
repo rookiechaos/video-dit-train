@@ -3,7 +3,8 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from src.distillation import supports_cfg_teacher, validate_distillation_resume
+from src.distillation import validate_checkpoint_guidance, validate_distillation_resume, validate_weight_tensors
+from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches
 from src.model import CausalVideoDiT, DiTConfig
 
 
@@ -14,8 +15,15 @@ def load_model(
     validate_distillation_resume(state, None)
     cfg = state["config"]
     model_cfg = DiTConfig.from_mapping(cfg["model"])
-    if require_cfg and not supports_cfg_teacher(state, model_cfg, weights):
-        raise ValueError("This experiment requires separate conditional and null-action branches. Use a baseline with action dropout.")
+    scale = DEFAULT_CFG_GUIDANCE_SCALE if require_cfg else 1.0
+    # Only the deterministic demo accepts an untrained model. It cannot teach a student.
+    if state.get("research_fixture") == "causal-v1" and state.get("step") == 0:
+        validate_guidance_branches(model_cfg.action_dropout, scale, "Causal fixture")
+    else:
+        validate_checkpoint_guidance(
+            state, model_cfg, scale, "Research inference", weights_key=weights, require_standard=require_cfg,
+        )
+    validate_weight_tensors(state.get(weights), context=f"Research {weights}")
     model = CausalVideoDiT(model_cfg)
     model.load_state_dict(state[weights])
     return model.eval().to(device)

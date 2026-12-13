@@ -55,6 +55,16 @@ def _cross_backend_resume(rank, root):
         "gloo", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30),
     )
     try:
+        # Only the writer sees the full zero-initialized projection. Both peers must reject it.
+        cold = _bundle(rank, "fsdp")
+        try:
+            save_checkpoint(root / "cold.pt", *cold, 1, {}, benchmark={"best": {"step": 1}})
+        except ValueError as exc:
+            if "FSDP benchmark weights validation failed on ranks [0]" not in str(exc):
+                raise
+        else:
+            raise AssertionError(f"Rank {rank} accepted a cold FSDP best checkpoint.")
+        del cold
         torch.manual_seed(19)
         reference = _bundle()
         _step(*reference)
@@ -84,7 +94,7 @@ def _cross_backend_resume(rank, root):
                 torch.testing.assert_close(plain.state_dict(), reference[0].state_dict())
                 torch.testing.assert_close(restored[2].state_dict(), reference[2].state_dict())
             if strategy != "none":
-                save_checkpoint(path, *restored, step, {})
+                save_checkpoint(path, *restored, step, {}, benchmark={"best": {"step": step}})
                 dist.barrier()
     finally:
         dist.destroy_process_group()

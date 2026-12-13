@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 from functools import partial
 from io import StringIO
@@ -25,6 +25,31 @@ REPLAYS = (("none", "none"), ("none", "ring"), ("none", "ulysses"), ("fsdp", "ri
 
 def _replay(rank: int, root: Path) -> None:
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
+    run = root / "none"
+    for scenario in ("missing_checkpoint", "missing_cache", "different_backend"):
+        initialize = partial(
+            dist.init_process_group, init_method=(run / f"store-{scenario}").as_uri(),
+            rank=rank, world_size=2, timeout=timedelta(seconds=30),
+        )
+        path = run / "ckpt_000003.pt"
+        options = []
+        if rank == 1:
+            if scenario == "missing_checkpoint":
+                path = run / "missing.pt"
+            elif scenario == "missing_cache":
+                options = ["--data-dir", str(run / "unavailable")]
+            else:
+                options = ["--sequence-parallel", "ulysses", "--sequence-parallel-size", "2"]
+        errors = StringIO()
+        with patch.object(dist, "init_process_group", initialize), redirect_stderr(errors):
+            try:
+                evaluate(["--checkpoint", str(path), "--output", str(run / "unexpected.json"), *options])
+            except SystemExit as exc:
+                reason = "mismatch" if scenario == "different_backend" else "validation failed on ranks [1]"
+                if exc.code != 2 or f"Distributed evaluation inputs {reason}" not in errors.getvalue():
+                    raise AssertionError(errors.getvalue()) from exc
+            else:
+                raise AssertionError(f"Rank {rank} accepted {scenario}")
     for strategy, backend in REPLAYS:
         run = root / strategy
         # Use a separate file rendezvous per CLI invocation to avoid racing for free TCP ports.
@@ -71,6 +96,7 @@ class DistributedReplayTest(unittest.TestCase):
                     train(["--config", str(recipe)])
             with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}):
                 mp.spawn(_replay, args=(root,), nprocs=2)
+            self.assertFalse((root / "none" / "unexpected.json").exists())
             for strategy, backend in REPLAYS:
                 report = json.loads((root / strategy / f"{backend}.json").read_text(encoding="utf-8"))
                 self.assertEqual(report["runtime"]["world_size"], 2)

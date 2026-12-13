@@ -18,7 +18,7 @@ from src.benchmark_results import (
     benchmark_record, benchmark_runtime, result_sha256, verify_training_report, weights_sha256, write_json,
 )
 from src.data import build_benchmark_dataset
-from src.distillation import validate_checkpoint_guidance, validate_distillation_resume
+from src.distillation import validate_checkpoint_guidance, validate_distillation_resume, validate_weight_tensors
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
 from src.model import DiTConfig
@@ -109,6 +109,7 @@ class TrainingBenchmark:
             validate_checkpoint_guidance(
                 candidate, model_cfg, self.branch_scale, "Inherited best", weights_key=self.selection["weights"],
             )
+            validate_weight_tensors(candidate[self.selection["weights"]], context="Inherited best")
         except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError) as exc:
             if best.get("sha256"):
                 raise ValueError(f"Inherited best checkpoint has changed: {path}.") from exc
@@ -118,17 +119,20 @@ class TrainingBenchmark:
     def evaluate(self, model: torch.nn.Module, ema: EMAModel, rt: RuntimeContext, *, evidence: dict) -> BenchmarkResult:
         weights = self.selection["weights"]
         scale = self.branch_scale
+        selected = ema.ema_model if weights == "ema" else model
         self.diagnostic_reason = None
         try:
             if weights == "ema" and (dropout := ema.inherited_dropout()) is not None:
                 validate_guidance_branches(dropout, scale, "Inherited EMA benchmark")
             require_observed_branches(evidence, weights, conditional=scale != 0, null=scale != 1)
+            if rt.dist_strategy != "fsdp":
+                unwrapped = selected.module if hasattr(selected, "module") else selected
+                validate_weight_tensors(unwrapped.state_dict(), context=f"Benchmark {weights}")
         except ValueError as exc:
             # Early scores can still be replayed, but cannot win checkpoint selection.
             self.diagnostic_reason = str(exc)
             if rt.is_main:
                 print(f"[Benchmark] Diagnostic only. {exc}")
-        selected = ema.ema_model if weights == "ema" else model
         return self.benchmark.evaluate_cases(selected, rt)
 
     def checkpoint_state(self, path: Path, step: int, result: BenchmarkResult | None) -> dict:

@@ -117,6 +117,18 @@ class CheckpointSnapshotTest(TestCase):
         launch.assert_not_called()
         self.assertFalse(self.output.exists())
 
+    def test_coverage_alone_cannot_qualify_a_zero_projection_for_comparison(self):
+        self.config["post_training"] = {"sampling_steps": 4}
+        self.save()
+        state = torch.load(self.source, weights_only=True)
+        state["action_branch_counts"] = {key: {"conditional": 4, "null": 0} for key in ("model", "ema")}
+        torch.save(state, self.source)
+        with patch("scripts.compare_self_rollout._run") as launch, self.assertRaisesRegex(ValueError, "zero output"):
+            _compare(Namespace(output_dir=self.output, checkpoint=self.source, config=None, num_samples=2,
+                               steps=1, rollout_horizon=4, allow_unverified_splits=False))
+        launch.assert_not_called()
+        self.assertFalse(self.output.exists())
+
     def test_comparison_reuses_original_bytes_after_same_step_in_place_rewrite(self):
         self.config["post_training"] = {"sampling_steps": 4}
         digest = self.save()

@@ -1,8 +1,10 @@
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import os
 from pathlib import Path
+from pickle import UnpicklingError
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -19,13 +21,14 @@ from src.benchmark import (
 )
 from src.benchmark_results import benchmark_record, check_replay, verify_training_report, weights_sha256, write_json
 from src.data import build_benchmark_dataset
-from src.distributed_inputs import rank_inputs
+from src.distributed_inputs import rank_inputs, torchrun_workers
 from src.distillation import (
     distilled_guidance_scale, distilled_sampling_steps, validate_checkpoint_guidance, validate_distillation_resume,
+    validate_weight_tensors,
 )
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
-from src.pusht_provenance import benchmark_split_metadata
+from src.pusht_provenance import benchmark_split_metadata, score_windows
 from src.quantization import QUANTIZATION_MODES
 from src.runtime import ULYSSES_QKV_PACK_BACKENDS, cleanup_runtime, launch_tpu, setup_runtime, wrap_model
 
@@ -200,8 +203,6 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         protected.add(args.test_settings_from)
     if args.output is not None and args.output.resolve() in {path.resolve() for path in protected}:
         parser.error("--output must differ from the checkpoint and input reports.")
-    if args.check and not report_path.is_file():
-        parser.error(f"No training benchmark report found at {report_path}.")
     if args.processes is not None and args.device != "xla":
         parser.error("--processes requires --device xla.")
     if args.device == "xla" and not tpu_worker:
@@ -212,6 +213,27 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         return
 
     try:
+        with ExitStack() as resources:
+            _evaluate(args, checkpoint_path, report_path, growing_overrides, resources)
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError, EOFError, UnpicklingError) as exc:
+        parser.error(str(exc))
+
+
+def _evaluate(
+    args: argparse.Namespace, checkpoint_path: Path, report_path: Path,
+    growing_overrides: dict[str, bool | None], resources: ExitStack,
+) -> None:
+    # Agree on local inputs before using any checkpoint's sequence-group layout.
+    workers = None
+    if args.device == "xla":
+        workers = setup_runtime(accelerator="tpu", dist_strategy="xla")
+    elif torchrun_workers():
+        workers = setup_runtime()
+    if workers is not None:
+        resources.callback(cleanup_runtime, workers)
+    with rank_inputs(workers, "evaluation inputs") as inputs:
+        if args.check and not report_path.is_file():
+            raise ValueError(f"No training benchmark report found at {report_path}.")
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
         validate_distillation_resume(state, None)
         cfg = dict(state["config"])
@@ -241,6 +263,9 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         if not isinstance(weights, dict) or not weights:
             raise ValueError(f"Checkpoint {checkpoint_path} has no {weight_source!r} weights.")
         if not args.check:
+            validate_weight_tensors(
+                weights, context=f"Benchmark {weight_source}", require_projection="action_branch_counts" in state,
+            )
             weight_digest = weights_sha256(weights)
         if saved_protocol is not None:
             benchmark_cfg.update({field: saved_protocol[field] for field in _FORECAST_FIELDS if field in saved_protocol})
@@ -299,7 +324,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         )
         split_metadata = benchmark_split_metadata(
             checkpoint_path, state, cfg["data"].get("data_dir", ""), dataset,
-            score_frames=options.get("context_frames", 4) + options.get("prediction_frames", 8),
+            score_frames=score_windows(options),
             allow_unverified=args.allow_unverified_splits or (args.check and not saved.get("training_split_verified")),
         )
         if reference_manifest is not None and reference_manifest != split_metadata.get("cache_manifest_sha256"):
@@ -335,7 +360,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         ):
             # Full weights can use DDP if the training strategy cannot run on this worker group.
             strategy = "ddp"
-        rt = setup_runtime(
+        runtime_options = dict(
             prefer_fp16=not use_xla and bool(train_cfg.get("prefer_fp16", False)),
             dist_strategy=strategy,
             sequence_parallel=sequence_backend,
@@ -343,46 +368,49 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             ulysses_qkv_pack=qkv_pack,
             accelerator="tpu" if use_xla else "auto",
         )
-        try:
-            with rank_inputs(rt, "evaluation inputs") as inputs:
-                inputs.update(protocol=benchmark.protocol, weights=weight_source, digest=weight_digest,
-                              split=split_metadata, model=model_options)
-            raw_model = CausalVideoDiT(model_cfg)
-            raw_model.load_state_dict(weights)
-            raw_model.set_sequence_parallel(rt)
-            model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
-            if args.timing:
-                benchmark.evaluate_cases(model, rt, kv_cache=args.kv_cache)
-            result = benchmark.evaluate_cases(model, rt, measure_time=args.timing, kv_cache=args.kv_cache)
-        finally:
-            cleanup_runtime(rt)
-
-        if not rt.is_main:
-            return
-        report = benchmark_record(
-            checkpoint_path, state["step"], benchmark, result, rt, weights=weight_source, split=args.split,
-            weight_digest=weight_digest, quantization=model_cfg.quantization, selection=selection,
+        inputs.update(
+            protocol=benchmark.protocol, step=state["step"], weights=weight_source, digest=weight_digest,
+            split=split_metadata, model=model_options, runtime=runtime_options,
+            cache_provenance=state.get("cache_provenance"), sampler_evidence=state.get("sampler_evidence"),
+            action_branch_counts=state.get("action_branch_counts"), distillation=state.get("distillation_identity"),
+            timing=args.timing, kv_cache=args.kv_cache,
         )
-        report.update(split_metadata)
-        if args.check and "diagnostic_reason" in benchmark_state:
-            report["diagnostic_reason"] = benchmark_state["diagnostic_reason"]
-        _require_finite_scores(report["metrics"], "metrics")
-        _require_finite_scores(report["cases"], "cases")
-        if args.kv_cache:
-            report["runtime"]["kv_cache"] = True
-        if result.timing is not None:
-            report["timing"] = result.timing
-        if args.check:
-            for field in ("metrics", "cases"):
-                check_replay(saved[field], report[field], rtol=args.rtol, atol=args.atol, field=field)
-            print(f"Replay verified against {report_path}.", file=sys.stderr)
+    del inputs
+    rt = setup_runtime(**runtime_options, workers=workers)
+    if workers is None:
+        resources.callback(cleanup_runtime, rt)
+    raw_model = CausalVideoDiT(model_cfg)
+    raw_model.load_state_dict(weights)
+    raw_model.set_sequence_parallel(rt)
+    model = wrap_model(raw_model, rt, block_cls=CausalVideoDiTBlock)
+    if args.timing:
+        benchmark.evaluate_cases(model, rt, kv_cache=args.kv_cache)
+    result = benchmark.evaluate_cases(model, rt, measure_time=args.timing, kv_cache=args.kv_cache)
 
-        if args.output is None:
-            print(json.dumps(report, indent=2, allow_nan=False))
-        else:
-            write_json(args.output, report)
-    except (OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
-        parser.error(str(exc))
+    if not rt.is_main:
+        return
+    report = benchmark_record(
+        checkpoint_path, state["step"], benchmark, result, rt, weights=weight_source, split=args.split,
+        weight_digest=weight_digest, quantization=model_cfg.quantization, selection=selection,
+    )
+    report.update(split_metadata)
+    if args.check and "diagnostic_reason" in benchmark_state:
+        report["diagnostic_reason"] = benchmark_state["diagnostic_reason"]
+    _require_finite_scores(report["metrics"], "metrics")
+    _require_finite_scores(report["cases"], "cases")
+    if args.kv_cache:
+        report["runtime"]["kv_cache"] = True
+    if result.timing is not None:
+        report["timing"] = result.timing
+    if args.check:
+        for field in ("metrics", "cases"):
+            check_replay(saved[field], report[field], rtol=args.rtol, atol=args.atol, field=field)
+        print(f"Replay verified against {report_path}.", file=sys.stderr)
+
+    if args.output is None:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        write_json(args.output, report)
 
 
 if __name__ == "__main__":

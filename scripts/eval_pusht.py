@@ -30,7 +30,7 @@ from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
 from src.pusht_provenance import (
-    SplitContents, load_cache_item, manifest_episodes, validate_clip_windows, validate_held_out, verify_training_split,
+    SplitContents, load_cache_item, manifest_episodes, score_windows, validate_clip_windows, validate_held_out, verify_training_split,
 )
 from src.runtime import cleanup_runtime, setup_runtime
 from src.sampling import forecast_latents, rollout_latents
@@ -223,7 +223,7 @@ def _run(args: argparse.Namespace) -> None:
         state = load_cache_item(checkpoint)
         if score_frames is None:
             reference = (state.get("benchmark") or {}).get("protocol") or state["config"].get("benchmark") or {}
-            score_frames = reference.get("context_frames", 4) + reference.get("prediction_frames", 8)
+            score_frames = score_windows(reference)
         verified[checkpoint] = verify_training_split(
             checkpoint, state, manifest_sha256, held_out, allow_unverified=args.allow_unverified_splits, contents=contents,
             score_frames=score_frames,

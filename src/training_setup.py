@@ -1,13 +1,36 @@
 """Construct the student and EMA from the same weights before distributed wrapping."""
 
+import hashlib
 import math
+from pathlib import Path
 
 import torch
 
-from src.distillation import VelocityDistillation
+from src.checkpoint import read_checkpoint
+from src.data import cache_file_version
+from src.distillation import VelocityDistillation, validate_weight_tensors
 from src.ema import EMAModel, ema_history
 from src.model import CausalVideoDiT, CausalVideoDiTBlock, DiTConfig
 from src.runtime import RuntimeContext, model_initialization_rng, wrap_model
+
+
+def training_parent(path: str, rt: RuntimeContext, evidence: dict) -> dict:
+    """Compare the entire parent, including optimizer state and inherited sampling policy."""
+    if rt.world_size == 1:
+        state = read_checkpoint(path)
+    else:
+        source = Path(path)
+        version = cache_file_version(source.stat())
+        state = read_checkpoint(source)
+        with source.open("rb") as stream:
+            evidence["parent_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if cache_file_version(source.stat()) != version:
+            raise ValueError(f"Parent checkpoint changed while loading {source}.")
+    for key in ("model", "ema"):
+        if key == "model" or state.get(key):
+            # A roll-back can legitimately restore a still-cold output head.
+            validate_weight_tensors(state.get(key), context=f"Parent {key}", require_projection=False)
+    return state
 
 
 def build_warmup_cosine_scheduler(
@@ -80,7 +103,7 @@ def initialize_models(
         ema.ema_model.load_warm_start(init_state.get("ema") or init_state["model"], from_dense=from_dense)
         if init_state.get("ema"):
             updates, origin = ema_history(init_state)
-            ema.initialization = "random" if updates == 0 and origin == "random" else "ema"
+            ema.initialization = origin if updates == 0 and origin in ("random", "teacher") else "ema"
         else:
             ema.initialization = "model"
     elif student_sampling_steps is not None and distillation.init_from_teacher and not resuming:

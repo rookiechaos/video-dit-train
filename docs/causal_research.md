@@ -6,7 +6,7 @@ The six experiments use the repository's action-conditioned CausalVideoDiT, anal
 python scripts/causal_fixtures.py --output-dir runs/causal_fixtures
 ```
 
-The fixture checkpoint has seeded random weights and nonzero output projections. It exercises the algorithms. For model-quality experiments, substitute a trained checkpoint and real evaluation inputs. The CFG experiments need a checkpoint with a trained null-action branch, such as a flow-matching baseline with action dropout.
+The fixture checkpoint has seeded random weights and nonzero output projections. Only the research loader accepts a step-zero checkpoint marked `research_fixture: causal-v1`. Regenerate older fixtures with the command above. For model-quality experiments, substitute a trained checkpoint and real evaluation inputs. The loader checks the selected model or EMA weights and their recorded branch coverage. CFG experiments need a standard checkpoint with a trained null-action branch, such as a flow-matching baseline with action dropout.
 
 ## 1. CausalCache
 

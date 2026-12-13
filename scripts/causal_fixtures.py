@@ -23,7 +23,10 @@ def _inference_fixtures(output: Path, seed: int) -> None:
             if "adaLN.1" in name or name.startswith("unpatch."):
                 parameter.normal_(0, 0.1)
     weights = model.state_dict()
-    save_tensors(output / "checkpoint.pt", {"model": weights, "ema": weights, "config": {"model": asdict(cfg)}, "step": 0})
+    save_tensors(output / "checkpoint.pt", {
+        "model": weights, "ema": weights, "config": {"model": asdict(cfg)}, "step": 0,
+        "research_fixture": "causal-v1",
+    })
 
     generator = torch.Generator().manual_seed(seed + 1)
     batch, context_frames = 6, 4

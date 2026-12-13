@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import torch
 
+from src.distillation import validate_weight_tensors
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
 from src.model import CausalVideoDiT, TemporalKVCache, sample_action_drop_mask
@@ -93,7 +94,7 @@ class GeneratedHistory:
     ) -> bool:
         """Check the first active roll-in. Recheck inherited legacy weights after the first EMA update."""
         scale = 1.0 if self.guidance_scale is None else self.guidance_scale
-        if ema.initialization == "random" and not ema.updates:
+        if ema.initialization in ("random", "teacher") and not ema.updates:
             raise ValueError("EMA history requires an updated EMA. Delay generated history or load a trained EMA.")
         if (dropout := ema.inherited_dropout()) is not None:
             validate_guidance_branches(dropout, scale, "Inherited EMA history")
@@ -102,6 +103,7 @@ class GeneratedHistory:
         require_observed_branches(
             branches.snapshot(sampling_steps, baked_guidance), "ema", conditional=scale != 0, null=scale != 1,
         )
+        validate_weight_tensors(self.ema_model.state_dict(), context="EMA history")
         return True
 
     @torch.no_grad()

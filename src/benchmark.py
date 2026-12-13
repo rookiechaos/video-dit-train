@@ -9,6 +9,7 @@ from torch.utils.data import Dataset
 
 from src.counterfactual import COUNTERFACTUAL_METRICS, counterfactual_action_metrics
 from src.data import CachedEpisodeDataset, CachedVideoActionDataset, benchmark_data_identity, cache_file_version
+from src.distributed_inputs import rank_inputs
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
 from src.model import DiTConfig
 from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_device
@@ -167,9 +168,12 @@ class QualityBenchmark:
     def evaluate(self, model: torch.nn.Module, rt: RuntimeContext) -> dict[str, float | int]:
         return self.evaluate_cases(model, rt).metrics
 
-    def _check_cases(self) -> None:
-        if self.case_versions and self.case_versions != _case_versions(self.dataset, self.clip_indices):
-            raise ValueError("Benchmark cache changed after protocol creation. Restore the original data and restart.")
+    def _check_cases(self, rt: RuntimeContext) -> None:
+        if self.case_versions:
+            # File versions differ between local copies. Share validation failures only.
+            with rank_inputs(rt, "benchmark cache"):
+                if self.case_versions != _case_versions(self.dataset, self.clip_indices):
+                    raise ValueError("Benchmark cache changed after protocol creation. Restore the original data and restart.")
 
     @torch.no_grad()
     def evaluate_cases(
@@ -195,14 +199,14 @@ class QualityBenchmark:
 
         if timer is not None:
             forecast = partial(timer.measure, forecast)
-        self._check_cases()
+        self._check_cases(rt)
         was_training = model.training
         model.eval()
         try:
             result = self._evaluate(forecast, rt, timer=timer)
         finally:
             model.train(was_training)
-        self._check_cases()
+        self._check_cases(rt)
         if timer is None:
             return result
         forwards_per_step = 1 if scale in (None, 0.0, 1.0) else 2

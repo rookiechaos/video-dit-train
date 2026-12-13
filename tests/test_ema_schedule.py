@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -21,6 +22,21 @@ class EMAScheduleTest(unittest.TestCase):
         for decay in (1.0, -1.0, float("nan"), float("inf")):
             with self.subTest(decay=decay), self.assertRaisesRegex(ValueError, "ema_decay"):
                 EMAModel(self.model, self.cpu, decay=decay, warmup_steps=0)
+
+    def test_long_half_life_keeps_nonzero_updates_when_decay_rounds_to_one(self):
+        xla = RuntimeContext(torch.device("cpu"), "xla", torch.float32, NoOpScaler(), False, "xla", 0, 0, 1)
+        for rt in (self.cpu, xla):
+            with self.subTest(runtime=rt.device_type), torch.no_grad():
+                self.model.weight.zero_()
+                ema = EMAModel(self.model, rt, half_life_clips=1e20)
+                self.model.weight.fill_(1)
+                finite = torch.tensor(True) if rt is xla else None
+                ema.update(self.model, 1, rt, finite=finite, global_batch_clips=2)
+                actual = ema.ema_model.weight.item()
+                self.assertTrue(math.isclose(actual, -math.expm1(-math.log(2) * 2e-20), rel_tol=1e-6))
+                self.assertEqual(int(ema.updates), 1)
+                with self.assertRaisesRegex(ValueError, "too small for FP32"):
+                    EMAModel(self.model, rt, half_life_clips=1e100)
 
     def test_validation_uses_the_unchanged_ema_branch_until_it_updates(self):
         class BranchProbe(torch.nn.Module):

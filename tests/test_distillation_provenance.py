@@ -12,7 +12,7 @@ import torch
 import yaml
 
 from scripts.eval_benchmark import main as evaluate
-from src.distillation import inherited_sampler, load_velocity_distillation
+from src.distillation import inherited_sampler, load_velocity_distillation, supports_cfg_teacher
 from src.dmd import build_dmd
 from src.model import CausalVideoDiT, DiTConfig
 from src.research.common import load_model
@@ -57,6 +57,84 @@ class DistillationProvenanceTest(TestCase):
         euler = {"mode": "euler", "teacher_checkpoint": "teacher.pt", "teacher_sampling_steps": 8}
         saved = {"post_training": metadata, "distillation": euler}
         self.assertEqual(inherited_sampler(saved), {"sampling_steps": 4, "guidance_scale": None})
+
+    def test_legacy_euler_cannot_claim_an_update_contradicted_by_its_training_state(self):
+        teacher = self.train("base", 1)
+        self.config["distillation"] = {"mode": "euler", "teacher_checkpoint": str(teacher)}
+        with patch("train.torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
+            skipped = self.train("skipped", 1)
+        self.config["train"]["lr"] = 0.0
+        frozen = self.train("frozen", 1)
+        self.config["train"].update(lr=0.001, ema_update_every=3)
+        pending = self.train("pending", 1)
+        self.config["distillation"] = {"mode": "dmd", "teacher_checkpoint": str(teacher)}
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        for path in (skipped, frozen, pending):
+            state = torch.load(path, weights_only=True)
+            for field in ("sampler_evidence", "action_branch_counts", "distillation_identity"):
+                del state[field]
+            torch.save(state, path)
+            next_stage = {"mode": "euler", "teacher_checkpoint": path, "teacher_sampling_steps": 4}
+            if path == pending:
+                with self.assertRaisesRegex(ValueError, "EMA has never been updated"):
+                    load_velocity_distillation(next_stage, cfg, self.runtime)
+                self.assertIsNotNone(load_velocity_distillation({**next_stage, "teacher_weights": "model"}, cfg, self.runtime))
+                del state["ema_updates"], state["ema_initialization"]
+                torch.save(state, path)
+                with self.assertRaisesRegex(ValueError, "EMA has never been updated"):
+                    load_velocity_distillation(next_stage, cfg, self.runtime)
+            else:
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "no successful updates"):
+                    self.train("dmd", 1, "--init-from", str(path))
+                with self.assertRaisesRegex(ValueError, "no successful updates"):
+                    load_velocity_distillation({**next_stage, "teacher_weights": "model"}, cfg, self.runtime)
+        self.assertFalse((self.root / "dmd").exists())
+
+    def test_corrupt_evidence_cannot_confer_sampler_or_branch_eligibility(self):
+        teacher = self.train("base", 1)
+        self.config["distillation"] = {"mode": "euler", "teacher_checkpoint": str(teacher)}
+        student = self.train("student", 1)
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        changed = self.root / "changed.pt"
+        for field, message in (
+            ("distillation_identity", "distillation identity"),
+            ("action_branch_counts", "EMA coverage"),
+            ("sampler_evidence", "exceed conditional"),
+            ("ema_updates", "EMA update history"),
+        ):
+            with self.subTest(field=field):
+                state = torch.load(student, weights_only=True)
+                if field == "distillation_identity":
+                    del state[field]
+                elif field == "action_branch_counts":
+                    state[field]["ema"]["null"] += 1
+                elif field == "sampler_evidence":
+                    state[field]["model_updates"] = 3
+                else:
+                    state[field] = state["step"] + 1
+                torch.save(state, changed)
+                with self.assertRaisesRegex(ValueError, message):
+                    load_velocity_distillation(
+                        {"mode": "euler", "teacher_checkpoint": changed, "teacher_sampling_steps": 4}, cfg, self.runtime,
+                    )
+
+    def test_cfg_eligibility_rejects_cold_missing_and_invalid_ema_weights(self):
+        teacher = self.train("teacher", 1)
+        state = torch.load(teacher, weights_only=True)
+        cfg = DiTConfig.from_mapping(self.config["model"])
+        self.assertTrue(supports_cfg_teacher(state, cfg))
+        ema = state["ema"]
+        head = ema["unpatch.weight"]
+        for invalid in (
+            {"ema": {}}, {"ema_updates": 0, "ema_initialization": "random"},
+            {"ema": {**ema, "unpatch.weight": torch.zeros_like(head)}},
+            {"ema": {**ema, "unpatch.weight": head.long()}},
+            {"ema": {**ema, "unpatch.weight": torch.full_like(head, float("nan"))}},
+            {"ema": {**ema, "unpatch.weight": torch.full_like(head, 1e200, dtype=torch.float64)}},
+        ):
+            candidate = {**state, **invalid}
+            self.assertFalse(supports_cfg_teacher(candidate, cfg))
+            self.assertTrue(supports_cfg_teacher(candidate, cfg, "model"))
 
     def test_never_updated_ema_cannot_teach_but_trained_inherited_weights_can(self):
         self.config["train"]["ema_update_every"] = 3

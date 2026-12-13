@@ -8,6 +8,8 @@ from uuid import uuid4
 
 import torch
 from src.benchmark_results import write_json
+from src.distributed_inputs import rank_inputs
+from src.distillation import validate_weight_tensors
 from src.ema import EMAModel
 from src.pusht_provenance import checkpoint_run_dir
 from src.runtime import RuntimeContext, sync_device
@@ -249,6 +251,11 @@ def save_checkpoint(
         for group, names in zip(optim_state["param_groups"], _parameter_names(raw_model, optimizer), strict=True):
             group["param_names"] = names
 
+    if rt.dist_strategy == "fsdp" and benchmark is not None:
+        # Only rank zero has the full projection. Reject a bad candidate on every rank.
+        with rank_inputs(rt, "FSDP benchmark weights"):
+            if rt.is_main and (benchmark.get("best") or {}).get("step") == step:
+                validate_weight_tensors(model_state, context="FSDP benchmark")
     if rt.is_main:
         path.parent.mkdir(parents=True, exist_ok=True)
         state = {

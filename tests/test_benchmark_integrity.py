@@ -58,6 +58,40 @@ class BenchmarkIntegrityTest(TestCase):
         self.assertEqual(state["benchmark"]["best"]["weights"], "model")
         self.replay()
 
+    def test_nonfinite_unused_branch_blocks_selected_weights_and_training_parents(self):
+        self.run_training()
+        self.config["train"].update(output_dir=str(self.root / "fork"), max_steps=2)
+        for damaged, valid in (("ema", "model"), ("model", "ema")):
+            with self.subTest(damaged=damaged):
+                state = torch.load(self.checkpoint, weights_only=True)
+                key = next(name for name in state[damaged] if name.endswith("null_action"))
+                state[damaged][key].fill_(float("nan"))
+                path = self.root / f"bad_{damaged}.pt"
+                torch.save(state, path)
+                evaluate(["--checkpoint", str(path), "--weights", valid])
+                with self.assertRaises(SystemExit):
+                    evaluate(["--checkpoint", str(path), "--weights", damaged])
+                for flag in ("--resume", "--init-from"):
+                    with self.assertRaisesRegex(ValueError, "Nonfinite"):
+                        self.run_training(flag, str(path))
+                self.assertFalse((self.root / "fork" / "ckpt_000002.pt").exists())
+
+    def test_nonfinite_unused_branch_cannot_win_a_live_benchmark(self):
+        original = TrainingBenchmark.evaluate
+
+        def corrupt_then_score(benchmark, model, *args, **kwargs):
+            with torch.no_grad():
+                next(p for name, p in model.named_parameters() if name.endswith("null_action")).fill_(float("nan"))
+            return original(benchmark, model, *args, **kwargs)
+
+        with patch.object(TrainingBenchmark, "evaluate", corrupt_then_score):
+            self.run_training()
+        report = json.loads(self.report.read_bytes())
+        self.assertTrue(torch.isfinite(torch.tensor(report["metrics"]["benchmark_latent_mse"])))
+        self.assertIn("Nonfinite", report["diagnostic_reason"])
+        self.assertIsNone(json.loads((self.run / "best_benchmark.json").read_bytes()))
+        self.replay()
+
     def test_resume_and_replay_apply_the_same_report_metadata_checks(self):
         self.run_training()
         original = self.report.read_bytes()

@@ -19,7 +19,7 @@ from src.distillation import (
     checkpoint_action_dropout, distilled_guidance_scale, distilled_sampling_steps, load_velocity_distillation,
     on_policy_euler_probability, post_training_sampler, validate_distillation_resume,
 )
-from src.distributed_inputs import rank_inputs, training_parent
+from src.distributed_inputs import rank_inputs, torchrun_workers
 from src.dmd import build_dmd
 from src.dmd_training import DMDTraining
 from src.guidance import validate_guidance_scale
@@ -27,7 +27,7 @@ from src.history_training import build_generated_history, build_student_rollout,
 from src.logger import MetricLogger, format_training_progress
 from src.model import DiTConfig
 from src.noise import EULER_STEP_SAMPLERS, build_sampler_aligned_noise
-from src.pusht_provenance import capture_checkpoint_sources, training_cache_provenance
+from src.pusht_provenance import capture_checkpoint_sources, score_windows, training_cache_provenance
 from src.runtime import (
     RuntimeContext,
     all_reduce_sum,
@@ -47,7 +47,7 @@ from src.training_objectives import counterfactual_pair_loss, parse_temporal_del
 from src.training_resume import (
     capture_exact_training, exact_schedule_steps, exact_training_identity, restore_exact_training,
 )
-from src.training_setup import build_warmup_cosine_scheduler, initialize_models
+from src.training_setup import build_warmup_cosine_scheduler, initialize_models, training_parent
 from src.xla_optimizer import XlaAdamW, XlaLRSchedule
 from src.xla_profile import XLAProfile
 
@@ -76,6 +76,38 @@ def main(argv=None, *, tpu_worker: bool = False):
     parser.add_argument("--profile-warmup-steps", type=int)
     parser.add_argument("--profile-steps", type=int)
     args = parser.parse_args(argv)
+    with contextlib.ExitStack() as resources:
+        workers = setup_runtime() if torchrun_workers() else None
+        if workers is not None:
+            resources.callback(cleanup_runtime, workers)
+        with rank_inputs(workers, "training recipe") as inputs:
+            cfg = _load_recipe(args, parser, tpu_worker=tpu_worker)
+            t_cfg = cfg["train"]
+            # Worker-local paths can differ. Compare the actual files during the following checks.
+            inputs["recipe"] = {
+                "model": cfg["model"], "cached": bool(cfg["data"].get("data_dir")), "benchmark": cfg.get("benchmark"),
+                "data": {k: v for k, v in cfg["data"].items() if k != "data_dir"},
+                "train": {k: v for k, v in t_cfg.items() if k != "output_dir"},
+                "distillation": {k: v for k, v in (cfg.get("distillation") or {}).items() if k != "teacher_checkpoint"},
+                "resume": bool(args.resume), "init_from": bool(args.init_from),
+                "allow_unverified_splits": args.allow_unverified_splits,
+            }
+        rt = setup_runtime(
+            prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
+            dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
+            seed=int(t_cfg.get("seed", 42)),
+            sequence_parallel=t_cfg.get("sequence_parallel", "none"),
+            sequence_parallel_size=t_cfg.get("sequence_parallel_size", 1),
+            ulysses_qkv_pack=t_cfg.get("ulysses_qkv_pack", "torch"),
+            accelerator="tpu" if t_cfg.get("device") == "xla" else "auto",
+            workers=workers,
+        )
+        if workers is None:
+            resources.callback(cleanup_runtime, rt)
+        _train(cfg, args, parser, rt, resources)
+
+
+def _load_recipe(args: argparse.Namespace, parser: argparse.ArgumentParser, *, tpu_worker: bool) -> dict:
     # Resolve aliases once so legacy manifests and loaded weights share the same parent.
     if args.init_from:
         args.init_from = str(Path(args.init_from).resolve())
@@ -85,6 +117,8 @@ def main(argv=None, *, tpu_worker: bool = False):
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
+    if cfg.get("distillation") is not None and not isinstance(cfg["distillation"], dict):
+        raise ValueError("distillation must be a YAML mapping.")
     if "post_training" in cfg and not (args.init_from or args.resume):
         parser.error("post_training is checkpoint metadata. Remove it or load weights with --init-from or --resume.")
     # A recipe copied from another run cannot establish the loaded weights' sampler.
@@ -124,18 +158,7 @@ def main(argv=None, *, tpu_worker: bool = False):
         t_cfg["output_dir"] = str(output_dir.with_name(f"{output_dir.name}_{args.microbatch}"))
     if args.output_dir is not None:
         t_cfg["output_dir"] = str(args.output_dir)
-    rt = setup_runtime(
-        prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
-        dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
-        seed=seed,
-        sequence_parallel=t_cfg.get("sequence_parallel", "none"),
-        sequence_parallel_size=t_cfg.get("sequence_parallel_size", 1),
-        ulysses_qkv_pack=t_cfg.get("ulysses_qkv_pack", "torch"),
-        accelerator="tpu" if device == "xla" else "auto",
-    )
-    with contextlib.ExitStack() as resources:
-        resources.callback(cleanup_runtime, rt)
-        _train(cfg, args, parser, rt, resources)
+    return cfg
 
 
 def _train(
@@ -174,17 +197,12 @@ def _train(
     use_dmd = isinstance(distillation_config, dict) and distillation_config.get("mode") == "dmd"
     if isinstance(distillation_config, dict) and "fake_updates_per_student_step" in distillation_config and not use_dmd:
         parser.error("distillation.fake_updates_per_student_step requires DMD.")
-    with rank_inputs(rt, "teacher and recipe") as inputs:
+    with rank_inputs(rt, "teacher") as inputs:
         distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
         inputs["teacher"] = distillation.identity if distillation is not None else None
-        # Worker-local paths can differ. Compare the actual files during the following checks.
-        inputs["recipe"] = {
-            "model": cfg["model"], "benchmark": cfg.get("benchmark"),
-            "data": {k: v for k, v in cfg["data"].items() if k != "data_dir"},
-            "train": {k: v for k, v in t_cfg.items() if k != "output_dir"},
-            "distillation": {k: v for k, v in (distillation_config or {}).items() if k != "teacher_checkpoint"},
-            "resume": bool(args.resume), "init_from": bool(args.init_from),
-        }
+        if use_xla:
+            # The TPU launcher reads the recipe before the XLA workers join.
+            inputs["recipe"] = cfg
     if (temporal_delta_weight or pair_probability) and (distillation is not None or use_dmd):
         raise ValueError("Temporal delta and counterfactual objectives require flow-matching training.")
     if use_dmd:
@@ -196,11 +214,11 @@ def _train(
         parser.error("--init-from supports flow matching or DMD. Use --resume for velocity, CFG or Euler distillation.")
     out_dir = Path(t_cfg["output_dir"])
     resolved_output = out_dir.resolve()
-    if args.init_from and resolved_output == Path(args.init_from).resolve().parent:
-        parser.error("Choose a new output directory when warm-starting weights.")
     in_place_resume = args.resume is not None and Path(args.resume).resolve().parent == resolved_output
     parent_sources = None
     with rank_inputs(rt, "initial weights and data loaders") as inputs:
+        if args.init_from and resolved_output == Path(args.init_from).resolve().parent:
+            parser.error("Choose a new output directory when warm-starting weights.")
         if rt.is_main and not in_place_resume:
             validate_fresh_training_output(resolved_output)
         init_state = training_parent(args.init_from, rt, inputs) if args.init_from else None
@@ -258,13 +276,13 @@ def _train(
         **optimizer_options,
     )
     checkpoint = None
-    if args.resume:
-        with rank_inputs(rt, "resume checkpoint") as inputs:
+    with rank_inputs(rt if args.resume else None, "resume checkpoint") as inputs:
+        if args.resume:
             checkpoint = training_parent(args.resume, rt, inputs)
             parent_sources = capture_checkpoint_sources(args.resume, checkpoint)
-    run_id = training_run_id(
-        out_dir, in_place=in_place_resume, source_id=checkpoint.get("run_id") if checkpoint else None,
-    ) if rt.is_main else None
+        run_id = training_run_id(
+            out_dir, in_place=in_place_resume, source_id=checkpoint.get("run_id") if checkpoint else None,
+        ) if rt.is_main else None
     max_steps = int(t_cfg["max_steps"])
     schedule_steps = exact_schedule_steps(checkpoint, max_steps) if exact_resume else max_steps
     scheduler = build_warmup_cosine_scheduler(
@@ -441,7 +459,7 @@ def _train(
             train_loader.dataset, parents=(parent_sources, teacher.sources if teacher is not None else None),
             benchmark_enabled=evaluation is not None, allow_unverified=args.allow_unverified_splits,
             training_frames=training_frames,
-            score_frames=benchmark.context_frames + benchmark.prediction_frames if benchmark is not None else None,
+            score_frames=score_windows(benchmark.protocol) if benchmark is not None else None,
         )
         inputs["cache"] = cache_provenance
     del inputs
@@ -466,29 +484,30 @@ def _train(
     if generated_history is not None and generated_history.probability_at(start_step + 1) > 0:
         history_verified = generated_history.verify_ema(ema, branches, inference_steps, baked_guidance)
 
-    if rt.is_main and args.resume:
-        best = None
-        if evaluation is not None:
-            evaluation.restore_best(
-                resumed_benchmark, Path(args.resume), out_dir, m_cfg, resume_model_config or {}, start_step,
-            )
-            if evaluation.best is not None:
-                best = preserve_best_checkpoint(out_dir, evaluation.best)
-        if in_place_resume:
-            archive, best = archive_resume_tail(
-                out_dir, Path(args.resume), start_step=start_step, max_steps=max_steps, best_benchmark=best,
-            )
-            if archive is not None:
-                print(f"[Resume] Archived checkpoints after step {start_step} -> {archive}")
-        if evaluation is not None:
-            evaluation.best = best
-    logger = MetricLogger(
-        out_dir, rt, resume_step=start_step if in_place_resume else None,
-        new_run=not in_place_resume,
-    )
-    resources.callback(logger.close)
-    if not in_place_resume and run_id is not None:
-        record_training_run(out_dir, run_id, rt)
+    with rank_inputs(rt, "training output"):
+        if rt.is_main and args.resume:
+            best = None
+            if evaluation is not None:
+                evaluation.restore_best(
+                    resumed_benchmark, Path(args.resume), out_dir, m_cfg, resume_model_config or {}, start_step,
+                )
+                if evaluation.best is not None:
+                    best = preserve_best_checkpoint(out_dir, evaluation.best)
+            if in_place_resume:
+                archive, best = archive_resume_tail(
+                    out_dir, Path(args.resume), start_step=start_step, max_steps=max_steps, best_benchmark=best,
+                )
+                if archive is not None:
+                    print(f"[Resume] Archived checkpoints after step {start_step} -> {archive}")
+            if evaluation is not None:
+                evaluation.best = best
+        logger = MetricLogger(
+            out_dir, rt, resume_step=start_step if in_place_resume else None,
+            new_run=not in_place_resume,
+        )
+        resources.callback(logger.close)
+        if not in_place_resume and run_id is not None:
+            record_training_run(out_dir, run_id, rt)
 
     patch_tokens_per_frame = (m_cfg.spatial_size // m_cfg.patch_size) ** 2
     local_batch_clips = train_loader.batch_size * grad_accum
@@ -641,10 +660,12 @@ def _train(
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-        positive_lr = optimizer.param_groups[0]["lr"] > 0
+        # An optimizer step can advance the scheduler and EMA without learning from this batch.
         if device_schedule is not None:
             finite = torch.isfinite(grad_norm)
-            optimizer.step_if_finite(finite, device_schedule.rate())
+            rate = device_schedule.rate()
+            contributes = (grad_norm > 0) & torch.isfinite(rate) & (rate > 0)
+            optimizer.step_if_finite(finite, rate)
             device_schedule.advance(finite)
             ema.update(model, step, rt, finite=finite, global_batch_clips=global_batch_clips)
             updated = finite
@@ -653,6 +674,10 @@ def _train(
             dispatch_xla_step(rt)
             gnorm_val = profile.float_grad_norm(grad_norm) if profile is not None else float(grad_norm)
             finite_grad = math.isfinite(gnorm_val)
+            # Half the smallest FP32 subnormal still rounds to zero under round-to-nearest-even.
+            fp32 = torch.finfo(torch.float32)
+            rate = optimizer.param_groups[0]["lr"]
+            contributes = gnorm_val > 0 and 0.5 * fp32.tiny * fp32.eps < rate <= fp32.max
             scale_before = rt.scaler.get_scale()
             if finite_grad:
                 optimizer_step(optimizer, rt)
@@ -664,7 +689,7 @@ def _train(
                 ema.update(model, step, rt, global_batch_clips=global_batch_clips)
         branches.finish_step(
             local_batch_clips, success=updated, ema_due=step % ema.update_every == 0,
-            positive_lr=positive_lr,
+            contributes=contributes,
         )
 
         if measure_step:

@@ -24,8 +24,10 @@ def _train_rank(rank: int, root: Path) -> None:
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
     os.chdir(root / str(rank))
     for scenario, expected in (
-        ("different_teacher", "teacher and recipe mismatch"),
-        ("missing_teacher", "teacher and recipe validation failed on ranks [1]"),
+        ("missing_recipe", "training recipe validation failed on ranks [1]"),
+        ("different_topology", "training recipe mismatch"),
+        ("different_teacher", "teacher mismatch"),
+        ("missing_teacher", "teacher validation failed on ranks [1]"),
         ("different_parent", "initial weights and data loaders mismatch"),
         ("different_resume", "resume checkpoint mismatch"),
         ("different_cache", "training cache mismatch"),
@@ -37,6 +39,8 @@ def _train_rank(rank: int, root: Path) -> None:
             rank=rank, world_size=2, timeout=timedelta(seconds=30),
         )
         args = ["--config", str(root / f"{scenario}.yaml")]
+        if scenario in ("missing_recipe", "different_topology"):
+            args[1] = f"{scenario}.yaml"
         if scenario == "different_parent":
             args.extend(["--init-from", "teacher.pt"])
         if scenario == "different_resume":
@@ -71,6 +75,16 @@ class DistributedInputTest(unittest.TestCase):
                 weights = CausalVideoDiT(DiTConfig.from_mapping(model)).state_dict()
                 weights["unpatch.weight"].fill_(rank + 1)
                 torch.save({"step": 1, "model": weights, "config": {"model": model}}, local / "teacher.pt")
+                recipe = {
+                    "model": model, "data": {"data_dir": "matching"},
+                    "train": {"batch_size": 1, "max_steps": 1, "lr": 0.001,
+                              "output_dir": str(root / "runs" / "config")},
+                }
+                if rank == 0:
+                    (local / "missing_recipe.yaml").write_text(yaml.safe_dump(recipe))
+                else:
+                    recipe["train"].update(sequence_parallel="ring", sequence_parallel_size=2)
+                (local / "different_topology.yaml").write_text(yaml.safe_dump(recipe))
                 for scenario in ("matching", "different_cache", "leaked_cache"):
                     cache = local / scenario
                     splits = {}

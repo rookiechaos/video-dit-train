@@ -149,6 +149,7 @@ def setup_runtime(
     sequence_parallel_size: int = 1,
     ulysses_qkv_pack: str = "torch",
     accelerator: str = "auto",
+    workers: RuntimeContext | None = None,
 ) -> RuntimeContext:
     if ulysses_qkv_pack not in ULYSSES_QKV_PACK_BACKENDS:
         raise ValueError("train.ulysses_qkv_pack must be 'torch' or 'triton'.")
@@ -157,6 +158,10 @@ def setup_runtime(
     if accelerator == "tpu":
         if dist_strategy != "xla" or sequence_parallel != "none" or sequence_parallel_size != 1 or prefer_fp16:
             raise ValueError("TPU requires dist_strategy='xla', dense attention and bfloat16 precision.")
+        if workers is not None:
+            if workers.device_type != "xla":
+                raise ValueError("Expected TPU workers for XLA evaluation.")
+            return workers
         return _setup_tpu_runtime(seed)
     if accelerator != "auto" or dist_strategy == "xla":
         raise ValueError("Use accelerator='tpu' with dist_strategy='xla', or accelerator='auto'.")
@@ -201,7 +206,11 @@ def setup_runtime(
                 validate_triton_qkv_device(device)
         else:
             device = torch.device("cpu")
-        dist.init_process_group(backend="nccl" if device_type == "cuda" else "gloo")
+        if workers is None:
+            dist.init_process_group(backend="nccl" if device_type == "cuda" else "gloo")
+        elif (workers.device != device or not workers.is_dist or workers.rank != rank
+              or workers.world_size != world_size or not dist.is_initialized()):
+            raise ValueError("The distributed worker group changed during input validation.")
         if sequence_parallel_size == world_size and sequence_parallel_size > 1:
             sequence_group = dist.group.WORLD
         elif sequence_parallel_size > 1:

@@ -21,7 +21,7 @@ from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import write_json
 from src.model import DiTConfig
 from src.pusht_provenance import (
-    SplitContents, checkpoint_run_dir, manifest_episodes, validate_clip_windows, validate_episode_files,
+    SplitContents, checkpoint_run_dir, manifest_episodes, score_windows, validate_clip_windows, validate_episode_files,
 )
 from src.runtime import sdpa_attention_context
 
@@ -133,7 +133,7 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         if eligible < 2:
             raise ValueError(f"{split} needs complete held-out episodes and at least two with {required} frames.")
         summaries[split]["eligible_rollout_episodes"] = eligible
-    contents.check(score_frames=benchmark["context_frames"] + benchmark["prediction_frames"])
+    contents.check(score_frames=score_windows(benchmark))
     return {"cache_manifest_sha256": manifest_sha, "cache_sha256": digest.hexdigest(), "splits": summaries}
 
 

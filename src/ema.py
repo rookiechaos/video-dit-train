@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import copy
 import math
 import torch
@@ -9,20 +10,31 @@ def ema_history(checkpoint: dict) -> tuple[int, str]:
     if "ema_updates" in checkpoint or "ema_initialization" in checkpoint:
         updates = checkpoint.get("ema_updates")
         origin = checkpoint.get("ema_initialization")
-        if (type(updates) is not int or updates < 0 or origin not in ("random", "ema", "model", "teacher", "legacy")):
+        step = checkpoint.get("step")
+        if (type(updates) is not int or updates < 0 or (type(step) is int and updates > step)
+                or origin not in ("random", "ema", "model", "teacher", "legacy")):
             raise ValueError("Invalid EMA update history in the checkpoint.")
         return updates, origin
 
     # Old warm starts can already have a trained EMA before the first scheduled update.
-    # Reject an early legacy EMA only with evidence of the zero-initialized output head.
-    train = (checkpoint.get("config") or {}).get("train") or {}
+    config = checkpoint.get("config") or {}
+    train = config.get("train") or {}
     interval = checkpoint.get("ema_update_every", train.get("ema_update_every"))
     step = checkpoint.get("step")
     if type(step) is int and type(interval) is int and step < interval:
         weights = checkpoint.get("ema") or {}
+        if not isinstance(weights, Mapping):
+            raise ValueError("Invalid EMA weights in legacy checkpoint.")
         head = (weights.get("unpatch.weight"), weights.get("unpatch.bias"))
         if all(torch.is_tensor(tensor) and not torch.count_nonzero(tensor) for tensor in head):
             return 0, "random"
+        # An early Euler EMA can have a nonzero projection copied from a finer
+        # teacher. Preserve this origin through warm starts until the first sync.
+        recipe = config.get("distillation")
+        if ("action_branch_counts" not in checkpoint and isinstance(recipe, Mapping)
+                and recipe.get("mode") == "euler" and recipe.get("teacher_checkpoint")
+                and recipe.get("weight", 1.0) and recipe.get("init_from_teacher", True)):
+            return 0, "teacher"
     return 0, "legacy"
 
 
@@ -43,6 +55,8 @@ class EMAModel:
                 or not math.isfinite(half_life_clips) or half_life_clips <= 0
             ):
                 raise ValueError("train.ema_half_life_clips must be a finite positive number.")
+            if -math.expm1(-math.log(2) / half_life_clips) < torch.finfo(torch.float32).tiny:
+                raise ValueError("train.ema_half_life_clips gives an EMA contribution too small for FP32.")
         if type(update_every) is not int or update_every < 1:
             raise ValueError("train.ema_update_every must be a positive integer.")
         if half_life_clips is None and not 0.0 <= decay < 1.0:
@@ -96,14 +110,21 @@ class EMAModel:
 
         if self.half_life_clips is None:
             cur_decay = min(self.decay, (1.0 + step) / (self.warmup_steps + step))
+            contribution = 1.0 - cur_decay
         elif isinstance(self.pending_clips, torch.Tensor):
-            cur_decay = 2.0 ** (-self.pending_clips.float() / self.half_life_clips)
+            exponent = -self.pending_clips.float() / self.half_life_clips
+            cur_decay = 2.0 ** exponent
+            # Preserve normal training trajectories. If decay rounds to one,
+            # compute the small incoming weight without subtractive cancellation.
+            contribution = torch.where(cur_decay == 1.0, -torch.expm1(exponent * math.log(2)), 1.0 - cur_decay)
             if finite is None:
                 self.pending_clips.zero_()
             else:
                 self.pending_clips.copy_(torch.where(finite, 0, self.pending_clips))
         else:
-            cur_decay = 2.0 ** (-self.pending_clips / self.half_life_clips)
+            exponent = -self.pending_clips / self.half_life_clips
+            cur_decay = 2.0 ** exponent
+            contribution = -math.expm1(exponent * math.log(2)) if cur_decay == 1.0 else 1.0 - cur_decay
             self.pending_clips = 0
 
         if rt.dist_strategy == "fsdp":
@@ -118,20 +139,22 @@ class EMAModel:
             if rt.is_main and self.ema_model is not None:
                 for k, ema_v in self.ema_model.state_dict().items():
                     if k in full_sd and ema_v.dtype.is_floating_point:
-                        ema_v.mul_(cur_decay).add_(full_sd[k], alpha=1.0 - cur_decay)
+                        ema_v.mul_(cur_decay).add_(full_sd[k], alpha=contribution)
         else:
             raw_model = model.module if hasattr(model, "module") else model
             ema_params = dict(self.ema_model.named_parameters())
             decay = torch.as_tensor(cur_decay, device=rt.device, dtype=torch.float32) if rt.device_type == "xla" else None
+            if decay is not None and self.half_life_clips is None:
+                contribution = torch.where(decay == 1.0, contribution, 1.0 - decay)
             for name, param in raw_model.named_parameters():
                 if param.requires_grad and name in ema_params:
                     if decay is None:
-                        ema_params[name].mul_(cur_decay).add_(param.data, alpha=1.0 - cur_decay)
+                        ema_params[name].mul_(cur_decay).add_(param.data, alpha=contribution)
                     elif finite is None:
-                        ema_params[name].mul_(decay).add_(param.data * (1.0 - decay))
+                        ema_params[name].mul_(decay).add_(param.data * contribution)
                     else:
                         target = ema_params[name]
-                        updated = target * decay + param * (1.0 - decay)
+                        updated = target * decay + param * contribution
                         target.copy_(torch.where(finite, updated, target))
 
     def state_dict(self) -> dict:

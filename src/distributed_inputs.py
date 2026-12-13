@@ -3,24 +3,27 @@
 from contextlib import contextmanager
 import hashlib
 import json
-from pathlib import Path
+import os
 
 import torch
 
-from src.checkpoint import read_checkpoint
-from src.data import cache_file_version
 from src.runtime import RuntimeContext, all_reduce_sum
 
 
+def torchrun_workers() -> bool:
+    """A multi-rank launch must rendezvous before opening rank-local files."""
+    return "RANK" in os.environ and int(os.environ.get("WORLD_SIZE", "1")) > 1
+
+
 @contextmanager
-def rank_inputs(rt: RuntimeContext, stage: str):
+def rank_inputs(rt: RuntimeContext | None, stage: str):
     """Agree on a digest or propagate a local validation failure to every worker.
 
     Only wrap local work here. No worker can enter another collective until all
     peers have finished checking their local inputs, including a failing peer.
     """
     evidence = {}
-    if rt.world_size == 1:
+    if rt is None or rt.world_size == 1:
         yield evidence
         return
 
@@ -34,7 +37,7 @@ def rank_inputs(rt: RuntimeContext, stage: str):
         for chunk in encoder.iterencode(evidence):
             fingerprint.update(chunk.encode())
         digest = fingerprint.digest()
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         error = exc
         digest = bytes(32)
     # One row per rank. Reuse the same SUM collective on Gloo, NCCL and XLA.
@@ -46,17 +49,3 @@ def rank_inputs(rt: RuntimeContext, stage: str):
         raise ValueError(f"Distributed {stage} validation failed on ranks {failed}{detail}.") from error
     if different := [rank for rank, row in enumerate(reports) if row != reports[0]]:
         raise ValueError(f"Distributed {stage} mismatch between rank 0 and ranks {different}.")
-
-
-def training_parent(path: str, rt: RuntimeContext, evidence: dict) -> dict:
-    """Compare the entire parent, including optimizer state and inherited sampling policy."""
-    if rt.world_size == 1:
-        return read_checkpoint(path)
-    source = Path(path)
-    version = cache_file_version(source.stat())
-    state = read_checkpoint(source)
-    with source.open("rb") as stream:
-        evidence["parent_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    if cache_file_version(source.stat()) != version:
-        raise ValueError(f"Parent checkpoint changed while loading {source}.")
-    return state

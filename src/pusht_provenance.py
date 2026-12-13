@@ -71,6 +71,41 @@ def _window_key(sequence: bytes) -> tuple[int, str]:
     return len(sequence) // _FRAME_BYTES, hashlib.sha256(sequence).hexdigest()
 
 
+@dataclass(frozen=True)
+class _ScoreWindows:
+    context: int
+    prediction: int
+    horizon: int
+    episodes: bool
+
+    @property
+    def shortest(self) -> int:
+        return self.context + (self.horizon % self.prediction or self.prediction)
+
+    def spans(self, frames: int) -> Iterable[tuple[int, int]]:
+        """Include the last partial prediction only with its entire observed history."""
+        if frames < self.context + self.horizon:
+            return
+        for start in range(0, self.horizon, self.prediction):
+            yield start, self.context + min(self.prediction, self.horizon - start)
+
+
+def score_windows(options: Mapping) -> _ScoreWindows:
+    """Match the first forecast and each real-history call in rollout_latents."""
+    context = options.get("context_frames", 4)
+    prediction = options.get("prediction_frames", 8)
+    horizon = options.get("rollout_horizon", 0)
+    if (any(type(n) is not int or n < 1 for n in (context, prediction))
+            or type(horizon) is not int or horizon < 0 or 0 < horizon < prediction):
+        raise ValueError("Invalid benchmark history, prediction or rollout length.")
+    # Growing-prefix blocks retain the complete first prediction window.
+    episodes = bool(horizon or options.get("two_block_rollout") or options.get("three_block_rollout"))
+    return _ScoreWindows(context, prediction, horizon or prediction, episodes)
+
+
+ScoreFrames = int | _ScoreWindows | None
+
+
 class SplitContents:
     """Index whole training windows and held-out trajectories during the existing cache scan."""
 
@@ -80,6 +115,9 @@ class SplitContents:
         self.training_sequences: set[bytes] = set()
         self._raw_training: set[bytes] = set()
         self._held_out: dict[str, set[bytes]] = {"val": set(), "test": set()}
+        self._episodes: dict[str, set[bytes]] = {"val": set(), "test": set()}
+        self._indexed_frames: dict[tuple[str, int, int], bytes] = {}
+        self._frame_conflict: str | None = None
         self._window_hashes: dict[int, set[str]] = {}
         self._files: dict[str, dict[str, bytes]] = {}
         self._fingerprints: dict[str, str] | None = None
@@ -108,6 +146,22 @@ class SplitContents:
             if len(sequence) >= 2 * _FRAME_BYTES and sequence in self._held_out[other]:
                 raise ValueError(f"Validation and test contain identical latent/action sequences at {path}.")
             self._held_out[split].add(sequence)
+            if full_episode:
+                self._episodes[split].add(sequence)
+            # The preprocessor encodes each frame once. All overlapping clips and
+            # the rollout episode must agree at the same source frame index.
+            episode = item.get("episode_index")
+            if (type(episode) is int and isinstance(indices, torch.Tensor) and indices.dtype == torch.long
+                    and indices.shape == (len(sequence) // _FRAME_BYTES,) and self._frame_conflict is None):
+                for i, frame in enumerate(indices.tolist()):
+                    key = (split, episode, frame)
+                    row = sequence[i * _FRAME_BYTES:(i + 1) * _FRAME_BYTES]
+                    if self._indexed_frames.setdefault(key, row) != row:
+                        self._frame_conflict = (
+                            f"Cached {split}/{kind} content differs across copies of episode {episode}, "
+                            f"frame {frame} at {path}."
+                        )
+                        break
             self._window_hashes.clear()
 
     def fingerprints(self) -> dict[str, str]:
@@ -134,7 +188,7 @@ class SplitContents:
         return recovered
 
     def check(
-        self, training: Iterable[tuple[int, str]] | None = None, *, score_frames: int | None = None,
+        self, training: Iterable[tuple[int, str]] | None = None, *, score_frames: ScoreFrames = None,
         sequences: Iterable[bytes] | None = None,
     ) -> None:
         # Never infer leakage from a shared frame. Match a complete training window at any offset.
@@ -150,24 +204,34 @@ class SplitContents:
                 }
             if digest in self._window_hashes[length]:
                 raise ValueError("A complete training window matches held-out latent/action content under another episode ID.")
+        if self._frame_conflict:
+            raise ValueError(self._frame_conflict)
         if score_frames is None:
             return
-        if type(score_frames) is not int or score_frames < 2:
-            raise ValueError("A benchmark needs at least one history and one forecast frame.")
-        # The first forecast is scored even when a longer rollout follows. A differing tail
-        # must not hide a copy of the entire scored prefix at any offset in a training clip.
-        width = score_frames * _FRAME_BYTES
-        prefixes = {
-            split: {sequence[:width] for sequence in items if len(sequence) >= width}
-            for split, items in self._held_out.items()
-        }
-        if prefixes["val"] & prefixes["test"]:
-            raise ValueError("Validation and test contain identical scored latent/action prefixes.")
-        held_out = prefixes["val"] | prefixes["test"]
+        if not isinstance(score_frames, _ScoreWindows):
+            if type(score_frames) is not int or score_frames < 2:
+                raise ValueError("A benchmark needs at least one history and one forecast frame.")
+            score_frames = _ScoreWindows(score_frames - 1, 1, 1, False)
+        # Only examine complete scored windows. A repeated stationary tail beyond
+        # the rollout horizon is not evidence of an identical forecast.
+        windows: dict[str, set[bytes]] = {}
+        for split, sequences_for_split in self._held_out.items():
+            if score_frames.episodes and self._episodes[split]:
+                sequences_for_split = self._episodes[split]
+            windows[split] = {
+                sequence[start * _FRAME_BYTES:(start + length) * _FRAME_BYTES]
+                for sequence in sequences_for_split
+                for start, length in score_frames.spans(len(sequence) // _FRAME_BYTES)
+            }
+        if windows["val"] & windows["test"]:
+            raise ValueError("Validation and test contain identical scored latent/action windows.")
+        held_out = windows["val"] | windows["test"]
+        widths = {len(window) for window in held_out}
         for sequence in self.training_sequences if sequences is None else sequences:
-            for start in range(0, len(sequence) - width + 1, _FRAME_BYTES):
-                if sequence[start:start + width] in held_out:
-                    raise ValueError("A training window matches held-out scored latent/action content.")
+            for width in widths:
+                for start in range(0, len(sequence) - width + 1, _FRAME_BYTES):
+                    if sequence[start:start + width] in held_out:
+                        raise ValueError("A training window matches held-out scored latent/action content.")
 
 
 def manifest_episodes(manifest: dict, *, require_test: bool = True) -> dict[str, dict[int, dict]]:
@@ -299,9 +363,28 @@ class CheckpointSources:
             return self.training_sequences
         return self.training_sequences | contents.recover_sequences(self.training_windows)
 
+    def _check_bindings(self, observed: dict[str, str], score_frames: ScoreFrames) -> bool:
+        """A newly staged representation needs an existing copy to establish identity."""
+        bound = dict(self.split_sha256s)
+        for key, digest in self.split_sha256s:
+            if key in observed and observed[key] != digest:
+                raise ValueError(f"Cached {key} content differs from checkpoint {self.path}.")
+        for split in ("val", "test"):
+            copies = {f"{split}/clips", f"{split}/episodes"}
+            original, staged = copies & bound.keys(), copies & observed.keys()
+            if original and staged and not original & staged:
+                return False
+        if any(key.startswith("test/") and key not in bound for key in observed):
+            # An unbound test split must also be compared with the validation data
+            # used for selection. A short clip cannot establish a full rollout.
+            if isinstance(score_frames, _ScoreWindows) and score_frames.episodes:
+                return "val/episodes" in observed
+            return "val/clips" in observed or "val/episodes" in observed
+        return True
+
     def check(
         self, manifest_sha256: str | None, held_out: set[int], contents: SplitContents | None = None,
-        *, score_frames: int | None = None,
+        *, score_frames: ScoreFrames = None,
     ) -> bool:
         """Reject known conflicts and report whether enough evidence exists for shorter forecasts."""
         if overlap := held_out.intersection(self.train_episode_ids):
@@ -312,15 +395,13 @@ class CheckpointSources:
             return True
         sequences = self.sequences_for(contents)
         contents.check(self.training_windows, score_frames=score_frames, sequences=sequences)
-        if manifest_sha256 is not None and self.split_sha256s:
-            observed = contents.fingerprints()
-            for split, digest in self.split_sha256s:
-                if split in observed and digest != observed[split]:
-                    raise ValueError(f"Cached {split} content differs from checkpoint {self.path}.")
+        if manifest_sha256 is not None and not self._check_bindings(contents.fingerprints(), score_frames):
+            return False
         if score_frames is None or len(sequences) == len(self.training_windows):
             return True
         missing = self.training_windows.difference(map(_window_key, sequences))
-        return all(length <= score_frames for length, _ in missing)
+        shortest = score_frames.shortest if isinstance(score_frames, _ScoreWindows) else score_frames
+        return all(length <= shortest for length, _ in missing)
 
 
 def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSources:
@@ -337,10 +418,15 @@ def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSo
         legacy = record["version"] == 1
         windows = record.get("train_window_sha256s", [] if legacy else None)
         fingerprints = record.get("split_sha256s", {} if legacy else None)
+        inherited = record.get("inherited_split_sha256s", {})
+        if (not isinstance(fingerprints, dict) or not isinstance(inherited, dict)
+                or "train/clips" in inherited or inherited.keys() & fingerprints.keys()):
+            raise ValueError(f"Invalid split content provenance in {path}.")
+        fingerprints = {**inherited, **fingerprints}
         if (not isinstance(windows, list) or any(
                 not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int or pair[0] < 1
                 or not isinstance(pair[1], str) or not re.fullmatch(r"[0-9a-f]{64}", pair[1]) for pair in windows)
-                or not isinstance(fingerprints, dict) or any(
+                or any(
                     kind not in ("train/clips", "val/clips", "test/clips", "val/episodes", "test/episodes")
                     or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                     for kind, digest in fingerprints.items())):
@@ -469,7 +555,7 @@ def _training_split(
 def training_cache_provenance(
     dataset: CachedVideoActionDataset, *, parents: Iterable[CheckpointSources | str | Path | None] = (),
     benchmark_enabled: bool = False, allow_unverified: bool = False, training_frames: int | None = None,
-    score_frames: int | None = None,
+    score_frames: ScoreFrames = None,
 ) -> dict | None:
     """Capture actual training episodes, including sources of resumed, initialized or teacher weights."""
     # Standalone provenance checks can take paths. Training passes sources captured at weight load.
@@ -486,12 +572,20 @@ def training_cache_provenance(
     contents.check(score_frames=score_frames)
     digests = {current_digest} if current_digest is not None else set()
     verified = current_digest is not None
+    observed, inherited = contents.fingerprints(), {}
     # Even an intermediate run without a manifest must retain known conflicts from its parents.
     for parent in sources:
         same_manifest = current_digest is not None and parent.manifest_sha256s == {current_digest}
         if benchmark_enabled or same_manifest:
             # Do not select a best checkpoint on trajectories already seen by a parent.
-            parent.check(current_digest, held_out, contents, score_frames=score_frames)
+            complete = parent.check(current_digest, held_out, contents, score_frames=score_frames)
+            verified = verified and complete
+        if same_manifest:
+            # A temporarily unmounted held-out collection is still pinned by the parent.
+            # Keep it separate from the current cache fingerprints used for timing.
+            for key, digest in parent.split_sha256s:
+                if key not in observed and inherited.setdefault(key, digest) != digest:
+                    raise ValueError(f"Parent checkpoints disagree on cached {key} content.")
         digests.update(parent.manifest_sha256s)
         episodes.update(parent.train_episode_ids)
         contents.training.update(parent.training_windows)
@@ -510,27 +604,19 @@ def training_cache_provenance(
         "train_episode_ids": sorted(episodes),
         "train_window_sha256s": [list(pair) for pair in sorted(contents.training)],
         "train_window_frames": [sequence.hex() for sequence in sorted(contents.training_sequences)],
-        "split_sha256s": contents.fingerprints(),
+        "split_sha256s": observed,
+        **({"inherited_split_sha256s": inherited} if inherited else {}),
         "verified": verified,
     }
 
 
 def verify_training_split(
     checkpoint: Path, state: dict, manifest_sha256: str, held_out: set[int], *, allow_unverified: bool,
-    contents: SplitContents | None = None, score_frames: int | None = None,
+    contents: SplitContents | None = None, score_frames: ScoreFrames = None,
 ) -> bool:
     """Reject known conflicts even when legacy weights without evidence are allowed."""
     sources = capture_checkpoint_sources(checkpoint, state)
     complete = sources.check(manifest_sha256, held_out, contents, score_frames=score_frames)
-    if contents is not None:
-        # An unbound test representation must be checked against the validation data
-        # actually used for selection. A matching manifest alone only proves ID membership.
-        observed = contents.fingerprints()
-        bound = dict(sources.split_sha256s)
-        if any(key.startswith("test/") and key not in bound for key in observed):
-            complete = complete and any(
-                key.startswith("val/") and (not bound or key in bound) for key in observed
-            )
     verified = sources.verified and complete
     if not verified and not allow_unverified:
         raise ValueError(
@@ -542,7 +628,7 @@ def verify_training_split(
 
 def benchmark_split_metadata(
     checkpoint: Path, state: dict, data_dir: str, dataset: CachedVideoActionDataset | CachedEpisodeDataset,
-    *, allow_unverified: bool, score_frames: int | None = None,
+    *, allow_unverified: bool, score_frames: ScoreFrames = None,
 ) -> dict:
     """Bind the evaluator's actual cache to the training record, independently of protocol pairing."""
     if not data_dir:

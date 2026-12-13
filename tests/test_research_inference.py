@@ -26,6 +26,23 @@ class ResearchInferenceTest(TestCase):
             _inference_fixtures(self.root, seed=42)
             self.model = load_model(self.root / "checkpoint.pt")
 
+    def test_research_inference_checks_real_weights_and_exempts_only_marked_demos(self):
+        fixture = self.root / "checkpoint.pt"
+        load_model(fixture, require_cfg=True)
+        state = torch.load(fixture, weights_only=True)
+        del state["research_fixture"]
+        path = self.root / "candidate.pt"
+        torch.save(state, path)
+        with self.assertRaisesRegex(ValueError, "positive training step"):
+            load_model(path)
+        state.update(step=1, ema_initialization="random", ema_updates=0)
+        torch.save(state, path)
+        for require_cfg in (False, True):
+            with self.subTest(require_cfg=require_cfg):
+                with self.assertRaisesRegex(ValueError, "never been updated"):
+                    load_model(path, require_cfg=require_cfg)
+                load_model(path, weights="model", require_cfg=require_cfg)
+
     def test_zero_budget_do_flow_matches_cfg_at_all_branch_counts(self):
         inputs = load_tensors(self.root / "forecast.pt")
         for scale, branches in ((0.0, 1), (1.0, 1), (3.0, 2)):

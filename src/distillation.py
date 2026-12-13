@@ -61,6 +61,13 @@ def validate_distillation_resume(checkpoint: Mapping, distillation: VelocityDist
     cfg = checkpoint["config"]
     if "distillation_identity" in checkpoint:
         _validate_teacher_identity(checkpoint, distillation)
+    elif "sampler_evidence" in checkpoint:
+        recipe = cfg.get("distillation") or {}
+        if not isinstance(recipe, Mapping):
+            raise ValueError("Invalid checkpoint distillation configuration.")
+        mode = recipe.get("mode", "velocity")
+        if mode in ("velocity", "cfg", "euler") and recipe.get("teacher_checkpoint") and _distillation_weight(recipe, mode):
+            raise ValueError("Missing distillation identity for a tracked teacher.")
     validate_sampler_evidence(checkpoint, distilled_sampling_steps(cfg), distilled_guidance_scale(cfg))
 
 
@@ -177,6 +184,10 @@ def post_training_sampler(checkpoint: Mapping) -> dict | None:
     if sampler and (sampler.get("sampling_steps") is not None or sampler.get("guidance_scale") is not None):
         # Both --resume and --init-from use model weights for the student.
         require_observed_branches(checkpoint, "model", conditional=True, null=False)
+        if "action_branch_counts" in checkpoint:
+            validate_teacher_weights(checkpoint, "model", "Post-training sampler")
+        else:
+            _validate_legacy_sampler(checkpoint, "model")
     return sampler
 
 
@@ -200,14 +211,72 @@ def checkpoint_action_dropout(checkpoint: Mapping, weights_key: str, model_cfg: 
     return (model_cfg or DiTConfig.from_mapping(checkpoint["config"]["model"])).action_dropout
 
 
+def _validate_legacy_sampler(checkpoint: Mapping, weights_key: str) -> None:
+    """Reject explicit evidence of an untrained sampler, including old teacher-initialized students."""
+    cfg = checkpoint["config"]
+    if "sampler_evidence" in checkpoint or _checkpoint_distillation(cfg, ("cfg", "euler")) is None:
+        return  # Ordinary post-training can start from an already qualified student.
+    schedule = checkpoint.get("scheduler") or {}
+    if not isinstance(schedule, Mapping):
+        raise ValueError("Invalid legacy sampler scheduler.")
+    rates = schedule.get("base_lrs")
+    if rates is not None and not isinstance(rates, (list, tuple)):
+        raise ValueError("Invalid legacy sampler learning rates.")
+    no_learning_rate = all(rate == 0 for rate in rates) if rates else (cfg.get("train") or {}).get("lr") == 0
+    if schedule.get("last_epoch") == 0 or no_learning_rate:
+        raise ValueError(f"The {weights_key} weights have no successful updates for the distilled sampler.")
+
+
+def validate_weight_tensors(weights: Mapping, *, context: str, require_projection: bool = True) -> None:
+    """Validate raw checkpoint tensors before load_state_dict can silently cast them to FP32."""
+    if not isinstance(weights, Mapping) or not weights:
+        raise ValueError(f"Missing weights for {context}.")
+    if any(not torch.is_tensor(tensor) or not tensor.is_floating_point() for tensor in weights.values()):
+        raise ValueError(f"Expected floating-point weights for {context}.")
+    # Aggregate on device before reading the result for live EMA and model checks.
+    finite = torch.stack([torch.isfinite(tensor.float()).all() for tensor in weights.values()]).all()
+    if require_projection and (head := weights.get("unpatch.weight")) is not None:
+        is_finite, has_projection = torch.stack([finite, head.float().ne(0).any()]).tolist()
+    else:
+        is_finite, has_projection = bool(finite), not require_projection
+    if not is_finite:
+        raise ValueError(f"Nonfinite weights for {context}.")
+    if not has_projection:
+        raise ValueError(f"The {context} has a missing or zero output projection.")
+
+
+def _teacher_weights(checkpoint: Mapping, weights_key: str, context: str) -> Mapping:
+    # Exported weights may predate the step field. An explicit zero denotes an initializer.
+    if "step" in checkpoint and (type(checkpoint["step"]) is not int or checkpoint["step"] < 1):
+        raise ValueError(f"{context} must have a positive training step.")
+    weights = checkpoint.get(weights_key)
+    if not isinstance(weights, Mapping) or not weights:
+        raise ValueError(f"{context} has no {weights_key!r} weights.")
+    if weights_key == "ema":
+        updates, origin = ema_history(checkpoint)
+        if updates == 0 and origin in ("random", "teacher"):
+            raise ValueError(f"The EMA has never been updated for this sampler in {context}. Choose a later checkpoint.")
+    _validate_legacy_sampler(checkpoint, weights_key)
+    return weights
+
+
+def validate_teacher_weights(checkpoint: Mapping, weights_key: str, context: str) -> None:
+    """Check selected weights independently of the other weight set or requested guidance."""
+    weights = _teacher_weights(checkpoint, weights_key, context)
+    validate_weight_tensors(weights, context=f"{weights_key} weights in {context}")
+
+
 def supports_cfg_teacher(checkpoint: Mapping, model_cfg: DiTConfig, weights_key: str = "ema") -> bool:
-    """Check the actual training objective before using separate CFG branches."""
-    dropout = checkpoint_action_dropout(checkpoint, weights_key, model_cfg)
+    """Apply the same eligibility checks to CFG experiments and frozen teachers."""
     try:
-        require_observed_branches(checkpoint, weights_key, conditional=True, null=True)
+        validate_distillation_resume(checkpoint, None)
+        validate_checkpoint_guidance(
+            checkpoint, model_cfg, DEFAULT_CFG_GUIDANCE_SCALE, "CFG teacher", weights_key=weights_key, require_standard=True,
+        )
+        validate_teacher_weights(checkpoint, weights_key, "CFG teacher")
     except ValueError:
         return False
-    return is_standard_teacher(checkpoint) and type(dropout) in (int, float) and 0.0 < dropout < 1.0
+    return True
 
 
 def validate_checkpoint_guidance(
@@ -219,8 +288,7 @@ def validate_checkpoint_guidance(
         raise ValueError(f"{context} requires a standard teacher with action_dropout and no baked sampling policy.")
     dropout = checkpoint_action_dropout(checkpoint, weights_key, model_cfg)
     validate_guidance_branches(dropout, scale, context)
-    if weights_key == "ema" and ema_history(checkpoint) == (0, "random"):
-        raise ValueError(f"{context} cannot use an EMA that has never been updated.")
+    _teacher_weights(checkpoint, weights_key, context)
     require_observed_branches(checkpoint, weights_key, conditional=scale != 0.0, null=scale != 1.0)
 
 
@@ -321,20 +389,7 @@ def load_frozen_teacher(
         raise ValueError(f"Teacher checkpoint {checkpoint} must contain config.model from train.py.")
     validate_distillation_resume(state, None)
 
-    # Exported weights may predate the step field. An explicit zero denotes a fixture or initialization.
-    if "step" in state and (type(state["step"]) is not int or state["step"] < 1):
-        raise ValueError(f"Teacher checkpoint {checkpoint} must have a positive training step.")
-
-    teacher_weights = state.get(weights_key)
-    if not isinstance(teacher_weights, Mapping) or not teacher_weights:
-        raise ValueError(f"Teacher checkpoint {checkpoint} has no {weights_key!r} weights.")
-    if any(not torch.is_tensor(value) or not value.is_floating_point() for value in teacher_weights.values()):
-        raise ValueError(f"Expected floating-point {weights_key} teacher weights in {checkpoint}.")
-    if weights_key == "ema" and ema_history(state) == (0, "random"):
-        raise ValueError(
-            f"The EMA in {checkpoint} has never been updated. Choose a later checkpoint "
-            "or select teacher_weights: model for trained model weights."
-        )
+    teacher_weights = _teacher_weights(state, weights_key, f"Teacher checkpoint {checkpoint}")
 
     try:
         teacher_cfg = DiTConfig.from_mapping(model_config)
@@ -352,6 +407,7 @@ def load_frozen_teacher(
             "For conditional-only velocity distillation, set student model.action_dropout to 0."
         )
     require_observed_branches(state, weights_key, conditional=require_conditional, null=require_null)
+    validate_weight_tensors(teacher_weights, context=f"{weights_key} teacher in {checkpoint}")
 
     mismatches = []
     for key in ("in_channels", "spatial_size", "action_dim"):
@@ -375,12 +431,6 @@ def load_frozen_teacher(
     except (RuntimeError, TypeError) as exc:
         raise ValueError(f"Could not load {weights_key!r} weights from teacher checkpoint {checkpoint}.") from exc
 
-    if any(not torch.isfinite(parameter).all() for parameter in teacher.parameters()):
-        raise ValueError(f"Nonfinite {weights_key} teacher weights in {checkpoint}.")
-    # A zero projection returns a constant velocity for every latent, time and action.
-    # This also covers old checkpoints and weight-only exports with no update history.
-    if not torch.count_nonzero(teacher.unpatch.weight):
-        raise ValueError(f"The {weights_key} teacher has a zero output projection in {checkpoint}.")
     with checkpoint.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     after = checkpoint.stat()

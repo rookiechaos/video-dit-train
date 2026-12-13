@@ -41,6 +41,12 @@ def require_observed_branches(
 
 def validate_sampler_evidence(state: Mapping, sampling_steps: int | None, guidance_scale: float | None) -> None:
     """Bind each recorded update count to the sampler it actually trained."""
+    if "action_branch_counts" in state:
+        model = branch_counts(state, "model")
+        ema = branch_counts(state, "ema")
+        # Each EMA update snapshots the cumulative model counts on that step.
+        if any(e > m for e, m in zip(ema, model, strict=True)):
+            raise ValueError("Invalid action_branch_counts. EMA coverage exceeds model coverage.")
     if "sampler_evidence" not in state:
         return
     evidence = state["sampler_evidence"]
@@ -54,6 +60,8 @@ def validate_sampler_evidence(state: Mapping, sampling_steps: int | None, guidan
         raise ValueError("Invalid sampler_evidence in checkpoint.")
     if (evidence["sampling_steps"], evidence["guidance_scale"]) != (sampling_steps, guidance_scale):
         raise ValueError("Checkpoint sampler_evidence disagrees with its sampling policy.")
+    if evidence["model_updates"] > model[0] or evidence["ema_updates"] > ema[0]:
+        raise ValueError("Invalid sampler_evidence. Distillation updates exceed conditional training clips.")
 
 
 class ActionBranchCounts:
@@ -89,9 +97,13 @@ class ActionBranchCounts:
     def observe(self, mask: torch.Tensor) -> None:
         self.dropped.add_(mask.sum())
 
-    def finish_step(self, clips: int, *, success: bool | torch.Tensor, ema_due: bool, positive_lr: bool) -> None:
+    def finish_step(
+        self, clips: int, *, success: bool | torch.Tensor, ema_due: bool, contributes: bool | torch.Tensor,
+    ) -> None:
         """A skipped step contributes to neither weight set, even at an EMA boundary."""
-        batch = torch.stack((clips - self.dropped, self.dropped, self.distilling)) if positive_lr else torch.zeros_like(self.model)
+        batch = torch.stack((clips - self.dropped, self.dropped, self.distilling))
+        # Eligibility can be an XLA scalar. An EMA sync may still copy earlier updates.
+        batch.mul_(contributes)
         self.dropped.zero_()
         if isinstance(success, torch.Tensor):
             self.model.add_(batch * success)
