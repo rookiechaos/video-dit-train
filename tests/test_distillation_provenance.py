@@ -60,12 +60,15 @@ class DistillationProvenanceTest(TestCase):
 
     def test_never_updated_ema_cannot_teach_but_trained_inherited_weights_can(self):
         self.config["train"]["ema_update_every"] = 3
+        self.config["benchmark"]["selection_weights"] = "ema"
         early = self.train("teacher", 1)
         model_cfg = DiTConfig.from_mapping(self.config["model"])
         student = CausalVideoDiT(model_cfg)
         options = {"teacher_checkpoint": early}
         state = torch.load(early, weights_only=True)
         self.assertEqual((state["ema_updates"], state["ema_initialization"]), (0, "random"))
+        self.assertIsNone(state["benchmark"]["best"])
+        self.assertIn("diagnostic_reason", state["benchmark"])
         self.assertTrue(state["model"]["unpatch.weight"].count_nonzero())
         for mode in ("velocity", "cfg", "euler", "dmd"):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "EMA.*never been updated"):
@@ -194,6 +197,99 @@ class DistillationProvenanceTest(TestCase):
         with self.assertRaisesRegex(ValueError, "no successful updates"):
             load_velocity_distillation(student, cfg, self.runtime)
         self.assertIsNotNone(load_velocity_distillation({**student, "teacher_weights": "model"}, cfg, self.runtime))
+
+    def test_unearned_euler_sampler_cannot_be_inherited_or_enter_dmd(self):
+        teacher = self.train("teacher", 1)
+        euler = {"mode": "euler", "teacher_checkpoint": str(teacher), "teacher_sampling_steps": 8}
+        self.config["distillation"] = euler
+        with patch("train.torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
+            skipped = self.train("skipped", 1)
+        self.config["train"]["lr"] = 0.0
+        frozen = self.train("frozen", 1)
+        self.config["train"]["lr"] = 0.001
+        for path in (skipped, frozen):
+            state = torch.load(path, weights_only=True)
+            self.assertIsNone(state["benchmark"]["best"])
+            self.assertEqual(state["sampler_evidence"], {
+                "sampling_steps": 4, "guidance_scale": None, "legacy": False,
+                "model_updates": 0, "ema_updates": 0,
+            })
+            # Even nonzero action coverage cannot substitute for a qualifying distillation step.
+            state["action_branch_counts"] = torch.load(teacher, weights_only=True)["action_branch_counts"]
+            torch.save(state, path)
+            self.config["distillation"] = {"mode": "dmd", "teacher_checkpoint": str(teacher)}
+            with self.assertRaisesRegex(ValueError, "no successful updates.*distilled sampler"):
+                self.train("dmd", 1, "--init-from", str(path))
+            del self.config["distillation"]
+            for flag in ("--init-from", "--resume"):
+                with self.assertRaisesRegex(ValueError, "no successful updates.*distilled sampler"):
+                    self.train("ordinary", 2, flag, str(path))
+
+        self.config["distillation"] = euler
+        resumed = self.train("recovered", 2, "--resume", str(skipped))
+        self.assertEqual(torch.load(resumed, weights_only=True)["sampler_evidence"]["model_updates"], 1)
+        self.config["distillation"] = {"mode": "dmd", "teacher_checkpoint": str(teacher)}
+        generator = self.train("dmd", 1, "--init-from", str(resumed))
+        self.assertEqual(torch.load(generator, weights_only=True)["sampler_evidence"]["model_updates"], 1)
+
+    def test_euler_ema_cannot_claim_sampler_until_updated(self):
+        teacher = self.train("teacher", 1)
+        self.config["distillation"] = {"mode": "euler", "teacher_checkpoint": str(teacher)}
+        self.config["train"]["ema_update_every"] = 3
+        self.config["benchmark"]["selection_weights"] = "ema"
+        early = self.train("early", 1)
+        state = torch.load(early, weights_only=True)
+        torch.testing.assert_close(state["ema"], torch.load(teacher, weights_only=True)["ema"], rtol=0, atol=0)
+        self.assertIsNone(state["benchmark"]["best"])
+        self.assertIn("distilled sampler", state["benchmark"]["diagnostic_reason"])
+        self.assertEqual(state["sampler_evidence"]["model_updates"], 1)
+        self.assertEqual(state["sampler_evidence"]["ema_updates"], 0)
+        with (
+            patch("scripts.eval_benchmark.setup_runtime", return_value=self.runtime),
+            redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+        ):
+            evaluate(["--checkpoint", str(early), "--check"])
+            evaluate(["--checkpoint", str(early), "--weights", "model"])
+            with self.assertRaises(SystemExit):
+                evaluate(["--checkpoint", str(early), "--weights", "ema"])
+        ready = self.train("ready", 3, "--resume", str(early))
+        state = torch.load(ready, weights_only=True)
+        self.assertEqual(state["benchmark"]["best"]["step"], 3)
+        self.assertEqual(state["sampler_evidence"]["ema_updates"], 3)
+        # Post-training copies the existing qualification only once EMA sees the trained model.
+        del self.config["distillation"]
+        child = self.train("child", 1, "--init-from", str(early))
+        self.assertIsNone(torch.load(child, weights_only=True)["benchmark"]["best"])
+        synced = self.train("child", 3, "--resume", str(child))
+        policy = torch.load(synced, weights_only=True)["sampler_evidence"]
+        self.assertEqual((policy["model_updates"], policy["ema_updates"]), (1, 1))
+
+    def test_cfg_history_and_fresh_scores_require_observed_branches(self):
+        self.config["benchmark"].update(guidance_mode="cfg", guidance_scale=3.0, selection_weights="ema")
+        keep = torch.zeros(2, 1, 1, dtype=torch.bool)
+        path = self.train("no_null", 1, masks=[keep])
+        state = torch.load(path, weights_only=True)
+        self.assertIsNone(state["benchmark"]["best"])
+        self.assertIn("no null-action clips", state["benchmark"]["diagnostic_reason"])
+        with (
+            patch("scripts.eval_benchmark.setup_runtime", return_value=self.runtime),
+            redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+        ):
+            evaluate(["--checkpoint", str(path), "--check"])
+            evaluate(["--checkpoint", str(path), "--guidance-scale", "1"])
+            for key in ("model", "ema"):
+                with self.assertRaises(SystemExit):
+                    evaluate(["--checkpoint", str(path), "--weights", key])
+        ready = self.train("ready", 2, "--resume", str(path), masks=[~keep])
+        self.assertEqual(torch.load(ready, weights_only=True)["benchmark"]["best"]["step"], 2)
+        self.config["train"].update(df_sampler_match_prob=1.0, generated_history_prob=1.0)
+        with self.assertRaisesRegex(ValueError, "updated EMA"):
+            self.train("cold_history", 1)
+        with self.assertRaisesRegex(ValueError, "no null-action clips"):
+            self.train("bad_history", 1, "--init-from", str(path))
+        self.assertFalse((self.root / "cold_history").exists())
+        self.assertFalse((self.root / "bad_history").exists())
+        self.train("good_history", 1, "--init-from", str(ready))
 
     def test_single_branch_guidance_for_training_and_offline_evaluation(self):
         self.config["model"]["action_dropout"] = 1.0
@@ -366,6 +462,11 @@ class DistillationProvenanceTest(TestCase):
             self.assertIsNotNone(load("dmd"))
             self.assertEqual(reads.call_count, 1)
         for policy in ({"guidance_scale": 2.5}, {"sampling_steps": 4}):
-            torch.save({**state, "config": {**state["config"], "post_training": policy}}, path)
+            relabeled = {**state, "config": {**state["config"], "post_training": policy}}
+            torch.save(relabeled, path)
+            with self.assertRaisesRegex(ValueError, "sampler_evidence"):
+                load("velocity", student_cfg=replace(config, action_dropout=0.0))
+            del relabeled["sampler_evidence"]
+            torch.save(relabeled, path)
             with self.assertRaisesRegex(ValueError, "standard flow teacher"):
                 load("velocity", student_cfg=replace(config, action_dropout=0.0))

@@ -227,6 +227,25 @@ class BenchmarkProtocolCLITest(unittest.TestCase):
                                   str(output_dir / selection["selected"]["report"]), "--rollout-horizon", "5")
         self.assertEqual(inherited["protocol"], test)
 
+    def test_pusht_uses_the_recorded_policy_and_recovers_older_model_defaults(self):
+        cache = self.make_pusht_cache()
+        saved = {"weights": "model", "metric": "benchmark_latent_mse"}
+        for version in ("recorded", "implicit"):
+            with self.subTest(version=version):
+                checkpoint = self.save_checkpoint(f"{version}.pt", 1, self.options, data_dir=cache)
+                state = torch.load(checkpoint, weights_only=True)
+                state["benchmark"]["result_sha256"] = None
+                if version == "recorded":
+                    state["benchmark"]["selection"] = saved
+                torch.save(state, checkpoint)
+                output = self.root / version
+                self.run_pusht(checkpoint=[checkpoint], data_dir=cache, output_dir=output)
+                selected = json.loads((output / "selection.json").read_bytes())
+                self.assertEqual(selected["weights"], "model")
+                if version == "recorded":
+                    self.assertEqual(selected["validation_metric"], saved["metric"])
+                self.assertEqual(json.loads((output / "test.json").read_bytes())["weights"], "model")
+
     def test_pusht_selects_with_shared_weights_and_metric_on_validation_only(self):
         data_dir = self.make_pusht_cache()
         metric = "benchmark_rollout_generated_mse_h6"

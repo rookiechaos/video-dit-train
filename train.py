@@ -10,18 +10,19 @@ import yaml
 
 from src.benchmark_results import write_json
 from src.checkpoint import (
-    archive_resume_tail, preserve_best_checkpoint, read_checkpoint, record_training_run, restore_checkpoint,
+    archive_resume_tail, preserve_best_checkpoint, record_training_run, restore_checkpoint,
     save_checkpoint, training_run_id, validate_fresh_training_output,
 )
 from src.compression_schedule import apply_compression, build_compression_schedule
 from src.data import build_dataloader
 from src.distillation import (
-    checkpoint_action_dropout, distilled_guidance_scale, distilled_sampling_steps, inherited_sampler, load_velocity_distillation,
-    on_policy_euler_probability, validate_distillation_resume,
+    checkpoint_action_dropout, distilled_guidance_scale, distilled_sampling_steps, load_velocity_distillation,
+    on_policy_euler_probability, post_training_sampler, validate_distillation_resume,
 )
+from src.distributed_inputs import rank_inputs, training_parent
 from src.dmd import build_dmd
 from src.dmd_training import DMDTraining
-from src.guidance import validate_guidance_branches, validate_guidance_scale
+from src.guidance import validate_guidance_scale
 from src.history_training import build_generated_history, build_student_rollout, generated_history_enabled
 from src.logger import MetricLogger, format_training_progress
 from src.model import DiTConfig
@@ -173,7 +174,17 @@ def _train(
     use_dmd = isinstance(distillation_config, dict) and distillation_config.get("mode") == "dmd"
     if isinstance(distillation_config, dict) and "fake_updates_per_student_step" in distillation_config and not use_dmd:
         parser.error("distillation.fake_updates_per_student_step requires DMD.")
-    distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
+    with rank_inputs(rt, "teacher and recipe") as inputs:
+        distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
+        inputs["teacher"] = distillation.identity if distillation is not None else None
+        # Worker-local paths can differ. Compare the actual files during the following checks.
+        inputs["recipe"] = {
+            "model": cfg["model"], "benchmark": cfg.get("benchmark"),
+            "data": {k: v for k, v in cfg["data"].items() if k != "data_dir"},
+            "train": {k: v for k, v in t_cfg.items() if k != "output_dir"},
+            "distillation": {k: v for k, v in (distillation_config or {}).items() if k != "teacher_checkpoint"},
+            "resume": bool(args.resume), "init_from": bool(args.init_from),
+        }
     if (temporal_delta_weight or pair_probability) and (distillation is not None or use_dmd):
         raise ValueError("Temporal delta and counterfactual objectives require flow-matching training.")
     if use_dmd:
@@ -188,15 +199,21 @@ def _train(
     if args.init_from and resolved_output == Path(args.init_from).resolve().parent:
         parser.error("Choose a new output directory when warm-starting weights.")
     in_place_resume = args.resume is not None and Path(args.resume).resolve().parent == resolved_output
-    if rt.is_main and not in_place_resume:
-        validate_fresh_training_output(resolved_output)
-    init_state = read_checkpoint(args.init_from) if args.init_from else None
     parent_sources = None
+    with rank_inputs(rt, "initial weights and data loaders") as inputs:
+        if rt.is_main and not in_place_resume:
+            validate_fresh_training_output(resolved_output)
+        init_state = training_parent(args.init_from, rt, inputs) if args.init_from else None
+        if init_state is not None:
+            parent_sources = capture_checkpoint_sources(args.init_from, init_state)
+        if distillation is not None and resolved_output == distillation.checkpoint.parent:
+            raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
+        train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train", exact_resume=exact_resume)
+        val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val", exact_resume=exact_resume)
+        inputs["dataset_sizes"] = [len(train_loader.dataset), len(val_loader.dataset)]
     if init_state is not None:
         validate_distillation_resume(init_state, None)
-        if rt.is_main:
-            parent_sources = capture_checkpoint_sources(args.init_from, init_state)
-        if (inherited := inherited_sampler(init_state["config"])) is not None:
+        if (inherited := post_training_sampler(init_state)) is not None:
             cfg["post_training"] = inherited
     student_sampling_steps = distillation.student_sampling_steps if distillation is not None else None
     baked_guidance = None
@@ -209,11 +226,6 @@ def _train(
             "guidance_scale": baked_guidance,
             "init_from_teacher": distillation.init_from_teacher,
         }
-    if distillation is not None and out_dir.resolve() == distillation.checkpoint.parent:
-        raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
-
-    train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train", exact_resume=exact_resume)
-    val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val", exact_resume=exact_resume)
 
     raw_model, model, ema = initialize_models(
         m_cfg, t_cfg, rt, seed=seed, init_state=init_state, resuming=args.resume is not None,
@@ -222,9 +234,11 @@ def _train(
     effective_dropout = 0.0 if use_dmd else m_cfg.action_dropout
     if distillation is not None:
         effective_dropout = distillation.effective_action_dropout
-    branches = ActionBranchCounts(rt, effective_dropout)
+    branches = ActionBranchCounts(
+        rt, effective_dropout, distilling_sampler=student_sampling_steps is not None or baked_guidance is not None,
+    )
     if init_state is not None:
-        branches.inherit(init_state)
+        branches.inherit(init_state, warm_start=True)
         ema.initial_dropout = checkpoint_action_dropout(init_state, "ema" if init_state.get("ema") else "model")
         del init_state
         if rt.is_main:
@@ -243,7 +257,11 @@ def _train(
         weight_decay=float(t_cfg.get("weight_decay", 0.01)),
         **optimizer_options,
     )
-    checkpoint = read_checkpoint(args.resume) if args.resume else None
+    checkpoint = None
+    if args.resume:
+        with rank_inputs(rt, "resume checkpoint") as inputs:
+            checkpoint = training_parent(args.resume, rt, inputs)
+            parent_sources = capture_checkpoint_sources(args.resume, checkpoint)
     run_id = training_run_id(
         out_dir, in_place=in_place_resume, source_id=checkpoint.get("run_id") if checkpoint else None,
     ) if rt.is_main else None
@@ -263,8 +281,6 @@ def _train(
     saved_config = None
     if checkpoint is not None:
         validate_distillation_resume(checkpoint, distillation)
-        if rt.is_main:
-            parent_sources = capture_checkpoint_sources(args.resume, checkpoint)
         start_step = restore_checkpoint(
             checkpoint, model, ema, optimizer, scheduler, rt, inherit_ema_interval="ema_update_every" not in t_cfg,
         )
@@ -276,7 +292,7 @@ def _train(
         if exact_resume:
             exact_state = checkpoint["exact_training"]
         resume_model_config = saved_config.get("model")
-        if distillation is None and (inherited := inherited_sampler(saved_config)) is not None:
+        if distillation is None and (inherited := post_training_sampler(checkpoint)) is not None:
             cfg["post_training"] = inherited
         # Counts for a different sampler cannot qualify a newly distilled student.
         if (distilled_sampling_steps(saved_config), distilled_guidance_scale(saved_config)) == (
@@ -311,12 +327,14 @@ def _train(
     elif resumed_dmd is not None:
         raise ValueError("Resume a DMD checkpoint with its DMD config, or use --init-from to start a new run.")
 
-    evaluation = build_training_benchmark(
-        cfg, m_cfg, val_loader.batch_size, rt, ema, replay=resumed_benchmark.get("protocol"),
-        three_block_training=three_block_training, use_dmd=use_dmd,
-        inference_steps=inference_steps, baked_guidance=baked_guidance, effective_dropout=effective_dropout,
-    )
-    benchmark = evaluation.benchmark if evaluation is not None else None
+    with rank_inputs(rt, "benchmark protocol") as inputs:
+        evaluation = build_training_benchmark(
+            cfg, m_cfg, val_loader.batch_size, rt, ema, replay=resumed_benchmark.get("protocol"),
+            three_block_training=three_block_training, use_dmd=use_dmd,
+            inference_steps=inference_steps, baked_guidance=baked_guidance, effective_dropout=effective_dropout,
+        )
+        benchmark = evaluation.benchmark if evaluation is not None else None
+        inputs["protocol"] = benchmark.protocol if benchmark is not None else None
     sampler_options = benchmark.protocol if benchmark is not None else cfg.get("benchmark")
     pair_window = None
     if pair_probability:
@@ -418,13 +436,17 @@ def _train(
     ):
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     teacher = dmd if dmd is not None else distillation
-    cache_provenance = None
-    if rt.is_main:
+    with rank_inputs(rt, "training cache") as inputs:
         cache_provenance = training_cache_provenance(
             train_loader.dataset, parents=(parent_sources, teacher.sources if teacher is not None else None),
             benchmark_enabled=evaluation is not None, allow_unverified=args.allow_unverified_splits,
             training_frames=training_frames,
+            score_frames=benchmark.context_frames + benchmark.prediction_frames if benchmark is not None else None,
         )
+        inputs["cache"] = cache_provenance
+    del inputs
+    if not rt.is_main:
+        cache_provenance = None
     if exact_resume:
         exact_identity = exact_training_identity(
             rt, (train_loader.dataset, val_loader.dataset), teacher.teacher_sha256 if teacher is not None else None,
@@ -438,6 +460,11 @@ def _train(
                 exact_state, saved_config, cfg, rt, exact_generators,
                 identity=exact_identity, consumed_batches=consumed_batches,
             )
+
+    # Reject an unusable history source before archiving a previous run or creating output.
+    history_verified = False
+    if generated_history is not None and generated_history.probability_at(start_step + 1) > 0:
+        history_verified = generated_history.verify_ema(ema, branches, inference_steps, baked_guidance)
 
     if rt.is_main and args.resume:
         best = None
@@ -482,6 +509,9 @@ def _train(
 
     model.train()
     for step in range(start_step + 1, max_steps + 1):
+        if (generated_history is not None and not history_verified and step > start_step + 1
+                and generated_history.probability_at(step) > 0):
+            history_verified = generated_history.verify_ema(ema, branches, inference_steps, baked_guidance)
         if compression_scheduled:
             stage = compression.at(step)
             if stage != active_compression:
@@ -557,9 +587,6 @@ def _train(
                     frame_mask = prepared_noise[1]
                     aligned_clips += (~frame_mask[:, 0]).sum()
                 if generated_history is not None:
-                    if (dropout := ema.inherited_dropout()) is not None and generated_history.probability_at(step) > 0:
-                        scale = generated_history.guidance_scale
-                        validate_guidance_branches(dropout, 1.0 if scale is None else scale, "Inherited EMA history")
                     generated_context = generated_history.generate(x0, actions, prepared_noise[1], step=step)
                     if generated_context is not None:
                         generated_clips += generated_context.indices.numel()
@@ -721,6 +748,8 @@ def _train(
                 profile = None
 
         benchmark_result = None
+        if save_step:
+            evidence = branches.snapshot(inference_steps, baked_guidance)
         if run_validation or run_benchmark:
             with compression.benchmark(step, raw_model, ema.ema_model):
                 if run_validation:
@@ -732,7 +761,7 @@ def _train(
                     if val_ema_loss is not None:
                         metrics["val_ema_loss"] = round(val_ema_loss, 6)
                 if run_benchmark:
-                    benchmark_result = evaluation.evaluate(model, ema, rt)
+                    benchmark_result = evaluation.evaluate(model, ema, rt, evidence=evidence)
                     metrics.update(benchmark_result.metrics)
 
         if metrics:
@@ -761,7 +790,7 @@ def _train(
                 checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
                 benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint,
                 cache_provenance=cache_provenance, effective_action_dropout=effective_dropout,
-                action_branch_counts=branches.state_dict(),
+                **evidence,
                 distillation_identity=distillation.identity if distillation is not None else None, run_id=run_id,
             )
             if rt.is_main:

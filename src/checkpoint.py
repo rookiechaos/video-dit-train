@@ -11,6 +11,7 @@ from src.benchmark_results import write_json
 from src.ema import EMAModel
 from src.pusht_provenance import checkpoint_run_dir
 from src.runtime import RuntimeContext, sync_device
+from src.training_resume import optimization_state_sha256
 
 
 _CHECKPOINT_ARTIFACT = re.compile(r"ckpt_(\d+)\.(pt|benchmark\.json)")
@@ -217,6 +218,7 @@ def save_checkpoint(
     effective_action_dropout: float | None = None,
     action_branch_counts: dict | None = None,
     distillation_identity: dict | None = None,
+    sampler_evidence: dict | None = None,
     run_id: str | None = None,
 ) -> None:
     xla = rt.device_type == "xla"
@@ -268,7 +270,7 @@ def save_checkpoint(
         if dmd is not None:
             state["dmd"] = dmd
         if exact_training is not None:
-            state["exact_training"] = exact_training
+            state["exact_training"] = {**exact_training, "optimization_sha256": optimization_state_sha256(state)}
         if cache_provenance is not None:
             state["cache_provenance"] = cache_provenance
         if action_branch_counts is not None:
@@ -280,6 +282,8 @@ def save_checkpoint(
                 state["ema_effective_action_dropout"] = inherited_dropout
         if distillation_identity is not None:
             state["distillation_identity"] = distillation_identity
+        if sampler_evidence is not None:
+            state["sampler_evidence"] = sampler_evidence
         if run_id is not None:
             state["run_id"] = run_id
         with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as staging:

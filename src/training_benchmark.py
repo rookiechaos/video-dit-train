@@ -15,14 +15,16 @@ from src.benchmark import (
     benchmark_required_horizon, build_quality_benchmark, resolve_benchmark_selection,
 )
 from src.benchmark_results import (
-    benchmark_record, benchmark_runtime, result_sha256, verify_result_binding, weights_sha256, write_json,
+    benchmark_record, benchmark_runtime, result_sha256, verify_training_report, weights_sha256, write_json,
 )
 from src.data import build_benchmark_dataset
+from src.distillation import validate_checkpoint_guidance, validate_distillation_resume
 from src.ema import EMAModel
 from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
 from src.model import DiTConfig
 from src.pusht_provenance import checkpoint_run_dir
 from src.runtime import RuntimeContext
+from src.teacher_evidence import require_observed_branches
 
 
 def _model_settings(config: DiTConfig) -> tuple[str, tuple[str, int, int] | None]:
@@ -44,31 +46,25 @@ def _saved_protocol(record: dict) -> dict | None:
 def _verify_best_report(path: Path, checkpoint: dict, best: dict) -> None:
     """Discard a stale best if the checkpoint no longer reproduces its original sidecar."""
     record = checkpoint["benchmark"]
-    if "result_sha256" not in record:
-        return
     saved = json.loads(path.with_suffix(".benchmark.json").read_bytes())
-    weights = best.get("weights", "model")
-    if (not isinstance(saved, dict) or not isinstance(saved.get("protocol"), dict)
-            or saved["step"] != best["step"] or saved["split"] != "val"
-            or saved["weights"] != weights or _saved_protocol(saved) != _saved_protocol(record)
-            or saved.get("selection") != record.get("selection")
-            or saved["metrics"][best["metric"]] != best["value"]):
+    weights, selection, _ = verify_training_report(saved, checkpoint)
+    policy = selection or resolve_benchmark_selection({}, record["protocol"])
+    if (record.get("diagnostic_reason") or saved["step"] != best["step"] or weights != best.get("weights", "model")
+            or policy["metric"] != best["metric"] or saved["metrics"][best["metric"]] != best["value"]):
         raise ValueError("The saved benchmark report disagrees with the best checkpoint.")
-    verify_result_binding(saved, checkpoint, weights_sha256(checkpoint[weights]))
 
 
 @dataclass
 class TrainingBenchmark:
     benchmark: QualityBenchmark
     selection: dict[str, str]
-    explicit_selection: bool
     runtime: dict
     best: dict | None = None
+    diagnostic_reason: str | None = None
 
     @property
-    def saved_selection(self) -> dict[str, str] | None:
-        # Preserve the report format used before configurable checkpoint selection.
-        return self.selection if self.explicit_selection else None
+    def branch_scale(self) -> float:
+        return self.benchmark.guidance_scale if self.benchmark.guidance_mode == "cfg" else 1.0
 
     def restore_best(
         self, previous: dict, resume: Path, out_dir: Path, model_cfg: DiTConfig, saved_model: dict, resume_step: int,
@@ -81,6 +77,9 @@ class TrainingBenchmark:
         if "runtime" in previous and previous["runtime"] != self.runtime:
             return
         previous_selection = previous.get("selection") or resolve_benchmark_selection({}, protocol)
+        if (best.get("weights", "model") != self.selection["weights"]
+                or best.get("metric") != self.selection["metric"] or best.get("split") != "val"):
+            return
         settings = _model_settings(model_cfg)
         if self.selection != previous_selection or settings != _model_settings(DiTConfig.from_mapping(saved_model)):
             return
@@ -106,24 +105,35 @@ class TrainingBenchmark:
                     or recorded.get("weights", "model") != best.get("weights", "model")):
                 return
             _verify_best_report(path, candidate, best)
+            validate_distillation_resume(candidate, None)
+            validate_checkpoint_guidance(
+                candidate, model_cfg, self.branch_scale, "Inherited best", weights_key=self.selection["weights"],
+            )
         except (OSError, RuntimeError, KeyError, TypeError, ValueError, EOFError, UnpicklingError) as exc:
             if best.get("sha256"):
                 raise ValueError(f"Inherited best checkpoint has changed: {path}.") from exc
             return
-        self.best = {**best, "checkpoint": os.path.relpath(path.resolve(), out_dir.resolve())}
-        if self.explicit_selection:
-            self.best["weights"] = self.selection["weights"]
+        self.best = {**best, "checkpoint": os.path.relpath(path.resolve(), out_dir.resolve()), "weights": self.selection["weights"]}
 
-    def evaluate(self, model: torch.nn.Module, ema: EMAModel, rt: RuntimeContext) -> BenchmarkResult:
-        if self.selection["weights"] == "ema" and (dropout := ema.inherited_dropout()) is not None:
-            scale = self.benchmark.guidance_scale if self.benchmark.guidance_mode == "cfg" else 1.0
-            validate_guidance_branches(dropout, scale, "Inherited EMA benchmark")
-        selected = ema.ema_model if self.selection["weights"] == "ema" else model
+    def evaluate(self, model: torch.nn.Module, ema: EMAModel, rt: RuntimeContext, *, evidence: dict) -> BenchmarkResult:
+        weights = self.selection["weights"]
+        scale = self.branch_scale
+        self.diagnostic_reason = None
+        try:
+            if weights == "ema" and (dropout := ema.inherited_dropout()) is not None:
+                validate_guidance_branches(dropout, scale, "Inherited EMA benchmark")
+            require_observed_branches(evidence, weights, conditional=scale != 0, null=scale != 1)
+        except ValueError as exc:
+            # Early scores can still be replayed, but cannot win checkpoint selection.
+            self.diagnostic_reason = str(exc)
+            if rt.is_main:
+                print(f"[Benchmark] Diagnostic only. {exc}")
+        selected = ema.ema_model if weights == "ema" else model
         return self.benchmark.evaluate_cases(selected, rt)
 
     def checkpoint_state(self, path: Path, step: int, result: BenchmarkResult | None) -> dict:
         """Include the current score before saving the weights that earned it."""
-        if result is not None:
+        if result is not None and self.diagnostic_reason is None:
             metric = self.selection["metric"]
             score = result.metrics[metric]
             # A finite short-horizon score cannot rescue a failed rollout elsewhere in the report.
@@ -133,15 +143,13 @@ class TrainingBenchmark:
                 # A rollback can reuse a filename, step and even a tied score with different weights.
                 self.best = {
                     "checkpoint": path.name, "step": step, "split": "val", "metric": metric,
-                    "value": score, "score_id": uuid4().hex,
+                    "value": score, "score_id": uuid4().hex, "weights": self.selection["weights"],
                 }
-                if self.explicit_selection:
-                    self.best["weights"] = self.selection["weights"]
-        state = {"protocol": self.benchmark.protocol, "best": self.best, "runtime": self.runtime}
+        state = {"protocol": self.benchmark.protocol, "best": self.best, "runtime": self.runtime, "selection": self.selection}
+        if result is not None and self.diagnostic_reason:
+            state["diagnostic_reason"] = self.diagnostic_reason
         # A save without an evaluation must never adopt a sidecar from another run.
         state["result_sha256"] = result_sha256(result.metrics, result.cases) if result is not None else None
-        if self.explicit_selection:
-            state["selection"] = self.selection
         return state
 
     def write_reports(
@@ -155,8 +163,10 @@ class TrainingBenchmark:
             del saved
             record = benchmark_record(
                 path, step, self.benchmark, result, rt, quantization=quantization,
-                weights=self.selection["weights"], weight_digest=digest, selection=self.saved_selection,
+                weights=self.selection["weights"], weight_digest=digest, selection=self.selection,
             )
+            if self.diagnostic_reason:
+                record["diagnostic_reason"] = self.diagnostic_reason
             if "synthetic" not in (self.benchmark.data_identity or {}):
                 source = cache_provenance or {}
                 record["training_split_verified"] = source.get("verified", False)
@@ -234,6 +244,5 @@ def build_training_benchmark(
         rt.world_size != 1 or rt.dist_strategy == "fsdp" or ema.ema_model is None
     ):
         raise ValueError("Training-time EMA benchmark selection requires one device with an on-device EMA.")
-    explicit = "selection_weights" in options or "selection_metric" in options
     runtime = {**benchmark_runtime(rt), "dist_strategy": rt.dist_strategy}
-    return TrainingBenchmark(benchmark, selection, explicit, runtime)
+    return TrainingBenchmark(benchmark, selection, runtime)

@@ -34,7 +34,7 @@ class BenchmarkIntegrityTest(TestCase):
             "model": {"in_channels": 1, "action_dim": 2, "spatial_size": 4, "num_frames": 4,
                       "hidden_dim": 16, "depth": 1, "num_heads": 2, "action_dropout": 0.0},
             "data": {"synthetic_samples": 4},
-            "train": {"batch_size": 2, "max_steps": 1, "val_batches": 1, "lr": 0.0,
+            "train": {"batch_size": 2, "max_steps": 1, "val_batches": 1, "lr": 1e-12,
                       "output_dir": str(self.run), "save_every": 1},
             "benchmark": {"enabled": True, "num_samples": 2, "context_frames": 2, "prediction_frames": 2,
                           "sampling_steps": 1, "seed": 2026000},
@@ -47,6 +47,34 @@ class BenchmarkIntegrityTest(TestCase):
 
     def replay(self):
         evaluate(["--checkpoint", str(self.checkpoint), "--check", "--rtol", "1", "--atol", "1"])
+
+    def test_default_policy_is_saved_with_the_training_score(self):
+        self.run_training()
+        state = torch.load(self.checkpoint, weights_only=True)
+        report = json.loads(self.report.read_bytes())
+        policy = {"weights": "model", "metric": "benchmark_latent_mse"}
+        self.assertEqual(state["benchmark"]["selection"], policy)
+        self.assertEqual(report["selection"], policy)
+        self.assertEqual(state["benchmark"]["best"]["weights"], "model")
+        self.replay()
+
+    def test_resume_and_replay_apply_the_same_report_metadata_checks(self):
+        self.run_training()
+        original = self.report.read_bytes()
+        for key, value in (("dtype", "torch.bfloat16"), ("quantization", "w8a8"),
+                           ("schema_version", 2), ("diagnostic_reason", "altered")):
+            with self.subTest(field=key):
+                report = json.loads(original)
+                target = report["runtime"] if key in ("dtype", "quantization") else report
+                target[key] = value
+                self.report.write_text(json.dumps(report), encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    self.replay()
+                fork = self.root / key
+                self.config["train"].update(output_dir=str(fork), max_steps=2)
+                self.run_training("--resume", str(self.checkpoint))
+                self.assertFalse((fork / "inherited_best").exists())
+                self.assertEqual(json.loads((fork / "best_benchmark.json").read_bytes())["step"], 2)
 
     def test_tolerance_only_applies_to_recomputed_floating_scores(self):
         self.run_training()
@@ -159,7 +187,7 @@ class BenchmarkIntegrityTest(TestCase):
         cfg = DiTConfig.from_mapping(self.config["model"])
         dataset = build_benchmark_dataset(self.config, cfg, "val", 0, 2)
         bench = build_quality_benchmark(self.config["benchmark"], dataset, cfg, 2)
-        training = TrainingBenchmark(bench, {"weights": "model", "metric": "benchmark_latent_mse"}, False, {})
+        training = TrainingBenchmark(bench, {"weights": "model", "metric": "benchmark_latent_mse"}, {})
         result = BenchmarkResult({"benchmark_latent_mse": 1.0, "benchmark_action_gap": float("nan")}, [])
         self.assertIsNone(training.checkpoint_state(self.checkpoint, 1, result)["best"])
 

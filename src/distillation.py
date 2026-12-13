@@ -13,7 +13,7 @@ from src.model import CausalVideoDiT, DiTConfig
 from src.noise import euler_timesteps
 from src.pusht_provenance import CheckpointSources, capture_checkpoint_sources
 from src.runtime import RuntimeContext
-from src.teacher_evidence import require_observed_branches
+from src.teacher_evidence import require_observed_branches, validate_sampler_evidence
 
 
 DEFAULT_TEACHER_SAMPLING_STEPS = 8
@@ -58,8 +58,13 @@ class VelocityDistillation:
 
 def validate_distillation_resume(checkpoint: Mapping, distillation: VelocityDistillation | None) -> None:
     """Protect a continuing distillation stage while allowing a new objective and legacy checkpoints."""
-    if "distillation_identity" not in checkpoint:
-        return
+    cfg = checkpoint["config"]
+    if "distillation_identity" in checkpoint:
+        _validate_teacher_identity(checkpoint, distillation)
+    validate_sampler_evidence(checkpoint, distilled_sampling_steps(cfg), distilled_guidance_scale(cfg))
+
+
+def _validate_teacher_identity(checkpoint: Mapping, distillation: VelocityDistillation | None) -> None:
     previous = checkpoint["distillation_identity"]
     recipe = checkpoint["config"].get("distillation")
     if not isinstance(previous, Mapping) or not isinstance(recipe, Mapping):
@@ -166,6 +171,15 @@ def inherited_sampler(full_cfg: Mapping) -> dict | None:
     return {"sampling_steps": distilled_sampling_steps(full_cfg), "guidance_scale": distilled_guidance_scale(full_cfg)}
 
 
+def post_training_sampler(checkpoint: Mapping) -> dict | None:
+    """Ordinary fine-tuning and DMD must start from an already trained sampler."""
+    sampler = inherited_sampler(checkpoint["config"])
+    if sampler and (sampler.get("sampling_steps") is not None or sampler.get("guidance_scale") is not None):
+        # Both --resume and --init-from use model weights for the student.
+        require_observed_branches(checkpoint, "model", conditional=True, null=False)
+    return sampler
+
+
 def is_standard_teacher(checkpoint: Mapping) -> bool:
     """Exclude generators and models with baked sampling policies from ordinary score targets."""
     cfg = checkpoint["config"]
@@ -205,6 +219,9 @@ def validate_checkpoint_guidance(
         raise ValueError(f"{context} requires a standard teacher with action_dropout and no baked sampling policy.")
     dropout = checkpoint_action_dropout(checkpoint, weights_key, model_cfg)
     validate_guidance_branches(dropout, scale, context)
+    if weights_key == "ema" and ema_history(checkpoint) == (0, "random"):
+        raise ValueError(f"{context} cannot use an EMA that has never been updated.")
+    require_observed_branches(checkpoint, weights_key, conditional=scale != 0.0, null=scale != 1.0)
 
 
 @torch.no_grad()

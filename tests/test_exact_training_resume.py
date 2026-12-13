@@ -13,11 +13,13 @@ import yaml
 
 from scripts.eval_benchmark import main as evaluate
 from src.runtime import NoOpScaler, RuntimeContext
+from src.training_resume import exact_schedule_steps, optimization_state_sha256
 from train import compute_loss, main
 
 
 _REPLAY_FIELDS = (
-    "model", "ema", "ema_updates", "ema_initialization", "action_branch_counts", "optimizer", "scheduler", "exact_training",
+    "model", "ema", "ema_updates", "ema_initialization", "action_branch_counts", "sampler_evidence",
+    "optimizer", "scheduler", "exact_training",
 )
 
 
@@ -195,7 +197,7 @@ class ExactTrainingResumeTest(TestCase):
         for field, message in (
             ("ema", "EMA weights"), ("ema_schedule", "EMA schedule"), ("scaler", "gradient scaler"),
             ("action_branch_counts", "action_branch_counts"), ("ema_updates", "ema_updates"),
-            ("ema_initialization", "ema_initialization"),
+            ("ema_initialization", "ema_initialization"), ("sampler_evidence", "sampler_evidence"),
         ):
             with self.subTest(field=field):
                 saved = self.read_checkpoint(self.root / "uninterrupted", 1)
@@ -207,6 +209,77 @@ class ExactTrainingResumeTest(TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.run_training(resume=checkpoint)
                 self.assertFalse(fork.exists())
+
+    def test_exact_resume_rejects_partial_optimizer_and_scheduler_before_writing(self):
+        self.config["train"]["max_steps"] = 3
+        self.run_training()
+        original, fork = self.root / "uninterrupted", self.root / "fork"
+        self.config["train"]["output_dir"] = str(fork)
+        checkpoint = self.root / "damaged.pt"
+        for field in ("parameter", "exp_avg_sq", "step", "counter", "last_epoch", "optimization_sha256"):
+            with self.subTest(field=field):
+                saved = self.read_checkpoint(original, 2)
+                group = saved["optimizer"]["param_groups"][0]
+                key = group["params"][group["param_names"].index("unpatch.weight")]
+                entries = saved["optimizer"]["state"]
+                if field == "parameter":
+                    del entries[key]
+                elif field == "counter":
+                    entries[key]["step"].add_(1)
+                elif field == "last_epoch":
+                    del saved["scheduler"][field]
+                elif field == "optimization_sha256":
+                    del saved["exact_training"][field]
+                else:
+                    del entries[key][field]
+                torch.save(saved, checkpoint)
+                with self.assertRaisesRegex(ValueError, "optimizer and scheduler"):
+                    self.run_training(resume=checkpoint)
+                self.assertFalse(fork.exists())
+
+    def test_exact_resume_accepts_skipped_updates_and_binds_the_dmd_optimizer(self):
+        self.config["train"]["max_steps"] = 2
+        self.config["benchmark"]["enabled"] = False
+        with patch("torch.nn.utils.clip_grad_norm_", return_value=torch.tensor(float("inf"))):
+            self.run_training()
+        original, fork = self.root / "uninterrupted", self.root / "fork"
+        self.assertFalse(self.read_checkpoint(original, 1)["optimizer"]["state"])
+        self.config["train"]["output_dir"] = str(fork)
+        self.run_training(resume=original / "ckpt_000001.pt")
+        resumed = self.read_checkpoint(fork, 2)
+        self.assertEqual(resumed["scheduler"]["last_epoch"], 1)
+        # A fake-score update can succeed while the corresponding student step is skipped.
+        saved = self.read_checkpoint(original, 1)
+        saved["dmd"] = {"optimizer": resumed["optimizer"]}
+        saved["exact_training"]["optimization_sha256"] = optimization_state_sha256(saved)
+        self.assertEqual(exact_schedule_steps(saved, 4), 2)
+        saved["dmd"]["optimizer"]["state"].popitem()
+        with self.assertRaisesRegex(ValueError, "optimizer and scheduler"):
+            exact_schedule_steps(saved, 4)
+
+    def test_v2_exact_resume_checks_required_fields_and_upgrades(self):
+        self.config["train"]["max_steps"] = 2
+        self.run_training()
+        original, fork = self.root / "uninterrupted", self.root / "fork"
+        saved = self.read_checkpoint(original, 1)
+        del saved["exact_training"]["optimization_sha256"], saved["sampler_evidence"]
+        saved["exact_training"]["version"] = 2
+        legacy = self.root / "legacy.pt"
+        torch.save(saved, legacy)
+        self.config["train"]["output_dir"] = str(fork)
+        self.run_training(resume=legacy)
+        actual, expected = self.read_checkpoint(fork, 2), self.read_checkpoint(original, 2)
+        for field in ("model", "ema", "optimizer", "scheduler", "exact_training", "action_branch_counts"):
+            self.assert_state_equal(actual[field], expected[field])
+        for field in ("optimizer", "scheduler"):
+            with self.subTest(field=field):
+                damaged = torch.load(legacy, map_location="cpu", weights_only=True)
+                if field == "optimizer":
+                    damaged["optimizer"]["state"].popitem()
+                else:
+                    del damaged["scheduler"]["last_epoch"]
+                with self.assertRaisesRegex(ValueError, "optimizer and scheduler"):
+                    exact_schedule_steps(damaged, 4)
 
     def test_legacy_exact_identity_is_checked_and_upgraded(self):
         self.config["train"]["max_steps"] = 2
@@ -221,10 +294,11 @@ class ExactTrainingResumeTest(TestCase):
         with self.assertRaisesRegex(ValueError, "runtime settings"):
             self.run_training(resume=legacy)
         exact["version"] = 1
-        del saved["ema_updates"], saved["ema_initialization"], saved["action_branch_counts"]
+        del exact["optimization_sha256"]
+        del saved["ema_updates"], saved["ema_initialization"], saved["action_branch_counts"], saved["sampler_evidence"]
         torch.save(saved, legacy)
         self.run_training(resume=legacy)
         actual, expected = self.read_checkpoint(fork, 2), self.read_checkpoint(original, 2)
-        self.assertEqual(actual["exact_training"]["version"], 2)
+        self.assertEqual(actual["exact_training"]["version"], 3)
         for field in ("model", "ema", "optimizer", "scheduler", "exact_training"):
             self.assert_state_equal(actual[field], expected[field])

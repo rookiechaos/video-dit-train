@@ -28,7 +28,7 @@ def _tiny_config(output_dir: Path) -> dict:
     return {
         "model": {
             "in_channels": 1, "action_dim": 2, "spatial_size": 4, "patch_size": 2, "num_frames": 4,
-            "hidden_dim": 16, "depth": 1, "num_heads": 2,
+            "hidden_dim": 16, "depth": 1, "num_heads": 2, "action_dropout": 0.0,
         },
         "data": {"synthetic_samples": 4},
         "train": {
@@ -90,7 +90,7 @@ class TrainingResumeTest(TestCase):
             root = Path(directory)
             recipe, run = root / "train.yaml", root / "run"
             config = _tiny_config(run)
-            config["train"].update(lr=0.0, max_steps=2)
+            config["train"].update(lr=1e-12, max_steps=2)
             config["benchmark"]["every"] = 1
             recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
             args = ["--config", str(recipe)]
@@ -305,7 +305,7 @@ class TrainingResumeTest(TestCase):
             output = root / "original"
             config = _tiny_config(output)
             config["model"]["num_frames"] = 8
-            config["train"]["lr"] = 0.0  # Equal scores keep the original best.
+            config["train"]["lr"] = 1e-12  # Keep float32 scores tied while completing a positive-LR update.
             config["benchmark"].update(three_block_rollout=True, every=1)
             recipe = root / "train.yaml"
             recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -315,6 +315,10 @@ class TrainingResumeTest(TestCase):
                 state = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 state["benchmark"]["protocol"]["version"] = 3
                 torch.save(state, checkpoint)
+                sidecar = checkpoint.with_suffix(".benchmark.json")
+                report = json.loads(sidecar.read_bytes())
+                report["protocol"]["version"] = 3
+                sidecar.write_text(json.dumps(report))
 
                 config["train"].update(max_steps=2, output_dir=str(output_alias / "resumed"))
                 recipe.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -332,7 +336,7 @@ class TrainingResumeTest(TestCase):
             root = Path(directory).resolve()
             source, fork = root / "source", root / "fork"
             config = _tiny_config(source)
-            config["train"].update(lr=0.0, save_every=1)
+            config["train"].update(lr=1e-12, save_every=1)
             config["benchmark"]["every"] = 2
 
             def train(out, steps, resume=None):

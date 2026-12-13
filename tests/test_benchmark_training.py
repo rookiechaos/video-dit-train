@@ -88,6 +88,34 @@ class TrainingTimingTest(unittest.TestCase):
         for name, order in orders.items():
             self.assertEqual(order, orders["dense_none"], name)
 
+    def test_matrix_requires_matching_cached_inputs_across_jobs(self):
+        source = yaml.safe_load((ROOT / "configs/cuda_compression.yaml").read_text())
+        source["data"]["data_dir"] = "cache"
+        plan = build_plan(source, Path("."), 1, 1)
+        run = {"device": "cpu", "dtype": "torch.float32", "data_replicas": 1, "world_size": 1, "run_id": "run"}
+        checkpoint = {
+            "step": 2, "scheduler": {"last_epoch": 2}, "run_id": "run",
+            "model": {"weight": torch.ones(1)}, "ema": {"weight": torch.ones(1)},
+        }
+        rows = [
+            dict(step=i, data_tokens=4096, step_time_ms=10, train_loss=1.2, grad_norm=2.0, val_loss=1.1, val_ema_loss=0.9)
+            for i in (1, 2)
+        ]
+        with self.assertRaisesRegex(ValueError, "cache fingerprints"):
+            measure(plan["dense_none"], run, rows, checkpoint)
+        splits = {"train/clips": "a" * 64, "val/clips": "b" * 64}
+        checkpoint["cache_provenance"] = {"current_manifest_sha256": "c" * 64, "split_sha256s": splits}
+        results = {name: measure(job, run, rows, checkpoint) for name, job in plan.items()}
+        self.assertEqual(results["dense_none"]["split_sha256s"], splits)
+        self.assertEqual(results["dense_none"]["cache_manifest_sha256"], "c" * 64)
+        for key in splits:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "fingerprints differ"):
+                changed = {**results["dense_w8a8"], "split_sha256s": {**splits, key: "d" * 64}}
+                compare({**results, "dense_w8a8": changed})
+        self.assertNotIn("throughput_ratio", results["dense_none"])
+        compare(results)
+        self.assertEqual(results["dense_w8a8"]["throughput_ratio"], 1)
+
     def test_tpu_microbatch_arms_drop_the_same_incomplete_update_per_replica(self):
         source = yaml.safe_load((ROOT / "configs/tpu_synthetic.yaml").read_text())
         source["data"]["synthetic_samples"] = 24
@@ -139,6 +167,10 @@ class TrainingTimingTest(unittest.TestCase):
         self.assertEqual(results["xla_all_8x1"]["scaling_efficiency"], 0.5)
         self.assertEqual(results["xla_all_4x2"]["scaling_efficiency"], 0.75)
         self.assertNotIn("scaling_efficiency", results["xla_1_8x1"])
+        for name, result in results.items():
+            result["split_sha256s"] = {"train/clips": ("a" if "_all_" in name else "b") * 64}
+        with self.assertRaisesRegex(ValueError, "fingerprints differ"):
+            compare(results)
 
     def test_cannot_label_full_attention_as_sparse(self):
         source = yaml.safe_load((ROOT / "configs/cuda_compression.yaml").read_text())

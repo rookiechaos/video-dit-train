@@ -30,7 +30,7 @@ from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import CachedEpisodeDataset
 from src.model import CausalVideoDiT, DiTConfig
 from src.pusht_provenance import (
-    SplitContents, load_cache_item, manifest_episodes, validate_clip_windows, validate_episode_files, verify_training_split,
+    SplitContents, load_cache_item, manifest_episodes, validate_clip_windows, validate_held_out, verify_training_split,
 )
 from src.runtime import cleanup_runtime, setup_runtime
 from src.sampling import forecast_latents, rollout_latents
@@ -43,14 +43,12 @@ def _validate_cache_splits(data_dir: Path, manifest: dict, contents: SplitConten
     episodes = manifest_episodes(manifest)
     if contents is None:
         contents = SplitContents()
-    for split in ("val", "test"):
-        validate_episode_files(data_dir, split, episodes[split], contents=contents)
+    validate_held_out(data_dir, manifest, episodes, contents, require_episodes=("val", "test"))
 
     # An evaluation-only cache may omit sliding clips. Check their provenance when present.
-    for split, membership in episodes.items():
-        clips = sorted(path for path in (data_dir / split).glob("clip_*.pt") if path.is_file())
-        if clips:
-            validate_clip_windows(clips, split, manifest, membership, contents=contents)
+    clips = sorted(path for path in (data_dir / "train").glob("clip_*.pt") if path.is_file())
+    if clips:
+        validate_clip_windows(clips, "train", manifest, episodes["train"], contents=contents)
     contents.check()
     return set(episodes["val"]) | set(episodes["test"])
 
@@ -219,15 +217,25 @@ def _run(args: argparse.Namespace) -> None:
 
     # Check every source before pairing any candidate with the reference protocol.
     verified, policies, identities = {}, {}, {}
+    score_frames = None
     for checkpoint in checkpoints:
         identities[checkpoint] = checkpoint.stat()
         state = load_cache_item(checkpoint)
+        if score_frames is None:
+            reference = (state.get("benchmark") or {}).get("protocol") or state["config"].get("benchmark") or {}
+            score_frames = reference.get("context_frames", 4) + reference.get("prediction_frames", 8)
         verified[checkpoint] = verify_training_split(
             checkpoint, state, manifest_sha256, held_out, allow_unverified=args.allow_unverified_splits, contents=contents,
+            score_frames=score_frames,
         )
-        policies[checkpoint] = (
-            dict(state["config"].get("benchmark") or {}), (state.get("benchmark") or {}).get("selection"),
-        )
+        settings = dict(state["config"].get("benchmark") or {})
+        record = state.get("benchmark") or {}
+        if (selection := record.get("selection")) is not None:
+            settings.update(selection_weights=selection["weights"], selection_metric=selection["metric"])
+        elif "result_sha256" in record or "selection_metric" in settings:
+            # These checkpoints predate persisted defaults but already used model weights in training.
+            settings.setdefault("selection_weights", "model")
+        policies[checkpoint] = settings
         del state
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{output_dir.name}.", dir=output_dir.parent) as work:
@@ -239,15 +247,12 @@ def _run(args: argparse.Namespace) -> None:
         selected, selected_snapshot, best_key = None, None, None
         for index, checkpoint in enumerate(checkpoints):
             output = validation / f"{index:03d}_{checkpoint.stem}.json"
-            settings, saved_selection = policies[checkpoint]
-            default_weights = saved_selection["weights"] if saved_selection is not None else (
-                "model" if "selection_metric" in settings else "ema"
-            )
+            settings = policies[checkpoint]
             if args.weights is not None:
                 settings["selection_weights"] = args.weights
             if args.selection_metric is not None:
                 settings["selection_metric"] = args.selection_metric
-            weights = benchmark_selection_weights(settings, default_weights=default_weights)
+            weights = benchmark_selection_weights(settings, default_weights="ema")
             if val_selection is not None and weights != val_selection["weights"]:
                 raise ValueError("All validation candidates must use the same selection weights. Set --weights to override.")
             directory = Path(work) / f"candidate_{index}"

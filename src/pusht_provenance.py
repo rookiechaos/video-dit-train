@@ -67,12 +67,18 @@ def _frame_hashes(item: dict, path: Path) -> bytes:
     return bytes(hashes)
 
 
+def _window_key(sequence: bytes) -> tuple[int, str]:
+    return len(sequence) // _FRAME_BYTES, hashlib.sha256(sequence).hexdigest()
+
+
 class SplitContents:
     """Index whole training windows and held-out trajectories during the existing cache scan."""
 
     def __init__(self, train_frames: int | None = None):
         self.train_frames = train_frames
         self.training: set[tuple[int, str]] = set()
+        self.training_sequences: set[bytes] = set()
+        self._raw_training: set[bytes] = set()
         self._held_out: dict[str, set[bytes]] = {"val": set(), "test": set()}
         self._window_hashes: dict[int, set[str]] = {}
         self._files: dict[str, dict[str, bytes]] = {}
@@ -93,7 +99,10 @@ class SplitContents:
             length = self.train_frames or len(sequence) // _FRAME_BYTES
             if len(sequence) < _FRAME_BYTES * length:
                 raise ValueError(f"Cached training clip {path} is shorter than the model window.")
-            self.training.add((length, hashlib.sha256(sequence[:_FRAME_BYTES * length]).hexdigest()))
+            self._raw_training.add(sequence)
+            window = sequence[:_FRAME_BYTES * length]
+            self.training.add(_window_key(window))
+            self.training_sequences.add(window)
         else:
             other = "test" if split == "val" else "val"
             if len(sequence) >= 2 * _FRAME_BYTES and sequence in self._held_out[other]:
@@ -114,7 +123,20 @@ class SplitContents:
         self._fingerprints = result.copy()
         return result
 
-    def check(self, training: Iterable[tuple[int, str]] | None = None) -> None:
+    def recover_sequences(self, windows: frozenset[tuple[int, str]]) -> set[bytes]:
+        """Recover ordered frame hashes for v2 checkpoints only from matching training prefixes."""
+        recovered = set()
+        for length in {length for length, _ in windows}:
+            for sequence in self._raw_training:
+                prefix = sequence[:_FRAME_BYTES * length]
+                if _window_key(prefix) in windows:
+                    recovered.add(prefix)
+        return recovered
+
+    def check(
+        self, training: Iterable[tuple[int, str]] | None = None, *, score_frames: int | None = None,
+        sequences: Iterable[bytes] | None = None,
+    ) -> None:
         # Never infer leakage from a shared frame. Match a complete training window at any offset.
         for length, digest in self.training if training is None else training:
             if length < 2:
@@ -123,11 +145,29 @@ class SplitContents:
                 width = _FRAME_BYTES * length
                 self._window_hashes[length] = {
                     hashlib.sha256(sequence[start:start + width]).hexdigest()
-                    for sequences in self._held_out.values() for sequence in sequences
+                    for held_out_sequences in self._held_out.values() for sequence in held_out_sequences
                     for start in range(0, len(sequence) - width + 1, _FRAME_BYTES)
                 }
             if digest in self._window_hashes[length]:
                 raise ValueError("A complete training window matches held-out latent/action content under another episode ID.")
+        if score_frames is None:
+            return
+        if type(score_frames) is not int or score_frames < 2:
+            raise ValueError("A benchmark needs at least one history and one forecast frame.")
+        # The first forecast is scored even when a longer rollout follows. A differing tail
+        # must not hide a copy of the entire scored prefix at any offset in a training clip.
+        width = score_frames * _FRAME_BYTES
+        prefixes = {
+            split: {sequence[:width] for sequence in items if len(sequence) >= width}
+            for split, items in self._held_out.items()
+        }
+        if prefixes["val"] & prefixes["test"]:
+            raise ValueError("Validation and test contain identical scored latent/action prefixes.")
+        held_out = prefixes["val"] | prefixes["test"]
+        for sequence in self.training_sequences if sequences is None else sequences:
+            for start in range(0, len(sequence) - width + 1, _FRAME_BYTES):
+                if sequence[start:start + width] in held_out:
+                    raise ValueError("A training window matches held-out scored latent/action content.")
 
 
 def manifest_episodes(manifest: dict, *, require_test: bool = True) -> dict[str, dict[int, dict]]:
@@ -252,30 +292,44 @@ class CheckpointSources:
     verified: bool = False
     training_windows: frozenset[tuple[int, str]] = frozenset()
     split_sha256s: tuple[tuple[str, str], ...] = ()
+    training_sequences: frozenset[bytes] = frozenset()
+
+    def sequences_for(self, contents: SplitContents) -> frozenset[bytes]:
+        if len(self.training_sequences) == len(self.training_windows):
+            return self.training_sequences
+        return self.training_sequences | contents.recover_sequences(self.training_windows)
 
     def check(
         self, manifest_sha256: str | None, held_out: set[int], contents: SplitContents | None = None,
-    ) -> None:
+        *, score_frames: int | None = None,
+    ) -> bool:
+        """Reject known conflicts and report whether enough evidence exists for shorter forecasts."""
         if overlap := held_out.intersection(self.train_episode_ids):
             raise ValueError(f"Checkpoint {self.path} trained on held-out episodes {sorted(overlap)}.")
         if manifest_sha256 is not None and self.manifest_sha256s - {manifest_sha256}:
             raise ValueError(f"Checkpoint {self.path} was trained with a different PushT cache manifest.")
-        if contents is not None:
-            contents.check(self.training_windows)
-            if manifest_sha256 is not None and self.split_sha256s:
-                observed = contents.fingerprints()
-                for split, digest in self.split_sha256s:
-                    if split in observed and digest != observed[split]:
-                        raise ValueError(f"Cached {split} content differs from checkpoint {self.path}.")
+        if contents is None:
+            return True
+        sequences = self.sequences_for(contents)
+        contents.check(self.training_windows, score_frames=score_frames, sequences=sequences)
+        if manifest_sha256 is not None and self.split_sha256s:
+            observed = contents.fingerprints()
+            for split, digest in self.split_sha256s:
+                if split in observed and digest != observed[split]:
+                    raise ValueError(f"Cached {split} content differs from checkpoint {self.path}.")
+        if score_frames is None or len(sequences) == len(self.training_windows):
+            return True
+        missing = self.training_windows.difference(map(_window_key, sequences))
+        return all(length <= score_frames for length, _ in missing)
 
 
 def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSources:
     """Use the state already loaded for training, or the launcher record for legacy weights."""
     path = Path(path).resolve()
-    windows, fingerprints = [], {}
+    windows, fingerprints, sequences = [], {}, frozenset()
     if "cache_provenance" in state:
         record = state["cache_provenance"]
-        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] not in (1, 2):
+        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] not in (1, 2, 3):
             raise ValueError(f"Unsupported cache provenance in {path}.")
         digests = record.get("manifest_sha256s")
         episodes = record.get("train_episode_ids")
@@ -300,6 +354,17 @@ def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSo
         if not legacy and ("current_manifest_sha256" not in record or (verified and not current)
                            or (current and (not windows or "train/clips" not in fingerprints))):
             raise ValueError(f"Incomplete split content provenance in {path}.")
+        if record["version"] == 3:
+            frames = record.get("train_window_frames")
+            if not isinstance(frames, list) or any(
+                not isinstance(item, str) or not re.fullmatch(r"(?:[0-9a-f]{64})+", item) for item in frames
+            ):
+                raise ValueError(f"Invalid ordered frame provenance in {path}.")
+            sequences = frozenset(bytes.fromhex(item) for item in frames)
+            keys = set(map(_window_key, sequences))
+            targets = set(map(tuple, windows))
+            if not keys <= targets or (verified and keys != targets):
+                raise ValueError(f"Ordered frame provenance does not match training windows in {path}.")
     else:
         # A relocated or replaced data_dir says nothing about what these weights saw.
         manifest = checkpoint_run_dir(path) / "run_manifest.json"
@@ -315,7 +380,7 @@ def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSo
             or any(not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d) for d in digests)):
         raise ValueError(f"Invalid cache manifest digest in the training record for {path}.")
     return CheckpointSources(path, frozenset(digests), frozenset(episodes), verified,
-                             frozenset(map(tuple, windows)), tuple(fingerprints.items()))
+                             frozenset(map(tuple, windows)), tuple(fingerprints.items()), sequences)
 
 
 def _held_out(membership: dict[str, dict[int, dict]]) -> set[int]:
@@ -351,6 +416,36 @@ def _observed_episodes(files: Iterable[Path], split: str, contents: SplitContent
     return observed
 
 
+def _observed_held_out(cache: Path, contents: SplitContents) -> set[int]:
+    held_out = set()
+    for split in ("val", "test"):
+        observed = set()
+        for directory, pattern in ((cache / split, "clip_*.pt"), (cache / "episodes" / split, "episode_*.pt")):
+            observed.update(_observed_episodes((p for p in directory.glob(pattern) if p.is_file()), split, contents))
+        if overlap := observed & held_out:
+            raise ValueError(f"Validation and test share episode IDs {sorted(overlap)} in {cache}.")
+        held_out.update(observed)
+    return held_out
+
+
+def validate_held_out(
+    cache: Path, manifest: dict, membership: dict[str, dict[int, dict]], contents: SplitContents,
+    *, require_clips: tuple[str, ...] = (), require_episodes: tuple[str, ...] = (),
+) -> None:
+    """Scan both staged splits, including a test split that was absent at training time."""
+    for split in ("val", "test"):
+        clips = sorted(p for p in (cache / split).glob("clip_*.pt") if p.is_file())
+        full = (cache / "episodes" / split).is_dir()
+        if split not in membership:
+            if clips or (full and any((cache / "episodes" / split).glob("episode_*.pt"))):
+                raise ValueError(f"The cache contains {split} data outside the declared manifest splits.")
+            continue
+        if clips or split in require_clips:
+            validate_clip_windows(clips, split, manifest, membership[split], contents=contents)
+        if full or split in require_episodes:
+            validate_episode_files(cache, split, membership[split], contents=contents)
+
+
 def _training_split(
     dataset: CachedVideoActionDataset, contents: SplitContents,
 ) -> tuple[str | None, set[int], set[int]]:
@@ -360,38 +455,21 @@ def _training_split(
     record = _split_manifest(cache)
     if record is None:
         episodes = _observed_episodes(dataset.files, "train", contents)
-        held_out = set()
-        # Validation loss still consumes held-out clips when periodic benchmarks are disabled.
-        for split in ("val", "test"):
-            observed = set()
-            for directory, pattern in ((cache / split, "clip_*.pt"), (cache / "episodes" / split, "episode_*.pt")):
-                observed.update(_observed_episodes((p for p in directory.glob(pattern) if p.is_file()), split, contents))
-            if overlap := observed & held_out:
-                raise ValueError(f"Validation and test share episode IDs {sorted(overlap)} in {cache}.")
-            held_out.update(observed)
+        held_out = _observed_held_out(cache, contents)
         if overlap := episodes & held_out:
             raise ValueError(f"Training cache {cache} contains held-out episodes {sorted(overlap)}.")
         return None, episodes, held_out
     manifest, digest = record
     membership = manifest_episodes(manifest, require_test=False)
     episodes = validate_clip_windows(dataset.files, "train", manifest, membership["train"], contents=contents)
-    for split in ("val", "test"):
-        clips = sorted(p for p in (cache / split).glob("clip_*.pt") if p.is_file())
-        full = (cache / "episodes" / split).is_dir()
-        if split not in membership:
-            if clips or (full and any((cache / "episodes" / split).glob("episode_*.pt"))):
-                raise ValueError(f"The cache contains {split} data outside the declared manifest splits.")
-            continue
-        if clips or split == "val":
-            validate_clip_windows(clips, split, manifest, membership[split], contents=contents)
-        if full:
-            validate_episode_files(cache, split, membership[split], contents=contents)
+    validate_held_out(cache, manifest, membership, contents, require_clips=("val",))
     return digest, episodes, _held_out(membership)
 
 
 def training_cache_provenance(
     dataset: CachedVideoActionDataset, *, parents: Iterable[CheckpointSources | str | Path | None] = (),
     benchmark_enabled: bool = False, allow_unverified: bool = False, training_frames: int | None = None,
+    score_frames: int | None = None,
 ) -> dict | None:
     """Capture actual training episodes, including sources of resumed, initialized or teacher weights."""
     # Standalone provenance checks can take paths. Training passes sources captured at weight load.
@@ -405,7 +483,7 @@ def training_cache_provenance(
     # Euler, DMD and self-rollout recipes can supervise a prefix shorter than the model capacity.
     contents = SplitContents(training_frames if training_frames is not None else dataset.m_cfg.num_frames)
     current_digest, episodes, held_out = _training_split(dataset, contents)
-    contents.check()
+    contents.check(score_frames=score_frames)
     digests = {current_digest} if current_digest is not None else set()
     verified = current_digest is not None
     # Even an intermediate run without a manifest must retain known conflicts from its parents.
@@ -413,22 +491,25 @@ def training_cache_provenance(
         same_manifest = current_digest is not None and parent.manifest_sha256s == {current_digest}
         if benchmark_enabled or same_manifest:
             # Do not select a best checkpoint on trajectories already seen by a parent.
-            parent.check(current_digest, held_out, contents)
+            parent.check(current_digest, held_out, contents, score_frames=score_frames)
         digests.update(parent.manifest_sha256s)
         episodes.update(parent.train_episode_ids)
         contents.training.update(parent.training_windows)
+        contents.training_sequences.update(parent.sequences_for(contents))
         verified = verified and parent.verified and same_manifest
+    verified = verified and len(contents.training_sequences) == len(contents.training)
     if benchmark_enabled and dataset.files and digests and not verified and not allow_unverified:
         raise ValueError("Cannot verify the training split of every source before benchmark selection. "
                          "Use --allow-unverified-splits for an exploratory run.")
     if not digests and not episodes and not contents.training:
         return None
     return {
-        "version": 2,
+        "version": 3,
         "current_manifest_sha256": current_digest,
         "manifest_sha256s": sorted(digests),
         "train_episode_ids": sorted(episodes),
         "train_window_sha256s": [list(pair) for pair in sorted(contents.training)],
+        "train_window_frames": [sequence.hex() for sequence in sorted(contents.training_sequences)],
         "split_sha256s": contents.fingerprints(),
         "verified": verified,
     }
@@ -436,22 +517,32 @@ def training_cache_provenance(
 
 def verify_training_split(
     checkpoint: Path, state: dict, manifest_sha256: str, held_out: set[int], *, allow_unverified: bool,
-    contents: SplitContents | None = None,
+    contents: SplitContents | None = None, score_frames: int | None = None,
 ) -> bool:
     """Reject known conflicts even when legacy weights without evidence are allowed."""
     sources = capture_checkpoint_sources(checkpoint, state)
-    sources.check(manifest_sha256, held_out, contents)
-    if not sources.verified and not allow_unverified:
+    complete = sources.check(manifest_sha256, held_out, contents, score_frames=score_frames)
+    if contents is not None:
+        # An unbound test representation must be checked against the validation data
+        # actually used for selection. A matching manifest alone only proves ID membership.
+        observed = contents.fingerprints()
+        bound = dict(sources.split_sha256s)
+        if any(key.startswith("test/") and key not in bound for key in observed):
+            complete = complete and any(
+                key.startswith("val/") and (not bound or key in bound) for key in observed
+            )
+    verified = sources.verified and complete
+    if not verified and not allow_unverified:
         raise ValueError(
-            f"Cannot verify the training split of {checkpoint}. Supply the original run_manifest.json "
-            "for legacy baseline checkpoints or use --allow-unverified-splits to record an unverified evaluation."
+            f"Cannot verify the training split of {checkpoint}. Stage the original validation data and any "
+            "legacy training clips or run_manifest.json, or use --allow-unverified-splits for exploratory evaluation."
         )
-    return sources.verified
+    return verified
 
 
 def benchmark_split_metadata(
     checkpoint: Path, state: dict, data_dir: str, dataset: CachedVideoActionDataset | CachedEpisodeDataset,
-    *, allow_unverified: bool,
+    *, allow_unverified: bool, score_frames: int | None = None,
 ) -> dict:
     """Bind the evaluator's actual cache to the training record, independently of protocol pairing."""
     if not data_dir:
@@ -459,22 +550,33 @@ def benchmark_split_metadata(
     cache = Path(data_dir)
     record = _split_manifest(cache)
     contents = SplitContents()
+    if score_frames is None:
+        score_frames = dataset.frames if isinstance(dataset, CachedEpisodeDataset) else dataset.m_cfg.num_frames
     if record is None:
         sources = capture_checkpoint_sources(checkpoint, state)
-        if sources.train_episode_ids or sources.training_windows:
-            observed = _observed_episodes(dataset.files, dataset.split, contents)
-            sources.check(None, observed, contents)
+        observed = _observed_held_out(cache, contents)
+        sources.check(None, observed, contents, score_frames=score_frames)
         if sources.manifest_sha256s and not allow_unverified:
             raise ValueError("A checkpoint with cache provenance requires the evaluation cache_manifest.json.")
         return {"training_split_verified": False}
 
     manifest, digest = record
     membership = manifest_episodes(manifest, require_test=dataset.split == "test")
-    if isinstance(dataset, CachedEpisodeDataset):
-        validate_episode_files(cache, dataset.split, membership[dataset.split], contents=contents)
-    else:
-        validate_clip_windows(dataset.files, dataset.split, manifest, membership[dataset.split], contents=contents)
+    from_episodes = isinstance(dataset, CachedEpisodeDataset)
+    validate_held_out(
+        cache, manifest, membership, contents,
+        require_episodes=(dataset.split,) if from_episodes else (),
+        require_clips=() if from_episodes else (dataset.split,),
+    )
+    # Older v2 records contain only whole-window digests. Reconstruct shorter spans
+    # when matching training clips are still available, including after relocation.
+    provenance = state.get("cache_provenance")
+    if isinstance(provenance, dict) and provenance.get("version") == 2:
+        clips = sorted(p for p in (cache / "train").glob("clip_*.pt") if p.is_file())
+        if clips:
+            validate_clip_windows(clips, "train", manifest, membership["train"], contents=contents)
     verified = verify_training_split(
         checkpoint, state, digest, _held_out(membership), allow_unverified=allow_unverified, contents=contents,
+        score_frames=score_frames,
     )
     return {"cache_manifest_sha256": digest, "training_split_verified": verified}

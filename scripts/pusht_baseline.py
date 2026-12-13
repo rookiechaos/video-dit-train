@@ -133,7 +133,7 @@ def check_cache(cfg: dict, cache: Path) -> dict:
         if eligible < 2:
             raise ValueError(f"{split} needs complete held-out episodes and at least two with {required} frames.")
         summaries[split]["eligible_rollout_episodes"] = eligible
-    contents.check()
+    contents.check(score_frames=benchmark["context_frames"] + benchmark["prediction_frames"])
     return {"cache_manifest_sha256": manifest_sha, "cache_sha256": digest.hexdigest(), "splits": summaries}
 
 

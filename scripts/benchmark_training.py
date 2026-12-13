@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -84,6 +85,16 @@ def measure(job, run, records, checkpoint):
     if (checkpoint["run_id"] != run["run_id"] or checkpoint["step"] != total
             or checkpoint["scheduler"]["last_epoch"] != total):
         raise ValueError("Wrong checkpoint or skipped optimizer update.")
+    cache = checkpoint.get("cache_provenance")
+    identity = {}
+    if config["data"].get("data_dir"):
+        splits = cache.get("split_sha256s") if isinstance(cache, dict) else None
+        if (not isinstance(splits, dict) or not {"train/clips", "val/clips"} <= splits.keys()
+                or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value) for value in splits.values())):
+            raise ValueError("Missing or invalid cache fingerprints for the timing run.")
+        identity = {"cache_manifest_sha256": cache.get("current_manifest_sha256"), "split_sha256s": splits}
+    elif cache is not None:
+        raise ValueError("The synthetic timing run unexpectedly used cached data.")
     model = DiTConfig.from_mapping(config["model"])
     batch = train["batch_size"] * train["grad_accum"] * replicas
     tokens = batch * model.num_frames * (model.spatial_size // model.patch_size) ** 2
@@ -109,6 +120,7 @@ def measure(job, run, records, checkpoint):
     times = [row["step_time_ms"] for row in records[train["warmup_steps"]:]]
     rate = 1000 / statistics.mean(times)
     return {
+        **identity,
         "runtime": run, "global_batch": batch, "median_step_ms": statistics.median(times),
         "p95_step_ms": sorted(times)[math.ceil(0.95 * len(times)) - 1],
         "data_tokens_per_sec": rate * tokens, "clips_per_sec": rate * batch,
@@ -118,6 +130,11 @@ def measure(job, run, records, checkpoint):
 
 def compare(results):
     """Use a separate microbatch baseline for each TPU replica count."""
+    # A scaling comparison also spans the single-device and multi-device baselines.
+    baseline = next(iter(results.values()))
+    for name, result in results.items():
+        if any(result.get(key) != baseline.get(key) for key in ("cache_manifest_sha256", "split_sha256s")):
+            raise ValueError(f"Cache fingerprints differ between timing variants at {name}.")
     for name, result in results.items():
         workers = name.split("_")[1] if name.startswith("xla_") else None
         reference = results[f"xla_{workers}_4x2" if workers else "dense_none"]

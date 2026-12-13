@@ -16,10 +16,10 @@ from src.benchmark import (
     benchmark_required_horizon,
     benchmark_selection_weights,
     build_quality_benchmark,
-    resolve_benchmark_selection,
 )
-from src.benchmark_results import benchmark_record, verify_result_binding, weights_sha256, write_json
+from src.benchmark_results import benchmark_record, check_replay, verify_training_report, weights_sha256, write_json
 from src.data import build_benchmark_dataset
+from src.distributed_inputs import rank_inputs
 from src.distillation import (
     distilled_guidance_scale, distilled_sampling_steps, validate_checkpoint_guidance, validate_distillation_resume,
 )
@@ -31,25 +31,6 @@ from src.runtime import ULYSSES_QKV_PACK_BACKENDS, cleanup_runtime, launch_tpu, 
 
 
 _FORECAST_FIELDS = ("context_frames", "prediction_frames", "sampling_steps", "rollout_horizon", "batch_size", "seed")
-
-
-def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> None:
-    if expected is None or actual is None:
-        raise ValueError(f"Replay comparison requires a finite result at {field}.")
-    if isinstance(expected, dict) and isinstance(actual, dict) and expected.keys() == actual.keys():
-        for key, value in expected.items():
-            check_replay(value, actual[key], rtol=rtol, atol=atol, field=f"{field}.{key}")
-        return
-    if isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
-        for index, (value, replayed) in enumerate(zip(expected, actual)):
-            check_replay(value, replayed, rtol=rtol, atol=atol, field=f"{field}[{index}]")
-        return
-    if type(expected) is float and type(actual) is float:
-        if math.isfinite(expected) and math.isclose(actual, expected, rel_tol=rtol, abs_tol=atol):
-            return
-    elif type(expected) is type(actual) and expected == actual:
-        return
-    raise ValueError(f"Replay mismatch at {field}. Saved={expected!r}, replayed={actual!r}.")
 
 
 def _require_finite_scores(value, field: str) -> None:
@@ -127,42 +108,6 @@ def _test_settings_from_validation(protocol: dict) -> dict:
         "num_samples": len(case_ids),
         "seed": _test_seed(protocol["seed"]),
     }
-
-
-def _replay_weight_source(report: dict, benchmark_state: dict, protocol: dict) -> tuple[str, dict | None]:
-    weights = report["weights"]
-    if weights not in BENCHMARK_WEIGHTS:
-        raise ValueError("The saved benchmark report has an invalid weight source.")
-    selection = benchmark_state.get("selection")
-    if selection != report.get("selection"):
-        raise ValueError("The saved benchmark report and checkpoint disagree on selection settings.")
-    if selection is None and weights != "model":
-        raise ValueError("The default training benchmark uses model weights.")
-    if selection is not None:
-        if not isinstance(selection, dict):
-            raise ValueError("The checkpoint has invalid benchmark selection settings.")
-        resolved = resolve_benchmark_selection({
-            "selection_weights": selection.get("weights"),
-            "selection_metric": selection.get("metric"),
-        }, protocol)
-        if selection != resolved or weights != resolved["weights"]:
-            raise ValueError("The saved benchmark report has inconsistent selection settings and weights.")
-    return weights, selection
-
-
-def _verify_training_report(saved: dict, state: dict, weight_digest: str) -> None:
-    """Verify saved inputs exactly while still allowing cross-backend numerical replay."""
-    benchmark = state["benchmark"]
-    for field, value in (
-        ("schema_version", 1), ("step", state["step"]), ("split", "val"), ("protocol", benchmark["protocol"]),
-    ):
-        check_replay(saved[field], value, rtol=0, atol=0, field=field)
-    if "runtime" in benchmark:
-        # Compare the training metadata to the checkpoint, not the replay machine.
-        for field, value in benchmark["runtime"].items():
-            if field != "dist_strategy":
-                check_replay(saved["runtime"][field], value, rtol=0, atol=0, field=f"runtime.{field}")
-    verify_result_binding(saved, state, weight_digest)
 
 
 def _eval_tpu_worker(_index: int, argv: tuple[str, ...]) -> None:
@@ -285,23 +230,18 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             if saved_protocol is None:
                 raise ValueError(f"Checkpoint {checkpoint_path} does not contain a replay protocol.")
             saved = json.loads(report_path.read_text(encoding="utf-8"))
-            if not isinstance(saved, dict) or not isinstance(saved.get("runtime", {}), dict):
-                raise ValueError("Expected a saved training benchmark report.")
-            weight_source, selection = _replay_weight_source(saved, benchmark_state, saved_protocol)
+            weight_source, selection, weight_digest = verify_training_report(saved, state)
             if args.weights is not None and args.weights != weight_source:
                 raise ValueError(f"--check uses the saved {weight_source!r} weight source.")
-            check_replay(
-                saved.get("runtime", {}).get("quantization", "none"), model_cfg.quantization,
-                rtol=args.rtol, atol=args.atol, field="runtime.quantization",
-            )
         else:
+            if (policy := benchmark_state.get("selection")) is not None:
+                benchmark_cfg["selection_weights"] = policy["weights"]
             weight_source = args.weights or benchmark_selection_weights(benchmark_cfg)
         weights = state.get(weight_source)
         if not isinstance(weights, dict) or not weights:
             raise ValueError(f"Checkpoint {checkpoint_path} has no {weight_source!r} weights.")
-        weight_digest = weights_sha256(weights)
-        if args.check:
-            _verify_training_report(saved, state, weight_digest)
+        if not args.check:
+            weight_digest = weights_sha256(weights)
         if saved_protocol is not None:
             benchmark_cfg.update({field: saved_protocol[field] for field in _FORECAST_FIELDS if field in saved_protocol})
             benchmark_cfg["guidance_mode"] = saved_protocol.get("guidance_mode", "conditional")
@@ -359,6 +299,7 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
         )
         split_metadata = benchmark_split_metadata(
             checkpoint_path, state, cfg["data"].get("data_dir", ""), dataset,
+            score_frames=options.get("context_frames", 4) + options.get("prediction_frames", 8),
             allow_unverified=args.allow_unverified_splits or (args.check and not saved.get("training_split_verified")),
         )
         if reference_manifest is not None and reference_manifest != split_metadata.get("cache_manifest_sha256"):
@@ -403,6 +344,9 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             accelerator="tpu" if use_xla else "auto",
         )
         try:
+            with rank_inputs(rt, "evaluation inputs") as inputs:
+                inputs.update(protocol=benchmark.protocol, weights=weight_source, digest=weight_digest,
+                              split=split_metadata, model=model_options)
             raw_model = CausalVideoDiT(model_cfg)
             raw_model.load_state_dict(weights)
             raw_model.set_sequence_parallel(rt)
@@ -420,6 +364,8 @@ def main(argv=None, *, tpu_worker: bool = False) -> None:
             weight_digest=weight_digest, quantization=model_cfg.quantization, selection=selection,
         )
         report.update(split_metadata)
+        if args.check and "diagnostic_reason" in benchmark_state:
+            report["diagnostic_reason"] = benchmark_state["diagnostic_reason"]
         _require_finite_scores(report["metrics"], "metrics")
         _require_finite_scores(report["cases"], "cases")
         if args.kv_cache:

@@ -20,7 +20,9 @@ from src.benchmark import benchmark_required_horizon
 from src.benchmark_results import weights_sha256, write_json
 from src.checkpoint_snapshot import snapshot_checkpoint
 from src.data import build_benchmark_dataset
-from src.distillation import distilled_guidance_scale, distilled_sampling_steps
+from src.distillation import (
+    distilled_guidance_scale, distilled_sampling_steps, validate_checkpoint_guidance, validate_distillation_resume,
+)
 from src.model import DiTConfig
 from src.pusht_provenance import benchmark_split_metadata
 
@@ -75,7 +77,7 @@ def _build_config(source_config: dict, args: argparse.Namespace, *, source: tupl
             # Avoid training three arms before discovering an unusable held-out split.
             benchmark_split_metadata(
                 *source, template["data"].get("data_dir", ""), dataset,
-                allow_unverified=args.allow_unverified_splits,
+                allow_unverified=args.allow_unverified_splits, score_frames=2 * BLOCK_FRAMES,
             )
         available.append(len(dataset))
     num_samples = min(num_samples, *available)
@@ -168,6 +170,10 @@ def _compare_snapshot(args: argparse.Namespace, source: Path, snapshot: Path, di
         raise ValueError("The source checkpoint must have metadata for four-step Euler distillation.")
     if any(not isinstance(state.get(key), dict) or not state[key] for key in ("model", "ema")):
         raise ValueError("The source checkpoint must contain both model and EMA weights.")
+    validate_distillation_resume(state, None)
+    model_cfg = DiTConfig.from_mapping(config["model"])
+    for weights in ("model", "ema"):
+        validate_checkpoint_guidance(state, model_cfg, 1.0, "History comparison", weights_key=weights)
     base = _build_config(config, args, source=(snapshot, state))
     del state
     output.mkdir(parents=True, exist_ok=False)

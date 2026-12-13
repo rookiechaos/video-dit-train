@@ -1,5 +1,5 @@
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 import json
@@ -228,6 +228,114 @@ class PushTProvenanceTest(TestCase):
             main(["--config", str(recipe)])
         self.assertFalse((self.root / "run").exists())
 
+    def test_short_forecast_cannot_match_a_training_subwindow_even_on_an_episode_only_copy(self):
+        cache = self.make_cache("short")
+        self.config["benchmark"].update(context_frames=1, prediction_frames=2, rollout_horizon=2)
+        self.config["data"] = {"data_dir": str(cache)}
+        self.config["train"]["output_dir"] = str(self.root / "run")
+        config = DiTConfig.from_mapping(self.config["model"])
+        training = CachedVideoActionDataset(str(cache), "train", 0, config)
+        # The first three held-out frames occur at offset one of a four-frame training clip.
+        item = torch.load(training.files[0], weights_only=True)
+        item["latent"][:, 1:] = 2
+        torch.save(item, training.files[0])
+        with self.assertRaisesRegex(ValueError, "training window matches held-out scored"):
+            check_cache(self.config, cache)
+        recipe = self.root / "config.yaml"
+        recipe.write_text(yaml.safe_dump(self.config))
+        runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+        with (
+            patch("train.setup_runtime", return_value=runtime), redirect_stdout(StringIO()),
+            self.assertRaisesRegex(ValueError, "training window matches held-out scored"),
+        ):
+            main(["--config", str(recipe), "--allow-unverified-splits"])
+        self.assertFalse((self.root / "run").exists())
+
+        # A longer, non-overlapping validation run may have been scored before the shorter protocol.
+        provenance = training_cache_provenance(training, benchmark_enabled=True, score_frames=4)
+        path = self.root / "model.pt"
+        parent = capture_checkpoint_sources(path, {"cache_provenance": provenance})
+        inherited = training_cache_provenance(training, parents=(parent,), training_frames=2)
+        val = CachedEpisodeDataset(str(cache), "val", 3, config)
+        for split in ("train", "val", "test"):
+            (cache / split).rename(self.root / split)
+        for record in (provenance, inherited):
+            with self.assertRaisesRegex(ValueError, "training window matches held-out scored"):
+                benchmark_split_metadata(path, {"cache_provenance": record}, str(cache), val, allow_unverified=True)
+        torch.save({"cache_provenance": inherited, "config": self.config}, path)
+        options = Namespace(checkpoint=[path], data_dir=cache, output_dir=self.root / "reports",
+                            allow_unverified_splits=True)
+        with (
+            patch("scripts.eval_pusht._run_benchmark") as evaluate,
+            self.assertRaisesRegex(ValueError, "training window matches held-out scored"),
+        ):
+            evaluate_pusht(options)
+        evaluate.assert_not_called()
+
+    def test_v2_shorter_forecasts_need_matching_training_clips_to_reconstruct_frame_hashes(self):
+        cache = self.make_cache("v2")
+        config = DiTConfig.from_mapping(self.config["model"])
+        train = CachedVideoActionDataset(str(cache), "train", 0, config)
+        legacy = training_cache_provenance(train)
+        legacy.pop("train_window_frames")
+        legacy["version"] = 2
+        val = CachedEpisodeDataset(str(cache), "val", 3, config)
+        args = (self.root / "model.pt", {"cache_provenance": legacy}, str(cache), val)
+        self.assertTrue(benchmark_split_metadata(*args, allow_unverified=False)["training_split_verified"])
+        (cache / "train").rename(self.root / "train")
+        with self.assertRaisesRegex(ValueError, "Cannot verify the training split"):
+            benchmark_split_metadata(*args, allow_unverified=False)
+        self.assertFalse(benchmark_split_metadata(*args, allow_unverified=True)["training_split_verified"])
+
+    def test_deferred_test_checks_scored_prefixes_against_original_validation(self):
+        cache = self.make_cache("deferred")
+        config = DiTConfig.from_mapping(self.config["model"])
+        train = CachedVideoActionDataset(str(cache), "train", 0, config)
+        (cache / "test").rename(self.root / "test")
+        detached = (cache / "episodes" / "test").rename(self.root / "test_episodes")
+        state = {"cache_provenance": training_cache_provenance(train, benchmark_enabled=True, score_frames=3)}
+        detached.rename(cache / "episodes" / "test")
+        test = CachedEpisodeDataset(str(cache), "test", 6, config)
+        args = (self.root / "model.pt", state, str(cache), test)
+        item = torch.load(test.files[0], weights_only=True)
+        item["latent"][:, :2] = 2
+        torch.save(item, test.files[0])
+        checked = benchmark_split_metadata(*args, allow_unverified=False, score_frames=3)
+        self.assertTrue(checked["training_split_verified"])
+        item["latent"][:, 2] = 2
+        torch.save(item, test.files[0])
+        with self.assertRaisesRegex(ValueError, "identical scored"):
+            benchmark_split_metadata(*args, allow_unverified=True, score_frames=3)
+        (cache / "episodes" / "val").rename(self.root / "val_episodes")
+        (cache / "val").rename(self.root / "val")
+        with self.assertRaisesRegex(ValueError, "Cannot verify the training split"):
+            benchmark_split_metadata(*args, allow_unverified=False, score_frames=3)
+        self.assertFalse(benchmark_split_metadata(*args, allow_unverified=True, score_frames=3)["training_split_verified"])
+
+    def test_generic_test_cli_rejects_deferred_validation_copies_even_with_override(self):
+        cache = self.make_cache("deferred")
+        (cache / "test").rename(self.root / "test")
+        detached = (cache / "episodes" / "test").rename(self.root / "test_episodes")
+        self.config["data"] = {"data_dir": str(cache)}
+        output = self.root / "run"
+        self.config["train"]["output_dir"] = str(output)
+        self.config["model"]["action_dropout"] = 0.0
+        recipe = self.root / "config.yaml"
+        recipe.write_text(yaml.safe_dump(self.config))
+        runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
+        with patch("train.setup_runtime", return_value=runtime), redirect_stdout(StringIO()):
+            main(["--config", str(recipe)])
+        detached.rename(cache / "episodes" / "test")
+        item = torch.load(cache / "episodes" / "val" / "episode_000002.pt", weights_only=True)
+        torch.save({**item, "episode_index": 4}, cache / "episodes" / "test" / "episode_000004.pt")
+        errors = StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit):
+            evaluate_benchmark([
+                "--checkpoint", str(output / "ckpt_000001.pt"), "--split", "test", "--allow-unverified-splits",
+                "--test-settings-from", str(output / "ckpt_000001.benchmark.json"),
+            ])
+        self.assertIn("Validation and test contain identical", errors.getvalue())
+
     def test_training_membership_and_contents_follow_renamed_ancestor_windows_at_episode_offsets(self):
         parent = self.make_cache("parent")
         child = self.make_cache("child")
@@ -298,7 +406,7 @@ class PushTProvenanceTest(TestCase):
         cfg = DiTConfig.from_mapping(self.config["model"])
         record = training_cache_provenance(CachedVideoActionDataset(str(cache), "train", 0, cfg))
         path = self.root / "model.pt"
-        self.assertEqual(record["version"], 2)
+        self.assertEqual(record["version"], 3)
         legacy = {"version": 1, "verified": True, "manifest_sha256s": record["manifest_sha256s"],
                   "train_episode_ids": record["train_episode_ids"]}
         self.assertTrue(capture_checkpoint_sources(path, {"cache_provenance": legacy}).verified)
@@ -306,6 +414,9 @@ class PushTProvenanceTest(TestCase):
             partial = {k: v for k, v in record.items() if k != key}
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "split content provenance"):
                 capture_checkpoint_sources(path, {"cache_provenance": partial})
+        for frames in (None, [], ["0" * 64]):
+            with self.subTest(frames=frames), self.assertRaisesRegex(ValueError, "frame provenance"):
+                capture_checkpoint_sources(path, {"cache_provenance": {**record, "train_window_frames": frames}})
         manifest = cache / "cache_manifest.json"
         manifest.write_text(json.dumps({"schema_version": 1, "preprocessing": {}}))
         with self.assertRaisesRegex(ValueError, "must declare its splits"):
@@ -395,7 +506,8 @@ class PushTProvenanceTest(TestCase):
         cache = self.make_cache("cache")
         fingerprint = check_cache(self.config, cache)["cache_manifest_sha256"]
         self.config["data"] = {"data_dir": str(cache)}
-        self.config["train"].update(lr=0.0, save_every=1)  # Keep the first score tied across resumes.
+        self.config["model"]["action_dropout"] = 0.0
+        self.config["train"].update(lr=1e-12, save_every=1)  # Keep the first score tied across resumes.
         self.config["benchmark"].update(every=1, selection_weights="model")
         runtime = RuntimeContext(torch.device("cpu"), "cpu", torch.float32, NoOpScaler(), False, "none", 0, 0, 1)
 

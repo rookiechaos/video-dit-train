@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from src.benchmark import BenchmarkResult, QualityBenchmark
+from src.benchmark import BENCHMARK_WEIGHTS, BenchmarkResult, QualityBenchmark, resolve_benchmark_selection
 from src.runtime import RuntimeContext
 
 
@@ -57,6 +57,79 @@ def verify_result_binding(saved: dict, checkpoint: dict, weight_digest: str) -> 
     if "result_sha256" in benchmark or "weights_sha256" in saved:
         if saved.get("weights_sha256") != weight_digest:
             raise ValueError("The saved benchmark weights_sha256 does not match the selected checkpoint weights.")
+
+
+def check_replay(expected, actual, *, rtol: float, atol: float, field: str) -> None:
+    if expected is None or actual is None:
+        raise ValueError(f"Replay comparison requires a finite result at {field}.")
+    if isinstance(expected, dict) and isinstance(actual, dict) and expected.keys() == actual.keys():
+        for key, value in expected.items():
+            check_replay(value, actual[key], rtol=rtol, atol=atol, field=f"{field}.{key}")
+        return
+    if isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
+        for index, (value, replayed) in enumerate(zip(expected, actual)):
+            check_replay(value, replayed, rtol=rtol, atol=atol, field=f"{field}[{index}]")
+        return
+    if type(expected) is float and type(actual) is float:
+        if math.isfinite(expected) and math.isclose(actual, expected, rel_tol=rtol, abs_tol=atol):
+            return
+    elif type(expected) is type(actual) and expected == actual:
+        return
+    raise ValueError(f"Replay mismatch at {field}. Saved={expected!r}, replayed={actual!r}.")
+
+
+def _replay_weight_source(report: dict, benchmark_state: dict, protocol: dict) -> tuple[str, dict | None]:
+    weights = report["weights"]
+    if weights not in BENCHMARK_WEIGHTS:
+        raise ValueError("The saved benchmark report has an invalid weight source.")
+    selection = benchmark_state.get("selection")
+    if selection != report.get("selection"):
+        raise ValueError("The saved benchmark report and checkpoint disagree on selection settings.")
+    if selection is None and weights != "model":
+        raise ValueError("The default training benchmark uses model weights.")
+    if selection is not None:
+        if not isinstance(selection, dict):
+            raise ValueError("The checkpoint has invalid benchmark selection settings.")
+        resolved = resolve_benchmark_selection({
+            "selection_weights": selection.get("weights"),
+            "selection_metric": selection.get("metric"),
+        }, protocol)
+        if selection != resolved or weights != resolved["weights"]:
+            raise ValueError("The saved benchmark report has inconsistent selection settings and weights.")
+    return weights, selection
+
+
+def verify_training_report(saved: dict, state: dict) -> tuple[str, dict | None, str]:
+    """Verify saved inputs exactly while still allowing cross-backend numerical replay."""
+    if not isinstance(saved, dict) or not isinstance(saved.get("runtime", {}), dict):
+        raise ValueError("Expected a saved training benchmark report.")
+    benchmark = state["benchmark"]
+    weights, selection = _replay_weight_source(saved, benchmark, benchmark["protocol"])
+    if saved.get("diagnostic_reason") != benchmark.get("diagnostic_reason"):
+        raise ValueError("The benchmark report disagrees with the checkpoint's selection eligibility.")
+    tensors = state.get(weights)
+    if not isinstance(tensors, dict) or not tensors:
+        raise ValueError(f"Checkpoint has no {weights!r} weights.")
+    check_replay(
+        saved.get("runtime", {}).get("quantization", "none"), state["config"]["model"].get("quantization", "none"),
+        rtol=0, atol=0, field="runtime.quantization",
+    )
+    for field, value in (
+        ("schema_version", 1), ("step", state["step"]), ("split", "val"), ("protocol", benchmark["protocol"]),
+    ):
+        check_replay(saved[field], value, rtol=0, atol=0, field=field)
+    if "runtime" in benchmark:
+        # Compare the training metadata to the checkpoint, not the replay machine.
+        check_replay(
+            saved["runtime"].get("ulysses_qkv_pack", "torch"), benchmark["runtime"].get("ulysses_qkv_pack", "torch"),
+            rtol=0, atol=0, field="runtime.ulysses_qkv_pack",
+        )
+        for field, value in benchmark["runtime"].items():
+            if field != "dist_strategy":
+                check_replay(saved["runtime"][field], value, rtol=0, atol=0, field=f"runtime.{field}")
+    weight_digest = weights_sha256(tensors)
+    verify_result_binding(saved, state, weight_digest)
+    return weights, selection, weight_digest
 
 
 def write_json(path: Path, data) -> None:

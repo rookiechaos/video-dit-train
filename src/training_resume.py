@@ -1,4 +1,5 @@
 import hashlib
+import json
 import platform
 import random
 from collections.abc import Mapping
@@ -10,7 +11,7 @@ from src.data import benchmark_data_identity
 from src.runtime import RuntimeContext
 
 
-_EXACT_VERSION = 2
+_EXACT_VERSION = 3
 _LEGACY_IDENTITY_KEYS = ("device", "dtype", "torch_version", "inputs_sha256")
 
 
@@ -69,22 +70,72 @@ def _training_config(cfg: dict) -> dict:
     return {**cfg, "train": train}
 
 
+def optimization_state_sha256(state: dict) -> str:
+    """Bind initialized AdamW entries and scheduler state without copying the moments to CPU."""
+    def describe_tensor(value: torch.Tensor) -> dict:
+        if not isinstance(value, torch.Tensor):
+            raise TypeError("Unexpected optimizer metadata.")
+        # AdamW step counters are scalars. Moment values stay in the checkpoint tensors.
+        layout = {"shape": list(value.shape), "dtype": str(value.dtype)}
+        if value.ndim == 0:
+            layout["value"] = value.item()
+        return layout
+
+    metadata = {"optimizer": state["optimizer"], "scheduler": state["scheduler"]}
+    if state.get("dmd") is not None:
+        metadata["dmd_optimizer"] = state["dmd"]["optimizer"]
+    encoded = json.dumps(metadata, default=describe_tensor, sort_keys=True, allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _validate_optimization_state(state: dict, exact: dict) -> None:
+    try:
+        if exact["version"] >= 3:
+            # Parameters that have never produced a gradient legitimately have no state.
+            if exact["optimization_sha256"] != optimization_state_sha256(state):
+                raise ValueError("Optimization state changed.")
+            return
+
+        # Earlier exact runs used a single AdamW group and a fully connected gradient graph.
+        scheduler = state["scheduler"]
+        updates = scheduler["last_epoch"]
+        if (type(updates) is not int or not 0 <= updates <= state["step"]
+                or scheduler["_step_count"] != updates + 1
+                or not {"base_lrs", "_last_lr", "lr_lambdas"} <= scheduler.keys()):
+            raise ValueError("Incomplete legacy scheduler.")
+        optimizers = [state["optimizer"]]
+        if state.get("dmd") is not None:
+            optimizers.append(state["dmd"]["optimizer"])
+        for index, optimizer in enumerate(optimizers):
+            group, = optimizer["param_groups"]
+            entries = optimizer["state"]
+            # Every update may have been skipped, independently for the fake score.
+            if (entries or (index == 0 and updates)) and set(group["params"]) != entries.keys():
+                raise ValueError("Incomplete legacy optimizer.")
+            if any(not {"step", "exp_avg", "exp_avg_sq"} <= entry.keys() for entry in entries.values()):
+                raise ValueError("Incomplete legacy AdamW moments.")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("Exact resume requires complete, matching optimizer and scheduler state.") from exc
+
+
 def exact_schedule_steps(state: dict | None, configured_max: int) -> int:
     if state is None:
         return configured_max
     exact = state.get("exact_training")
     if (
-        not isinstance(exact, dict) or type(exact.get("version")) is not int or exact["version"] not in (1, _EXACT_VERSION)
+        not isinstance(exact, dict) or type(exact.get("version")) is not int or not 1 <= exact["version"] <= _EXACT_VERSION
         or type(exact.get("schedule_steps")) is not int or exact["schedule_steps"] < 1
     ):
         raise ValueError("Exact resume requires a checkpoint created with train.resume_mode: exact.")
     # The regular resume path can initialize missing optional state. That changes an exact run.
     if not state.get("ema"):
         raise ValueError("Exact resume requires the saved EMA weights.")
-    if exact["version"] == _EXACT_VERSION:
+    if exact["version"] >= 2:
         for field in ("action_branch_counts", "ema_updates", "ema_initialization"):
             if field not in state:
                 raise ValueError(f"Exact resume requires the saved {field} to preserve teacher eligibility.")
+    if exact["version"] >= 3 and "sampler_evidence" not in state:
+        raise ValueError("Exact resume requires the saved sampler_evidence to preserve distillation eligibility.")
     if state["config"]["train"].get("ema_half_life_clips") is not None and not state.get("ema_schedule"):
         raise ValueError("Exact resume requires the saved sample-based EMA schedule.")
     identity = exact.get("identity")
@@ -93,6 +144,7 @@ def exact_schedule_steps(state: dict | None, configured_max: int) -> int:
     if identity.get("device") == "cuda" and identity.get("dtype") == "torch.float16":
         if not state.get("scaler") or (state.get("dmd") is not None and not state["dmd"].get("scaler")):
             raise ValueError("Exact resume requires the saved FP16 gradient scaler state.")
+    _validate_optimization_state(state, exact)
     return exact["schedule_steps"]
 
 
@@ -134,7 +186,7 @@ def restore_exact_training(
 ) -> None:
     if _training_config(saved_config) != _training_config(current_config):
         raise ValueError("Exact resume needs the original training settings apart from output_dir and max_steps.")
-    # Check every field recorded by v1, then save the full v2 identity on the next step.
+    # Check every field recorded by v1, then save the full identity on the next step.
     if state["version"] == 1:
         identity = {key: identity[key] for key in _LEGACY_IDENTITY_KEYS}
     if state["identity"] != identity:
