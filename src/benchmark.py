@@ -10,10 +10,10 @@ from torch.utils.data import Dataset
 from src.counterfactual import COUNTERFACTUAL_METRICS, counterfactual_action_metrics
 from src.data import CachedEpisodeDataset, CachedVideoActionDataset, benchmark_data_identity, cache_file_version
 from src.distributed_inputs import rank_inputs
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
-from src.model import DiTConfig
+from src.inference.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_scale
+from src.models.dit import DiTConfig
 from src.runtime import RuntimeContext, all_reduce_sum, dispatch_xla_step, sync_device
-from src.sampling import Forecast, forecast_latents, rollout_growing_prefix, rollout_latents
+from src.inference.sampling import Forecast, forecast_latents, rollout_growing_prefix, rollout_latents
 
 
 BENCHMARK_DATA_IDENTITY_VERSION = 3

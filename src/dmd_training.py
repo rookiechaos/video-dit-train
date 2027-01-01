@@ -6,7 +6,7 @@ import torch
 
 from src.dmd import DMD
 from src.dmd_rollout import generate_dmd_rollout
-from src.model import CausalVideoDiT
+from src.models.dit import CausalVideoDiT
 from src.noise import SamplerAlignedNoise
 from src.runtime import RuntimeContext
 

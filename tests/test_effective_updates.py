@@ -31,7 +31,7 @@ class EffectiveUpdatesTest(TestCase):
                           "sampling_steps": 1},
         }
         mask = torch.tensor([True, False]).view(2, 1, 1)
-        with patch("src.training_loss.sample_action_drop_mask", return_value=mask):
+        with patch("src.objectives.flow_matching.sample_action_drop_mask", return_value=mask):
             self.teacher = self.train("teacher", 3)
 
     def train(self, name, steps):
@@ -52,7 +52,7 @@ class EffectiveUpdatesTest(TestCase):
                         objective = compute_loss(*args, **kwargs)
                         return objective * 0 if case == "zero_gradient" else objective
 
-                    with patch("train.compute_loss", side_effect=loss):
+                    with patch("src.training.batch.compute_loss", side_effect=loss):
                         state = torch.load(self.train(f"{mode}_{case}", 1), weights_only=True)
                     self.assertIsNone(state["benchmark"]["best"])
                     self.assertEqual(state["scheduler"]["last_epoch"], 1)
@@ -73,7 +73,7 @@ class EffectiveUpdatesTest(TestCase):
             rates.device_rates[1] = 0
             return rates
 
-        with patch("train.XlaLRSchedule", side_effect=schedule):
+        with patch("src.training.setup.XlaLRSchedule", side_effect=schedule):
             state = torch.load(self.train("device", 2), weights_only=True)
         self.assertEqual(state["scheduler"]["last_epoch"], 2)
         self.assertEqual(state["ema_updates"], 1)

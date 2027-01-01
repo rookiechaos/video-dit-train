@@ -18,18 +18,20 @@ sys.path.insert(0, str(ROOT))
 import torch
 import yaml
 
-from src.benchmark_results import weights_sha256
 from src.checkpoint import training_run_id
-from src.data import CachedVideoActionDataset
-from src.local_video import build_manifest, write_video
-from src.model import DiTConfig
-from src.runtime import RuntimeContext, cleanup_runtime, setup_runtime
-from src.training_config import load_recipe_yaml, validate_training_options
+from src.core.config import load_recipe_yaml, validate_training_options
+from src.core.hashing import file_sha256, weights_sha256
+from src.core.runtime import RuntimeContext, cleanup_runtime, setup_runtime
+from src.core.serialization import write_text_atomic
+from src.data import CachedVideoActionDataset, build_dataloader
+from src.evaluation.validation import check_validation_protocol, training_validation_protocol
+from src.data.local_video import build_manifest, write_video
+from src.models.dit import DiTConfig
 from src.training_probes import training_probes
 from src.training_resume import check_exact_identity, exact_schedule_steps, exact_training_identity, same_training_recipe
 from src.vae_training import best_vae_path, fit_vae, load_vae, validate_vae_settings
-from src.video_cache import (
-    ClipSettings, RGBClips, encode_clips, file_sha256, latent_frame_count, prepare_rgb, read_latent_manifest,
+from src.data.video_cache import (
+    ClipSettings, RGBClips, encode_clips, latent_frame_count, prepare_rgb, read_latent_manifest,
 )
 from train import main as train_dit
 
@@ -93,7 +95,7 @@ def _bound_cache(run: Path) -> dict | None:
     if parent is not None:
         data = torch.load(parent, map_location="cpu", weights_only=True, mmap=True)["config"]["data"]
     elif recipe.exists():
-        data = yaml.safe_load(recipe.read_bytes())["data"]
+        data = load_recipe_yaml(recipe.read_bytes())["data"]
     else:
         return None
     if not isinstance(data, dict) or not data.get("latent_sha256") or not isinstance(data.get("video_vae"), dict):
@@ -180,9 +182,13 @@ def _fit_dit(run: Path, model: DiTConfig, settings: dict, manifest: dict, resume
         if finished or probes is not None:
             # These paths can return or repair an artifact before train.py checks the identity.
             exact_schedule_steps(state, settings["max_steps"])
-            datasets = (CachedVideoActionDataset(recipe["data"]["data_dir"], split, 0, model)
-                        for split in ("train", "val"))
+            train_data = CachedVideoActionDataset(recipe["data"]["data_dir"], "train", 0, model)
+            val_loader, _ = build_dataloader(recipe, model, rt, split="val", exact_resume=True)
+            datasets = (train_data, val_loader.dataset)
             check_exact_identity(state["exact_training"], exact_training_identity(rt, datasets, None))
+            if "validation" in state:
+                protocol = training_validation_protocol(val_loader, recipe["train"], unconditional=True)
+                check_validation_protocol(state["validation"], protocol)
         if probes is not None:
             probes.resume_report(parent, state, run / "latents", finished=finished)
         if finished:
@@ -197,7 +203,7 @@ def _fit_dit(run: Path, model: DiTConfig, settings: dict, manifest: dict, resume
         archive = run / f"interrupted_dit_{uuid4().hex}"
         output.rename(archive)
         print(f"[Resume] Preserved pre-checkpoint logs at {archive}. Restarting DiT training.")
-    path.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")
+    write_text_atomic(path, yaml.safe_dump(recipe, sort_keys=False))
     train_dit(args)
     return output / f"ckpt_{settings['max_steps']:06d}.pt"
 
@@ -291,8 +297,8 @@ def main(argv=None):
     stages = ["all", "prepare", "vae", "encode", "dit"]
     # The standalone trainer does not depend on any post-training exporters.
     exporter = None
-    if find_spec("src.video_generation"):
-        exporter = import_module("src.video_generation")
+    if find_spec("src.inference.video_generation"):
+        exporter = import_module("src.inference.video_generation")
         exporter.add_arguments(parser)
         stages.append("sample")
     parser.add_argument("stage", choices=stages)

@@ -70,7 +70,7 @@ class SupervisedObjectivesTest(TestCase):
 
         with (
             patch.object(SamplerAlignedNoise, "apply", mixed),
-            patch("src.training_loss.temporal_delta_loss", side_effect=record),
+            patch("src.objectives.flow_matching.temporal_delta_loss", side_effect=record),
         ):
             path = self.train("mixed")
         metrics = json.loads((path.parent / "metrics.jsonl").read_text())
@@ -86,7 +86,7 @@ class SupervisedObjectivesTest(TestCase):
         self.cfg["model"]["action_dropout"] = 0.999
         self.cfg["benchmark"]["enabled"] = True
         dropped = torch.ones((2, 1, 1), dtype=torch.bool)
-        with patch("src.training_loss.sample_action_drop_mask", return_value=dropped):
+        with patch("src.objectives.flow_matching.sample_action_drop_mask", return_value=dropped):
             path = self.train("pairs", 3)
         state = torch.load(path, weights_only=True)
         self.assertEqual(state["action_branch_counts"], {
@@ -103,7 +103,7 @@ class SupervisedObjectivesTest(TestCase):
 
     def test_only_selected_microbatches_in_successful_updates_count(self):
         self.cfg["train"]["counterfactual_pair_prob"] = 0.5
-        with patch("train.torch.nn.utils.clip_grad_norm_", side_effect=[float("nan"), 1.0]):
+        with patch("torch.nn.utils.clip_grad_norm_", side_effect=[float("nan"), 1.0]):
             path = self.train("skip", 2)
         records = [json.loads(s) for s in (path.parent / "metrics.jsonl").read_text().splitlines()]
         self.assertEqual([r["counterfactual_pair_fraction"] for r in records], [0.5, 0.5])

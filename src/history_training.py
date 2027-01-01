@@ -4,11 +4,12 @@ import torch
 
 from src.distillation import validate_weight_tensors
 from src.ema import EMAModel
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
-from src.model import CausalVideoDiT, TemporalKVCache, sample_action_drop_mask
+from src.inference.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
+from src.inference.kv_cache import TemporalKVCache
+from src.models.dit import CausalVideoDiT, sample_action_drop_mask
 from src.noise import SamplerAlignedNoise
 from src.runtime import RuntimeContext
-from src.sampling import forecast_cached_block, forecast_latents
+from src.inference.sampling import forecast_cached_block, forecast_latents
 from src.teacher_evidence import ActionBranchCounts, require_observed_branches
 
 

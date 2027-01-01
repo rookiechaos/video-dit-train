@@ -1,8 +1,6 @@
 """Single-device video VAE training and deterministic reconstruction validation."""
 
 import copy
-import hashlib
-import json
 import math
 from pathlib import Path
 import re
@@ -11,7 +9,10 @@ from tempfile import TemporaryDirectory
 import torch
 from torch.utils.data import Dataset
 
-from src.video_vae import VideoVAE, vae_loss
+from src.evaluation.validation import (
+    evaluation_mode, vae_validation_indices as _validation_indices, vae_validation_protocol as _validation_protocol,
+)
+from src.models.video_vae import VideoVAE, vae_loss
 
 
 def best_vae_path(run: Path, ema_decay: float | None) -> Path:
@@ -178,23 +179,6 @@ def _batch(dataset: Dataset, indices: list[int], device: torch.device) -> torch.
     return rgb.to(device=device, dtype=torch.float32).div_(127.5).sub_(1.0)
 
 
-def _validation_indices(val: Dataset, settings: dict) -> list[int]:
-    limit = settings.get("val_batches")
-    count = len(val) if limit is None else min(len(val), settings["batch_size"] * limit)
-    return [i * len(val) // count for i in range(count)]
-
-
-def _validation_protocol(val: Dataset, settings: dict, source_sha256: str) -> dict:
-    """Identify selected clips by their ordered indices in the content-pinned RGB manifest."""
-    indices = _validation_indices(val, settings)
-    cases = json.dumps([source_sha256, "val", indices], separators=(",", ":")).encode()
-    return {
-        "selection": "evenly-spaced-v1", "split_size": len(val), "count": len(indices),
-        "cases_sha256": hashlib.sha256(cases).hexdigest(),
-        "score": "posterior-mean-rgb-l1-plus-temporal-l1-v1", "temporal_weight": settings["temporal_weight"],
-    }
-
-
 @torch.no_grad()
 def _validate(model: VideoVAE, val: Dataset, settings: dict, device: torch.device) -> tuple[float, float]:
     """Cover the full split evenly, weighting a partial final batch by its sample count."""
@@ -202,13 +186,11 @@ def _validate(model: VideoVAE, val: Dataset, settings: dict, device: torch.devic
     indices = _validation_indices(val, settings)
     count = len(indices)
     sums = torch.zeros(2, device=device)
-    was_training = model.training
-    model.eval()
-    for start in range(0, count, batch_size):
-        x = _batch(val, indices[start:start + batch_size], device)
-        _, metrics = vae_loss(x, *model(x, sample=False), kl_weight=0.0, temporal_weight=settings["temporal_weight"])
-        sums += x.shape[0] * torch.stack((metrics["reconstruction"], metrics["temporal"]))
-    model.train(was_training)
+    with evaluation_mode(model):
+        for start in range(0, count, batch_size):
+            x = _batch(val, indices[start:start + batch_size], device)
+            _, metrics = vae_loss(x, *model(x, sample=False), kl_weight=0.0, temporal_weight=settings["temporal_weight"])
+            sums += x.shape[0] * torch.stack((metrics["reconstruction"], metrics["temporal"]))
     reconstruction, temporal = (sums / count).tolist()
     return reconstruction, temporal
 

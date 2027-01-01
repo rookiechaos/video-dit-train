@@ -189,7 +189,7 @@ class VideoEMASelectionTest(VideoEMAFixture, TestCase):
             with self.assertRaises(SystemExit):
                 main(["encode", *self.args, "--vae-ema", "0.9"])
             self.assertFalse(cache.exists())
-            with patch("src.video_cache._latent_digest", return_value="0" * 64), self.assertRaises(SystemExit):
+            with patch("src.data.video_cache._latent_digest", return_value="0" * 64), self.assertRaises(SystemExit):
                 main(["all", "--resume", *self.args, *self.ema])
             self.assertFalse(cache.exists())
             main(["all", "--resume", *self.args, *self.ema])

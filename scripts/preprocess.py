@@ -13,8 +13,8 @@ import torch
 from torchvision import transforms
 from datasets import load_dataset
 from diffusers import AutoencoderKL
-from src.benchmark_results import weights_sha256
-from src.runtime import setup_runtime
+from src.core.hashing import weights_sha256
+from src.core.runtime import setup_runtime
 
 
 def to_rgb_pil(img_obj) -> Image.Image:

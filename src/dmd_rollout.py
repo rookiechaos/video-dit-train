@@ -1,6 +1,6 @@
 import torch
 
-from src.model import CausalVideoDiT
+from src.models.dit import CausalVideoDiT
 from src.noise import euler_timesteps
 
 

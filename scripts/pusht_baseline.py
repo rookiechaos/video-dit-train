@@ -18,12 +18,14 @@ import torch.nn.functional as F
 import yaml
 
 from src.benchmark import benchmark_required_horizon
-from src.benchmark_results import write_json
-from src.model import DiTConfig
-from src.pusht_provenance import (
+from src.core.config import read_training_recipe
+from src.core.hashing import file_sha256
+from src.core.runtime import sdpa_attention_context
+from src.core.serialization import write_json
+from src.models.dit import DiTConfig
+from src.data.pusht_provenance import (
     SplitContents, checkpoint_run_dir, manifest_episodes, score_windows, validate_clip_windows, validate_episode_files,
 )
-from src.runtime import sdpa_attention_context
 
 
 def _cache_options(cfg: dict) -> dict:
@@ -186,7 +188,7 @@ def _train(cfg: dict, config_path: Path, cache_info: dict, resume: Path | None) 
         write_json(output / "run_manifest.json", {
             "schema_version": 1,
             "config": cfg,
-            "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
+            "config_sha256": file_sha256(config_path),
             "cache": cache_info,
             "git_commit": _git("rev-parse", "HEAD"),
             "git_status": _git("status", "--porcelain"),
@@ -211,7 +213,7 @@ def main() -> None:
         parser.error("--resume is only available for the train stage.")
     try:
         config_path = (ROOT / args.config).resolve()
-        cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        cfg = read_training_recipe(config_path)
         for key in ("dataset_revision", "vae_revision"):
             if not re.fullmatch(r"[0-9a-f]{40}", cfg["pusht"][key]):
                 raise ValueError(f"pusht.{key} must be a full commit SHA.")

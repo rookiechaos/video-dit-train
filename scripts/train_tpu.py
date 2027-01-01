@@ -6,7 +6,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.runtime import launch_tpu
+from src.core.config import load_recipe_yaml, validate_training_recipe
+from src.core.runtime import launch_tpu
 
 
 def _train_worker(_index: int, train_args: tuple[str, ...]) -> None:
@@ -54,8 +55,11 @@ def main(argv: list[str] | None = None) -> None:
 
     config_path = args.config.resolve()
     try:
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        config = load_recipe_yaml(config_path.read_bytes())
+        if args.resume is not None:
+            config.pop("post_training", None)
+        validate_training_recipe(config, output_override=args.output_dir is not None)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     train_config = config.get("train") if isinstance(config, dict) else None
     if not isinstance(train_config, dict) or train_config.get("device") != "xla":

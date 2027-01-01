@@ -97,7 +97,7 @@ class ExactTrainingResumeTest(TestCase):
                 samples.append(actions.detach().clone())
             return compute_loss(model, latent, actions, *args, **kwargs)
 
-        with patch("train.compute_loss", side_effect=record_training_samples):
+        with patch("src.training.batch.compute_loss", side_effect=record_training_samples):
             self.run_training()
             self.assertEqual(len(samples), 8)
             expected_samples = torch.stack(samples[4:])

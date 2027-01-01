@@ -11,10 +11,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import yaml
 
+from src.noise import SamplerAlignedNoise
 from src.training_loss import compute_loss
 from src.training_objectives import counterfactual_pair_loss
 from train import main
@@ -37,13 +39,23 @@ def _run(rank: int, root: Path) -> None:
             observations[-1].extend((value.flow.detach().item(), value.effect.detach().item()))
             return value
 
+        apply_noise = SamplerAlignedNoise.apply
+
+        def select_by_replica(sampler, times, **kwargs):
+            # Rank 0 sees only plain clips. The other data replica aligns every clip.
+            # Both ranks of the ring see the same plain clips.
+            use_grid = mode == "none" and rank == 1
+            flags = torch.full((len(times),), use_grid, dtype=torch.bool, device=times.device)
+            return apply_noise(sampler, times, selected=flags, **kwargs)
+
         initialize = partial(
             dist.init_process_group, init_method=(root / f"store-{mode}").as_uri(),
             rank=rank, world_size=2, timeout=timedelta(seconds=45),
         )
         with (
             patch.object(dist, "init_process_group", initialize), redirect_stdout(StringIO()),
-            patch("train.compute_loss", primary), patch("train.counterfactual_pair_loss", paired),
+            patch.object(SamplerAlignedNoise, "apply", select_by_replica),
+            patch("src.training.batch.compute_loss", primary), patch("src.training.batch.counterfactual_pair_loss", paired),
         ):
             main(["--config", str(root / f"{mode}.yaml")])
         (root / f"{mode}-{rank}.json").write_text(json.dumps(observations))
@@ -66,7 +78,7 @@ class DistributedLossTest(unittest.TestCase):
                 "data": {"synthetic_samples": 8},
                 "train": {"output_dir": str(root / mode), "batch_size": 1, "max_steps": 3, "grad_accum": 2,
                           "log_every": 3, "lr": 0.001, "warmup_steps": 0, "val_batches": 1,
-                          "counterfactual_pair_prob": 1.0, "counterfactual_weight": 0.25,
+                          "df_sampler_match_prob": 0.5, "counterfactual_pair_prob": 1.0, "counterfactual_weight": 0.25,
                           "sequence_parallel": mode, "sequence_parallel_size": size},
                 "benchmark": {"enabled": False, "context_frames": 2, "prediction_frames": 2, "sampling_steps": 1},
             }
@@ -78,6 +90,7 @@ class DistributedLossTest(unittest.TestCase):
             records = [json.loads(line) for line in (root / mode / "metrics.jsonl").read_text().splitlines()]
             self.assertEqual([row["step"] for row in records if "train_loss" in row], [1, 3])
             for record in records:
+                self.assertEqual(record["sampler_aligned_clip_fraction"], 0.5 if mode == "none" else 0.0)
                 start = (record["step"] - 1) * 2
                 micros = [micro for rank in ranks for micro in rank[start:start + 2]]
                 loss, flow, effect = (sum(col) / len(micros) for col in zip(*micros, strict=True))

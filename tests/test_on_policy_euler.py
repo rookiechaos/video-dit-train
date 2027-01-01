@@ -83,7 +83,7 @@ class OnPolicyEulerTest(unittest.TestCase):
             teacher_sampling_steps=8, on_policy_euler_prob=1.0,
         )
         clean = torch.zeros_like(self.inputs[:2])
-        with patch("train.torch.randn_like", return_value=torch.full_like(clean, 3.0)):
+        with patch("torch.randn_like", return_value=torch.full_like(clean, 3.0)):
             loss = compute_loss(
                 student, clean, self.actions[:2], torch.float32, 0.0, 0.0,
                 distillation=distillation, prepared_noise=(self.times[:2], self.mask[:2]),

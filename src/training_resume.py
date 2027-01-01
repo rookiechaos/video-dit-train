@@ -1,16 +1,15 @@
-import hashlib
-import json
 import platform
 import random
-import re
 from collections.abc import Mapping
 
 import numpy as np
 import torch
 
-from src.data import benchmark_data_identity
-from src.runtime import RuntimeContext
-from src.training_config import comparable_training_options
+from src.core.config import comparable_training_options
+from src.core.hashing import json_sha256
+from src.core.runtime import RuntimeContext
+from src.data.identity import comparable_data_options, training_input_identity
+from src.evaluation.validation import check_validation_protocol
 
 
 _EXACT_VERSION = 3
@@ -45,37 +44,15 @@ def _numerical_runtime(rt: RuntimeContext) -> dict:
 
 def exact_training_identity(rt: RuntimeContext, datasets, teacher_sha256: str | None) -> dict:
     """Identify the runtime and file contents that an exact resume may reuse."""
-    digest = hashlib.sha256()
-    synthetic = {}
-    for dataset in datasets:
-        digest.update(f"{dataset.split}/{len(dataset)}\0".encode())
-        if dataset.is_synthetic:
-            # Probe both ends of the seed range without materializing the full training set.
-            indices = [0, len(dataset) - 1] if len(dataset) > 1 else [0]
-            synthetic[dataset.split] = benchmark_data_identity(dataset, indices, dataset.m_cfg.num_frames)
-        for path in dataset.files:
-            digest.update(path.name.encode())
-            with path.open("rb") as handle:
-                digest.update(hashlib.file_digest(handle, "sha256").digest())
-    if teacher_sha256 is not None:
-        # Match the legacy digest format without reopening the teacher path.
-        digest.update(bytes.fromhex(teacher_sha256))
     return {
         "device": rt.device_type, "dtype": str(rt.dtype), "torch_version": str(torch.__version__),
-        "inputs_sha256": digest.hexdigest(),
-        "runtime": _numerical_runtime(rt), "synthetic": synthetic,
+        "runtime": _numerical_runtime(rt), **training_input_identity(datasets, teacher_sha256),
     }
 
 
 def _training_config(cfg: dict) -> dict:
     train = comparable_training_options(cfg["train"])
-    data = cfg.get("data", {})
-    # Only content-addressed video caches may move. The launcher verifies the
-    # entire manifest, and exact resume separately hashes the actual split files.
-    if (data.get("data_dir") and isinstance(data.get("video_vae"), dict)
-            and re.fullmatch(r"[0-9a-f]{64}", str(data.get("latent_sha256", "")))
-            and re.fullmatch(r"[0-9a-f]{64}", str(data["video_vae"].get("vae_sha256", "")))):
-        data = {key: value for key, value in data.items() if key != "data_dir"}
+    data = comparable_data_options(cfg.get("data", {}))
     return {**cfg, "data": data, "train": {
         key: value for key, value in train.items() if key not in ("max_steps", "output_dir")
     }}
@@ -108,8 +85,7 @@ def optimization_state_sha256(state: dict) -> str:
     metadata = {"optimizer": state["optimizer"], "scheduler": state["scheduler"]}
     if state.get("dmd") is not None:
         metadata["dmd_optimizer"] = state["dmd"]["optimizer"]
-    encoded = json.dumps(metadata, default=describe_tensor, sort_keys=True, allow_nan=False)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    return json_sha256(metadata, compact=False, default=describe_tensor)
 
 
 def _validate_optimization_state(state: dict, exact: dict) -> None:
@@ -207,10 +183,16 @@ def restore_exact_training(
     *,
     identity: dict,
     consumed_batches: int,
+    saved_validation: dict | None = None,
+    current_validation: dict | None = None,
 ) -> None:
     if not same_training_recipe(saved_config, current_config):
         raise ValueError("Exact resume needs the original training settings and input identities.")
     check_exact_identity(state, identity)
+    if saved_validation is not None:
+        if current_validation is None:
+            raise ValueError("Missing current DiT validation protocol.")
+        check_validation_protocol(saved_validation, current_validation)
     if state["consumed_batches"] != consumed_batches or state["generators"].keys() != generators.keys():
         raise ValueError("The exact training cursor or random streams do not match this checkpoint.")
 

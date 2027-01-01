@@ -4,7 +4,7 @@ from math import isqrt
 
 import torch
 
-from src.model import CausalVideoDiT, DiTConfig
+from src.models.dit import CausalVideoDiT, DiTConfig
 
 
 def _parameter_counts(config: DiTConfig) -> tuple[int, int]:

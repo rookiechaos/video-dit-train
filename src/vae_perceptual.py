@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from src.benchmark_results import weights_sha256
+from src.core.hashing import weights_sha256
 
 
 class _LPIPSAlex:

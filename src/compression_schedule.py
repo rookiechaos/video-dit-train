@@ -4,9 +4,9 @@ from dataclasses import dataclass
 
 import torch
 
-from src.model import DiTConfig
+from src.models.dit import DiTConfig
 from src.quantization import QuantizedLinear
-from src.vsa import SpatialVSA
+from src.models.attention.vsa import SpatialVSA
 
 
 @dataclass(frozen=True)

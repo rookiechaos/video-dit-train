@@ -628,7 +628,7 @@ class PushTProvenanceTest(TestCase):
 
             with (
                 self.subTest(route=route), patch("train.setup_runtime", return_value=runtime),
-                patch("train.training_cache_provenance", side_effect=replace_parent), redirect_stdout(StringIO()),
+                patch("src.training.setup.training_cache_provenance", side_effect=replace_parent), redirect_stdout(StringIO()),
                 self.assertRaisesRegex(ValueError, "trained on held-out"),
             ):
                 main(args)

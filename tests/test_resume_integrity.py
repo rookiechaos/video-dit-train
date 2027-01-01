@@ -69,7 +69,7 @@ class ResumeIntegrityTest(TestCase):
             applied.append(optimizer.param_groups[0]["lr"])
             optimizer_step(optimizer, runtime)
 
-        with patch("train.optimizer_step", side_effect=observe):
+        with patch("src.training.optimizer.optimizer_step", side_effect=observe):
             resumed = self.train("resume", 8, "--resume", str(parent))
         full = self.train("full", 8)
 

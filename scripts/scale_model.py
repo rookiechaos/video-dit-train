@@ -6,8 +6,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import yaml
 
-from src.distillation import distilled_sampling_steps
-from src.model import DiTConfig
+from src.core.config import load_recipe_yaml, validate_training_template
+from src.objectives.distillation import distilled_sampling_steps
+from src.models.dit import DiTConfig
 from src.scaling import count_model_parameters, scale_model_config
 
 
@@ -20,10 +21,11 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-        if not isinstance(config, dict) or any(not isinstance(config.get(key), dict) for key in ("model", "train")):
-            raise ValueError("The base YAML must contain model and train mappings.")
-        base = DiTConfig.from_mapping(config["model"])
+        config = load_recipe_yaml(args.config.read_bytes())
+        # A new model cannot inherit sampler metadata from an old checkpoint.
+        config.pop("post_training", None)
+        validate_training_template(config)
+        base = DiTConfig(**config["model"])
         train_cfg = config["train"]
         if args.run_dir.resolve() == Path(train_cfg["output_dir"]).resolve():
             raise ValueError("--run-dir must differ from the base training output directory.")
@@ -34,8 +36,6 @@ def main() -> None:
         config["model"].update(hidden_dim=scaled.hidden_dim, depth=scaled.depth, num_heads=scaled.num_heads)
         train_cfg["output_dir"] = str(args.run_dir)
 
-        # Sampler metadata belongs to trained weights and cannot be transferred by resizing a recipe.
-        config.pop("post_training", None)
         # Only active Euler training warm-starts from a shape-matched teacher.
         training_distillation = {"distillation": config.get("distillation")}
         disable_warm_start = scaled != base and distilled_sampling_steps(training_distillation) is not None

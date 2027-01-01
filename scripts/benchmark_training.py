@@ -1,5 +1,6 @@
 """Measure synchronized flow-matching updates with the regular training entry points."""
 import argparse
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
@@ -14,13 +15,17 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.benchmark_results import write_json
-from src.model import DiTConfig
+from src.core.config import load_recipe_yaml, validate_training_recipe, validate_training_template
+from src.core.serialization import write_json
+from src.models.dit import DiTConfig
 
 
 def build_plan(source, output, warmup, steps, processes="1", flex=False):
     if warmup < 1 or steps < 1:
         raise ValueError("Warmup and measured steps must both be positive.")
+    # Do not mutate the caller's options when normalizing a legacy learning rate.
+    source = deepcopy(source)
+    validate_training_template(source)
     train = source["train"]
     if train.get("device", "auto") not in ("auto", "xla"):
         raise ValueError("Use train.device auto or xla.")
@@ -44,9 +49,10 @@ def build_plan(source, output, warmup, steps, processes="1", flex=False):
     plan = {}
 
     def add(name, model, batch, accumulation, workers="1"):
-        DiTConfig.from_mapping(model)
         settings = dict(shared, batch_size=batch, grad_accum=accumulation, output_dir=str(output / name))
-        plan[name] = {"processes": workers, "config": {"model": model, "train": settings, "data": data}}
+        recipe = {"model": model, "train": settings, "data": data}
+        validate_training_recipe(recipe)
+        plan[name] = {"processes": workers, "config": recipe}
 
     if xla:
         # Both microbatch layouts must start the next epoch at the same update.
@@ -162,7 +168,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     output = args.output_dir.resolve()
     try:
-        plan = build_plan(yaml.safe_load(args.config.read_text()), output, args.warmup_steps,
+        plan = build_plan(load_recipe_yaml(args.config.read_bytes()), output, args.warmup_steps,
                           args.steps, args.processes, args.flex)
         if args.dry_run:
             print(json.dumps(plan, indent=2))

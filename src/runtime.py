@@ -201,7 +201,7 @@ def setup_runtime(
             torch.cuda.set_device(local_rank)
             device = torch.device("cuda", local_rank)
             if ulysses_qkv_pack == "triton":
-                from src.ulysses_qkv_triton import validate_triton_qkv_device
+                from src.models.attention.ulysses_qkv_triton import validate_triton_qkv_device
 
                 validate_triton_qkv_device(device)
         else:

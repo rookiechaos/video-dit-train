@@ -110,7 +110,7 @@ class ValidationCoverageTest(unittest.TestCase):
                     totals.append(stats.clone())
                     return stats
 
-                with patch("src.training_loss.all_reduce_sum", side_effect=gather):
+                with patch("src.evaluation.flow_loss.all_reduce_sum", side_effect=gather):
                     scores = evaluate_val_loss(
                         probe, ema, loader, rt, 0.0 if shared else 0.8, 0.2,
                         max_batches=limit, shared_clip_time=shared,

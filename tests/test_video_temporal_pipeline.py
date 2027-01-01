@@ -187,7 +187,7 @@ class VideoTemporalPipelineTest(TemporalVideoFixture, TestCase):
             ):
                 with self.subTest(factor=factor, settings=settings):
                     recipe.write_text(yaml.safe_dump({**cfg, "train": {**cfg["train"], **settings}}))
-                    with patch("train.setup_runtime", return_value=self.rt), patch("train.initialize_models") as init:
+                    with patch("train.setup_runtime", return_value=self.rt), patch("src.training.setup.initialize_models") as init:
                         with self.assertRaisesRegex(ValueError, "future frames"):
                             train(["--config", str(recipe)])
                         init.assert_not_called()
@@ -208,7 +208,7 @@ class VideoTemporalPipelineTest(TemporalVideoFixture, TestCase):
         stale = {**original, "data_dir": str(alternate)}
         no_identity = {k: v for k, v in original.items() if k not in ("video_vae", "latent_sha256")}
         wrong_mean = {**original["video_vae"], "mean": [100.0, 100.0]}
-        with patch("train.setup_runtime", return_value=self.rt), patch("train.initialize_models") as initialize:
+        with patch("train.setup_runtime", return_value=self.rt), patch("src.training.setup.initialize_models") as initialize:
             for enabled in (False, True):
                 cfg["train"]["workbench"]["enabled"] = enabled
                 for case, data in (
@@ -232,7 +232,7 @@ class VideoTemporalPipelineTest(TemporalVideoFixture, TestCase):
         cfg["train"]["workbench"]["enabled"] = False
         cache = run / "latents"
         manifest = read_latent_manifest(cache)
-        with patch("train.setup_runtime", return_value=self.rt), patch("train.initialize_models") as initialize:
+        with patch("train.setup_runtime", return_value=self.rt), patch("src.training.setup.initialize_models") as initialize:
             for std in ([0.0, 1.0], [1.0], [1.0, True]):
                 manifest["video_vae"]["std"] = std
                 manifest["latent_sha256"] = _latent_digest(cache, manifest)

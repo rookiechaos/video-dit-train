@@ -1,4 +1,3 @@
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -7,11 +6,12 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import torch
-from src.benchmark_results import write_json
+from src.core.hashing import file_sha256
+from src.core.serialization import write_json
 from src.distributed_inputs import rank_inputs
 from src.distillation import validate_weight_tensors
 from src.ema import EMAModel
-from src.pusht_provenance import checkpoint_run_dir
+from src.data.pusht_provenance import checkpoint_run_dir
 from src.runtime import RuntimeContext, sync_device
 from src.training_resume import optimization_state_sha256
 
@@ -76,8 +76,7 @@ def preserve_best_checkpoint(out_dir: Path, best: dict) -> dict | None:
 
     snapshots = out_dir / "inherited_best"
     if source.is_relative_to(snapshots):
-        with source.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        digest = file_sha256(source)
         if digest != best.get("sha256"):
             raise ValueError(f"Inherited best checkpoint has changed: {source}.")
         return best
@@ -88,8 +87,7 @@ def preserve_best_checkpoint(out_dir: Path, best: dict) -> dict | None:
         stage.mkdir()
         copy = stage / source.name
         shutil.copyfile(source, copy)
-        with copy.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        digest = file_sha256(copy)
         if best.get("sha256", digest) != digest:
             raise ValueError(f"Inherited best checkpoint has changed: {source}.")
         # Older forks used a mutable path. Do not attach their score to replacement weights.
@@ -109,10 +107,8 @@ def preserve_best_checkpoint(out_dir: Path, best: dict) -> dict | None:
         destination = snapshots / digest
         if not destination.exists():
             stage.rename(destination)
-        else:
-            with (destination / copy.name).open("rb") as handle:
-                if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
-                    raise ValueError(f"Conflicting inherited best checkpoint in {destination}.")
+        elif file_sha256(destination / copy.name) != digest:
+            raise ValueError(f"Conflicting inherited best checkpoint in {destination}.")
     return {**best, "checkpoint": str((destination / source.name).relative_to(out_dir)), "sha256": digest}
 
 
@@ -220,6 +216,7 @@ def save_checkpoint(
     cfg: dict,
     *,
     benchmark: dict | None = None,
+    validation: dict | None = None,
     workbench_sha256: str | None = None,
     dmd: dict | None = None,
     exact_training: dict | None = None,
@@ -281,6 +278,8 @@ def save_checkpoint(
             state["ema_schedule"] = ema_schedule
         if benchmark is not None:
             state["benchmark"] = benchmark
+        if validation is not None:
+            state["validation"] = validation
         if workbench_sha256 is not None:
             state["workbench_sha256"] = workbench_sha256
         if dmd is not None:

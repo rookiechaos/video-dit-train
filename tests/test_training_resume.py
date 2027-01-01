@@ -59,7 +59,7 @@ class TrainingResumeTest(TestCase):
                     applied.append(optimizer.param_groups[0]["lr"])
                     optimizer_step(optimizer, runtime)
 
-                with patch("train.optimizer_step", side_effect=step), torch.random.fork_rng(devices=[]):
+                with patch("src.training.optimizer.optimizer_step", side_effect=step), torch.random.fork_rng(devices=[]):
                     # The mocked CPU runtime normally seeds the training stream on startup.
                     torch.default_generator.manual_seed(cfg["train"]["seed"])
                     main(["--config", str(recipe)])
@@ -189,7 +189,7 @@ class TrainingResumeTest(TestCase):
                 return root / name / f"ckpt_{config['train']['max_steps']:06d}.pt"
 
             # The two-clip fixture needs a successful update on both guidance branches.
-            with patch("src.training_loss.sample_action_drop_mask", return_value=torch.tensor([True, False]).view(2, 1, 1)):
+            with patch("src.objectives.flow_matching.sample_action_drop_mask", return_value=torch.tensor([True, False]).view(2, 1, 1)):
                 baseline = train("baseline")
             self.assertEqual(torch.load(baseline, weights_only=True)["effective_action_dropout"], 0.9)
             cfg_teacher = {"mode": "cfg", "teacher_checkpoint": str(baseline)}
@@ -290,7 +290,7 @@ class TrainingResumeTest(TestCase):
                 patch("train.setup_runtime", return_value=runtime),
                 patch("train.cleanup_runtime", side_effect=lambda _: events.append("runtime")),
                 patch.object(MetricLogger, "close", close),
-                patch("train.compute_loss", side_effect=RuntimeError("interrupted forward")),
+                patch("src.training.batch.compute_loss", side_effect=RuntimeError("interrupted forward")),
                 self.assertRaisesRegex(RuntimeError, "interrupted forward"),
             ):
                 main(["--config", str(recipe)])

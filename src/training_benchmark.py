@@ -14,15 +14,15 @@ from src.benchmark import (
     BENCHMARK_DATA_IDENTITY_VERSION, BENCHMARK_PROTOCOL_VERSION, BenchmarkResult, QualityBenchmark,
     benchmark_required_horizon, build_quality_benchmark, resolve_benchmark_selection,
 )
-from src.benchmark_results import (
-    benchmark_record, benchmark_runtime, result_sha256, verify_training_report, weights_sha256, write_json,
-)
+from src.benchmark_results import benchmark_record, benchmark_runtime, result_sha256, verify_training_report
+from src.core.hashing import weights_sha256
+from src.core.serialization import write_json
 from src.data import build_benchmark_dataset
 from src.distillation import validate_checkpoint_guidance, validate_distillation_resume, validate_weight_tensors
 from src.ema import EMAModel
-from src.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
-from src.model import DiTConfig
-from src.pusht_provenance import checkpoint_run_dir
+from src.inference.guidance import DEFAULT_CFG_GUIDANCE_SCALE, validate_guidance_branches, validate_guidance_scale
+from src.models.dit import DiTConfig
+from src.data.pusht_provenance import checkpoint_run_dir
 from src.runtime import RuntimeContext
 from src.teacher_evidence import require_observed_branches
 

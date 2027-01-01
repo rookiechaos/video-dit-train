@@ -45,7 +45,7 @@ class DistillationProvenanceTest(TestCase):
 
         with (
             redirect_stdout(StringIO()), patch("train.setup_runtime", return_value=self.runtime),
-            patch("src.training_loss.sample_action_drop_mask", side_effect=balanced_mask if masks is None else masks),
+            patch("src.objectives.flow_matching.sample_action_drop_mask", side_effect=balanced_mask if masks is None else masks),
         ):
             main(["--config", str(recipe), *args])
         return self.root / name / f"ckpt_{steps:06d}.pt"
@@ -61,7 +61,7 @@ class DistillationProvenanceTest(TestCase):
     def test_legacy_euler_cannot_claim_an_update_contradicted_by_its_training_state(self):
         teacher = self.train("base", 1)
         self.config["distillation"] = {"mode": "euler", "teacher_checkpoint": str(teacher)}
-        with patch("train.torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
+        with patch("torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
             skipped = self.train("skipped", 1)
         self.config["train"]["lr"] = 0.0
         frozen = self.train("frozen", 1)
@@ -194,7 +194,7 @@ class DistillationProvenanceTest(TestCase):
 
     def test_skipped_update_on_ema_boundary_does_not_qualify_a_teacher(self):
         self.config["train"]["ema_update_every"] = 2
-        with patch("train.torch.nn.utils.clip_grad_norm_", side_effect=[1.0, float("nan")]):
+        with patch("torch.nn.utils.clip_grad_norm_", side_effect=[1.0, float("nan")]):
             path = self.train("teacher", 2)
         state = torch.load(path, weights_only=True)
         self.assertEqual(state["scheduler"]["last_epoch"], 1)
@@ -204,7 +204,7 @@ class DistillationProvenanceTest(TestCase):
 
     def test_skips_and_zero_lr_do_not_turn_an_initializer_into_a_teacher(self):
         cfg = DiTConfig.from_mapping(self.config["model"])
-        with patch("train.torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
+        with patch("torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
             skipped = self.train("skipped", 2)
         self.config["train"]["lr"] = 0.0
         frozen = self.train("frozen", 1)
@@ -231,7 +231,7 @@ class DistillationProvenanceTest(TestCase):
         keep = torch.zeros(2, 1, 1, dtype=torch.bool)
         drop = ~keep
         masks = [drop, drop, keep, keep, keep, drop, keep, keep]
-        with patch("train.torch.nn.utils.clip_grad_norm_", side_effect=[float("nan"), 1.0, 1.0, 1.0]):
+        with patch("torch.nn.utils.clip_grad_norm_", side_effect=[float("nan"), 1.0, 1.0, 1.0]):
             last = self.train("coverage", 4, masks=masks)
         second, third = [last.with_name(f"ckpt_{step:06d}.pt") for step in (2, 3)]
         counts = torch.load(third, weights_only=True)["action_branch_counts"]
@@ -280,7 +280,7 @@ class DistillationProvenanceTest(TestCase):
         teacher = self.train("teacher", 1)
         euler = {"mode": "euler", "teacher_checkpoint": str(teacher), "teacher_sampling_steps": 8}
         self.config["distillation"] = euler
-        with patch("train.torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
+        with patch("torch.nn.utils.clip_grad_norm_", return_value=float("nan")):
             skipped = self.train("skipped", 1)
         self.config["train"]["lr"] = 0.0
         frozen = self.train("frozen", 1)
