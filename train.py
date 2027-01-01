@@ -6,7 +6,6 @@ from itertools import islice
 from pathlib import Path
 
 import torch
-import yaml
 
 from src.benchmark_results import write_json
 from src.checkpoint import (
@@ -14,7 +13,7 @@ from src.checkpoint import (
     save_checkpoint, training_run_id, validate_fresh_training_output,
 )
 from src.compression_schedule import apply_compression, build_compression_schedule
-from src.data import build_dataloader
+from src.data import build_dataloader, uses_video_vae
 from src.distillation import (
     checkpoint_action_dropout, distilled_guidance_scale, distilled_sampling_steps, load_velocity_distillation,
     on_policy_euler_probability, post_training_sampler, validate_distillation_resume,
@@ -42,12 +41,15 @@ from src.runtime import (
 )
 from src.teacher_evidence import ActionBranchCounts
 from src.training_benchmark import build_training_benchmark
+from src.training_config import load_recipe_yaml, validate_training_recipe
 from src.training_loss import compute_loss, evaluate_val_loss, sample_df_timesteps
 from src.training_objectives import counterfactual_pair_loss, parse_temporal_delta_lags
 from src.training_resume import (
     capture_exact_training, exact_schedule_steps, exact_training_identity, restore_exact_training,
 )
 from src.training_setup import build_warmup_cosine_scheduler, initialize_models, training_parent
+from src.video_cache import require_matching_video_space, validate_video_cache
+from src.training_probes import training_probes
 from src.xla_optimizer import XlaAdamW, XlaLRSchedule
 from src.xla_profile import XLAProfile
 
@@ -93,9 +95,9 @@ def main(argv=None, *, tpu_worker: bool = False):
                 "allow_unverified_splits": args.allow_unverified_splits,
             }
         rt = setup_runtime(
-            prefer_fp16=bool(t_cfg.get("prefer_fp16", False)),
-            dist_strategy=str(t_cfg.get("dist_strategy", "ddp")),
-            seed=int(t_cfg.get("seed", 42)),
+            prefer_fp16=t_cfg.get("prefer_fp16", False),
+            dist_strategy=t_cfg.get("dist_strategy", "ddp"),
+            seed=t_cfg.get("seed", 42),
             sequence_parallel=t_cfg.get("sequence_parallel", "none"),
             sequence_parallel_size=t_cfg.get("sequence_parallel_size", 1),
             ulysses_qkv_pack=t_cfg.get("ulysses_qkv_pack", "torch"),
@@ -115,25 +117,17 @@ def _load_recipe(args: argparse.Namespace, parser: argparse.ArgumentParser, *, t
         args.resume = str(Path(args.resume).resolve())
 
     with open(args.config, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+        cfg = load_recipe_yaml(f)
 
-    if cfg.get("distillation") is not None and not isinstance(cfg["distillation"], dict):
-        raise ValueError("distillation must be a YAML mapping.")
     if "post_training" in cfg and not (args.init_from or args.resume):
         parser.error("post_training is checkpoint metadata. Remove it or load weights with --init-from or --resume.")
     # A recipe copied from another run cannot establish the loaded weights' sampler.
     cfg.pop("post_training", None)
+    validate_training_recipe(cfg, output_override=args.output_dir is not None)
     t_cfg = cfg["train"]
-    seed = int(t_cfg.get("seed", 42))
-    resume_mode = t_cfg.get("resume_mode", "restart_stream")
-    if resume_mode not in ("restart_stream", "exact"):
-        parser.error("train.resume_mode must be 'restart_stream' or 'exact'.")
+    seed = t_cfg.get("seed", 42)
     device = t_cfg.get("device", "auto")
-    if device not in ("auto", "xla"):
-        parser.error("train.device must be 'auto' or 'xla'.")
     gradient_check = args.gradient_check or t_cfg.get("xla_gradient_check", "host")
-    if gradient_check not in ("host", "device"):
-        parser.error("train.xla_gradient_check must be 'host' or 'device'.")
     if device != "xla" and (any(value is not None for value in (
         args.microbatch, args.gradient_check, args.profile_warmup_steps, args.profile_steps,
     )) or gradient_check == "device"):
@@ -154,8 +148,9 @@ def _load_recipe(args: argparse.Namespace, parser: argparse.ArgumentParser, *, t
         # Use the same per-update clip stream as the TPU timing matrix.
         cfg["data"].setdefault("loader_seed", seed)
         cfg["data"]["epoch_clip_multiple"] = t_cfg["batch_size"] * t_cfg["grad_accum"]
-        output_dir = Path(t_cfg["output_dir"])
-        t_cfg["output_dir"] = str(output_dir.with_name(f"{output_dir.name}_{args.microbatch}"))
+        if args.output_dir is None:
+            output_dir = Path(t_cfg["output_dir"])
+            t_cfg["output_dir"] = str(output_dir.with_name(f"{output_dir.name}_{args.microbatch}"))
     if args.output_dir is not None:
         t_cfg["output_dir"] = str(args.output_dir)
     return cfg
@@ -166,7 +161,7 @@ def _train(
     rt: RuntimeContext, resources: contextlib.ExitStack,
 ) -> None:
     t_cfg = cfg["train"]
-    seed = int(t_cfg.get("seed", 42))
+    seed = t_cfg.get("seed", 42)
     use_generated_history = generated_history_enabled(t_cfg)
     exact_resume = t_cfg.get("resume_mode") == "exact"
     gradient_check = t_cfg.get("xla_gradient_check", "host")
@@ -174,7 +169,7 @@ def _train(
     if exact_resume and (rt.is_dist or rt.world_size != 1 or rt.device_type not in ("cpu", "cuda", "mps")):
         parser.error("Exact resume currently requires single-device CPU, CUDA or MPS training.")
 
-    m_cfg = DiTConfig.from_mapping(cfg["model"])
+    m_cfg = DiTConfig(**cfg["model"])
     compression = build_compression_schedule(t_cfg, m_cfg)
     compression_scheduled = "qat_start_step" in t_cfg or "vsa_top_k_schedule" in t_cfg
     temporal_delta_weight = validate_guidance_scale(t_cfg.get("temporal_delta_weight", 0.0), "train.temporal_delta_weight")
@@ -185,6 +180,8 @@ def _train(
         raise ValueError("train.counterfactual_pair_prob must be between 0 and 1.")
     if pair_probability and (cfg["data"].get("data_dir") or use_xla):
         raise ValueError("Counterfactual action training requires synthetic blob data on CPU, MPS or CUDA.")
+    if pair_probability and m_cfg.action_dropout == 1.0:
+        raise ValueError("train.counterfactual_pair_prob requires model.action_dropout below 1 for paired actions.")
     euler_step_sampling = t_cfg.get("euler_step_sampling", "uniform")
     if euler_step_sampling not in EULER_STEP_SAMPLERS:
         raise ValueError("train.euler_step_sampling must be 'uniform' or 'stratified'.")
@@ -198,7 +195,9 @@ def _train(
     if isinstance(distillation_config, dict) and "fake_updates_per_student_step" in distillation_config and not use_dmd:
         parser.error("distillation.fake_updates_per_student_step requires DMD.")
     with rank_inputs(rt, "teacher") as inputs:
-        distillation = load_velocity_distillation(None if use_dmd else distillation_config, m_cfg, rt)
+        distillation = load_velocity_distillation(
+            None if use_dmd else distillation_config, m_cfg, rt, student_data=cfg["data"],
+        )
         inputs["teacher"] = distillation.identity if distillation is not None else None
         if use_xla:
             # The TPU launcher reads the recipe before the XLA workers join.
@@ -216,6 +215,7 @@ def _train(
     resolved_output = out_dir.resolve()
     in_place_resume = args.resume is not None and Path(args.resume).resolve().parent == resolved_output
     parent_sources = None
+    ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
     with rank_inputs(rt, "initial weights and data loaders") as inputs:
         if args.init_from and resolved_output == Path(args.init_from).resolve().parent:
             parser.error("Choose a new output directory when warm-starting weights.")
@@ -223,11 +223,25 @@ def _train(
             validate_fresh_training_output(resolved_output)
         init_state = training_parent(args.init_from, rt, inputs) if args.init_from else None
         if init_state is not None:
+            require_matching_video_space(cfg["data"], init_state["config"], source="Warm-start checkpoint")
             parent_sources = capture_checkpoint_sources(args.init_from, init_state)
         if distillation is not None and resolved_output == distillation.checkpoint.parent:
             raise ValueError("train.output_dir must differ from the teacher checkpoint directory.")
         train_loader, train_sampler = build_dataloader(cfg, m_cfg, rt, split="train", exact_resume=exact_resume)
         val_loader, _ = build_dataloader(cfg, m_cfg, rt, split="val", exact_resume=exact_resume)
+        video_manifest = validate_video_cache(cfg["data"], m_cfg) if uses_video_vae(cfg["data"]) else None
+        # Full-clip temporal convolutions mix future RGB frames into the prefix.
+        # This applies even with evaluation disabled and for implicit Euler windows.
+        if video_manifest is not None and (
+            ctx_aug_prob or t_cfg.get("df_sampler_match_prob") or use_generated_history
+            or t_cfg.get("self_rollout_prob") or use_dmd
+            or (distillation is not None and distillation.mode == "euler")
+        ):
+            raise ValueError(
+                "History-conditioned training cannot use full-clip Video VAE latents. "
+                "Their history may contain future frames. Encode observed prefixes separately, "
+                "or use full-clip training with df_ctx_aug_prob=0 and no sampler alignment or rollouts."
+            )
         inputs["dataset_sizes"] = [len(train_loader.dataset), len(val_loader.dataset)]
     if init_state is not None:
         validate_distillation_resume(init_state, None)
@@ -279,6 +293,9 @@ def _train(
     with rank_inputs(rt if args.resume else None, "resume checkpoint") as inputs:
         if args.resume:
             checkpoint = training_parent(args.resume, rt, inputs)
+            require_matching_video_space(cfg["data"], checkpoint["config"], source="Resume checkpoint")
+            if rt.is_main and in_place_resume and checkpoint.get("workbench_sha256"):
+                training_probes(t_cfg, required=True).require_training_report(Path(args.resume), checkpoint)
             parent_sources = capture_checkpoint_sources(args.resume, checkpoint)
         run_id = training_run_id(
             out_dir, in_place=in_place_resume, source_id=checkpoint.get("run_id") if checkpoint else None,
@@ -299,19 +316,19 @@ def _train(
     saved_config = None
     if checkpoint is not None:
         validate_distillation_resume(checkpoint, distillation)
+        if distillation is None and (inherited := post_training_sampler(checkpoint)) is not None:
+            cfg["post_training"] = inherited
         start_step = restore_checkpoint(
             checkpoint, model, ema, optimizer, scheduler, rt, inherit_ema_interval="ema_update_every" not in t_cfg,
+            train_config=t_cfg,
         )
-        if checkpoint.get("ema"):
-            ema.initial_dropout = checkpoint_action_dropout(checkpoint, "ema")
+        ema.initial_dropout = checkpoint_action_dropout(checkpoint, "ema")
         resumed_benchmark = checkpoint.get("benchmark") or {}
         resumed_dmd = checkpoint.get("dmd")
         saved_config = checkpoint.get("config", {})
         if exact_resume:
             exact_state = checkpoint["exact_training"]
         resume_model_config = saved_config.get("model")
-        if distillation is None and (inherited := post_training_sampler(checkpoint)) is not None:
-            cfg["post_training"] = inherited
         # Counts for a different sampler cannot qualify a newly distilled student.
         if (distilled_sampling_steps(saved_config), distilled_guidance_scale(saved_config)) == (
             distilled_sampling_steps(cfg), distilled_guidance_scale(cfg),
@@ -335,7 +352,7 @@ def _train(
     if use_dmd:
         if inference_steps != 4:
             raise ValueError("DMD requires a four-step Euler student checkpoint.")
-        dmd = build_dmd(distillation_config, raw_model, rt, guidance_scale=baked_guidance)
+        dmd = build_dmd(distillation_config, raw_model, rt, guidance_scale=baked_guidance, student_data=cfg["data"])
         if out_dir.resolve() == dmd.checkpoint.parent:
             raise ValueError("train.output_dir must differ from the DMD teacher checkpoint directory.")
         print(
@@ -388,6 +405,17 @@ def _train(
     sampler_noise = build_sampler_aligned_noise(
         sampler_probability, sampler_options, m_cfg.num_frames
     )
+    if temporal_delta_weight:
+        # Mixed batches can still use longer lags on their full-clip examples.
+        supervised_frames = (
+            sampler_noise.prediction_frames
+            if sampler_noise is not None and sampler_noise.probability == 1.0 else m_cfg.num_frames
+        )
+        if max(temporal_delta_lags) >= supervised_frames:
+            raise ValueError(
+                "train.temporal_delta_lags must each be smaller than the supervised window "
+                f"({supervised_frames} frames). A longer lag has no supervised frame pairs."
+            )
     stratified_steps = euler_step_sampling == "stratified"
     if stratified_steps and sampler_noise is None:
         raise ValueError("Stratified Euler steps require sampler-aligned flow matching or Euler distillation.")
@@ -437,13 +465,17 @@ def _train(
     )
     log_every = int(t_cfg.get("log_every", 10))
     val_every = int(t_cfg.get("val_every", 50))
-    val_batches = int(t_cfg.get("val_batches", 8))
-    if val_batches < 1:
-        raise ValueError("train.val_batches must be at least 1.")
+    val_batches = t_cfg.get("val_batches", 8)
+    if val_batches is not None and (type(val_batches) is not int or val_batches < 1):
+        raise ValueError("train.val_batches must be a positive integer or null for the full split.")
     save_every = int(t_cfg.get("save_every", 500))
     if min(log_every, val_every, save_every) < 1:
         raise ValueError("Training log, validation, and checkpoint intervals must be positive.")
-    ctx_aug_prob = float(t_cfg.get("df_ctx_aug_prob", 0.5))
+    shared_clip_time = t_cfg.get("shared_clip_time", False)
+    if type(shared_clip_time) is not bool:
+        raise ValueError("train.shared_clip_time must be a boolean.")
+    if shared_clip_time and (ctx_aug_prob or sampler_noise is not None or distillation is not None or use_dmd):
+        raise ValueError("train.shared_clip_time requires plain flow matching with df_ctx_aug_prob=0.")
     max_ctx_noise = float(t_cfg.get("df_max_ctx_noise", 0.15))
 
     training_frames = m_cfg.num_frames
@@ -454,12 +486,22 @@ def _train(
     ):
         training_frames = sampler_noise.context_frames + sampler_noise.prediction_frames
     teacher = dmd if dmd is not None else distillation
+    workbench = None
+    probes = training_probes(t_cfg)
+    if probes is not None:
+        workbench = probes.TrainingWorkbench(
+            cfg, val_loader.dataset, rt, unconditional=effective_dropout == 1.0, video_manifest=video_manifest,
+        )
+    del video_manifest
     with rank_inputs(rt, "training cache") as inputs:
         cache_provenance = training_cache_provenance(
             train_loader.dataset, parents=(parent_sources, teacher.sources if teacher is not None else None),
-            benchmark_enabled=evaluation is not None, allow_unverified=args.allow_unverified_splits,
+            benchmark_enabled=evaluation is not None or workbench is not None,
+            allow_unverified=args.allow_unverified_splits,
             training_frames=training_frames,
-            score_frames=score_windows(benchmark.protocol) if benchmark is not None else None,
+            score_frames=score_windows(benchmark.protocol) if benchmark is not None else (
+                m_cfg.num_frames if workbench is not None else None
+            ),
         )
         inputs["cache"] = cache_provenance
     del inputs
@@ -560,6 +602,9 @@ def _train(
             aligned_clips = torch.zeros((), dtype=torch.long, device=rt.device)
         step_seed = (seed + step * 1_000_003) % (1 << 64)
         euler_totals = None
+        temporal_delta_totals = None
+        if temporal_delta_weight and log_train_step:
+            temporal_delta_totals = torch.zeros(1 + len(temporal_delta_lags), device=rt.device, dtype=torch.float32)
         if stratified_steps:
             grid_generator = torch.Generator(device="cpu").manual_seed((step_seed + 173) % (1 << 64))
             grid_indices, grid_selected = sampler_noise.stratified_batch(global_batch_clips, generator=grid_generator)
@@ -622,9 +667,11 @@ def _train(
                 else:
                     loss = compute_loss(
                         model, x0, actions, rt.dtype, ctx_aug_prob, max_ctx_noise,
+                        shared_clip_time=shared_clip_time,
                         distillation=distillation, prepared_noise=prepared_noise, generated_context=generated_context,
                         history_cache=history_cache, temporal_delta_weight=temporal_delta_weight,
-                        temporal_delta_lags=temporal_delta_lags, euler_step_stats=euler_step_stats,
+                        temporal_delta_lags=temporal_delta_lags, temporal_delta_totals=temporal_delta_totals,
+                        euler_step_stats=euler_step_stats,
                         on_policy_count=on_policy_count, branches=branches,
                     )
                     if paired_micros is not None and paired_micros[micro_idx]:
@@ -640,15 +687,12 @@ def _train(
                         )
                         loss = loss + pair.flow + pair_weight * pair.effect
                         if log_train_step:
-                            pair_flow_total += float(pair.flow.detach())
-                            pair_effect_total += float(pair.effect.detach())
+                            pair_flow_total = pair_flow_total + pair.flow.detach()
+                            pair_effect_total = pair_effect_total + pair.effect.detach()
                 loss = loss / grad_accum
                 rt.scaler.scale(loss).backward()
-                if use_xla:
-                    if log_train_step:
-                        step_loss = step_loss + loss.detach()
-                else:
-                    step_loss += loss.item()
+                if log_train_step:
+                    step_loss = step_loss + loss.detach()
 
         if dmd is not None:
             dmd_metrics = dmd_training.finish_step(log=log_train_step)
@@ -687,8 +731,11 @@ def _train(
             if updated:
                 scheduler.step()
                 ema.update(model, step, rt, global_batch_clips=global_batch_clips)
+        # Both opposite-action branches keep their actions and have their own supervised flow loss.
+        num_paired = sum(paired_micros) if paired_micros is not None else 0
+        paired_clips = 2 * num_paired * train_loader.batch_size
         branches.finish_step(
-            local_batch_clips, success=updated, ema_due=step % ema.update_every == 0,
+            local_batch_clips + paired_clips, success=updated, ema_due=step % ema.update_every == 0,
             contributes=contributes,
         )
 
@@ -703,15 +750,26 @@ def _train(
             if device_schedule is not None:
                 gnorm_val = float(grad_norm)
                 finite_grad = math.isfinite(gnorm_val)
-                device_schedule.sync_host()
+                updates = device_schedule.sync_host()
+                # Reuse the synchronized count instead of transferring another device scalar.
+                lr_now = device_schedule.rates[updates - int(finite_grad)]
+            else:
+                lr_now = rate
             elapsed = max(dt, 1e-6)
             data_tok_s = round(global_batch_tokens / elapsed, 1)
-            num_paired = sum(paired_micros) if paired_micros is not None else 0
             counterfactual_forward_tokens = num_paired * pair_forward_tokens_per_micro
             student_forward_tokens = base_student_forward_tokens + counterfactual_forward_tokens
-            lr_now = scheduler.get_last_lr()[0]
+            # Every data replica has the same microbatch sizes and pair schedule.
+            # Sequence ranks see the same clips and must contribute only once.
+            losses = [step_loss]
+            if num_paired:
+                losses.extend((pair_flow_total / num_paired, pair_effect_total / num_paired))
+            values = torch.stack(losses).float()
+            if rt.sequence_rank:
+                values.zero_()
+            means = (all_reduce_sum(values, rt) / rt.data_world_size).tolist()
             metrics.update({
-                "train_loss": round(float(step_loss), 6),
+                "train_loss": round(means[0], 6),
                 "grad_norm": round(gnorm_val, 4) if finite_grad else -1.0,
                 "lr": lr_now,
                 "step_time_ms": round(dt * 1000.0, 2),
@@ -733,6 +791,12 @@ def _train(
             if self_rollout is not None:
                 metrics["self_rollout_clip_fraction"] = round(generated_clips / local_batch_clips, 6)
                 metrics["self_rollout_blocks"] = self_rollout.blocks
+            if temporal_delta_totals is not None:
+                if rt.sequence_rank:
+                    temporal_delta_totals.zero_()
+                loss_sum, *pairs = all_reduce_sum(temporal_delta_totals, rt).tolist()
+                metrics["temporal_delta_loss"] = round(loss_sum / global_batch_clips, 6)
+                metrics["temporal_delta_pair_counts"] = list(map(int, pairs))
             if euler_totals is not None:
                 if rt.sequence_rank:
                     euler_totals.zero_()
@@ -746,8 +810,8 @@ def _train(
                 metrics["counterfactual_pair_fraction"] = round(num_paired / grad_accum, 6)
                 metrics["counterfactual_forward_tokens"] = counterfactual_forward_tokens
                 if num_paired:
-                    metrics["counterfactual_flow_loss"] = round(pair_flow_total / num_paired, 6)
-                    metrics["counterfactual_effect_loss"] = round(pair_effect_total / num_paired, 6)
+                    metrics["counterfactual_flow_loss"] = round(means[1], 6)
+                    metrics["counterfactual_effect_loss"] = round(means[2], 6)
             if compression_scheduled:
                 metrics["train_quantization"] = active_compression.quantization
                 if active_compression.vsa_top_k is not None:
@@ -773,14 +837,16 @@ def _train(
                 profile = None
 
         benchmark_result = None
+        probe_report = None
+        run_probes = save_step and workbench is not None
         if save_step:
             evidence = branches.snapshot(inference_steps, baked_guidance)
-        if run_validation or run_benchmark:
+        if run_validation or run_benchmark or run_probes:
             with compression.benchmark(step, raw_model, ema.ema_model):
                 if run_validation:
                     val_loss, val_ema_loss = evaluate_val_loss(
                         model, ema, val_loader, rt, ctx_aug_prob, max_ctx_noise, max_batches=val_batches,
-                        unconditional=effective_dropout == 1.0,
+                        unconditional=effective_dropout == 1.0, shared_clip_time=shared_clip_time,
                     )
                     metrics["val_loss"] = round(val_loss, 6)
                     if val_ema_loss is not None:
@@ -788,6 +854,17 @@ def _train(
                 if run_benchmark:
                     benchmark_result = evaluation.evaluate(model, ema, rt, evidence=evidence)
                     metrics.update(benchmark_result.metrics)
+                if run_probes:
+                    probe_report = workbench.evaluate(
+                        ema.ema_model, step, run_id, inherited_dropout=ema.inherited_dropout(),
+                    )
+                    if cfg["data"].get("data_dir"):
+                        # Match the offline evaluator's field order for byte-identical recovery.
+                        manifest_sha = (cache_provenance or {}).get("current_manifest_sha256")
+                        if manifest_sha is not None:
+                            probe_report["cache_manifest_sha256"] = manifest_sha
+                        probe_report["training_split_verified"] = (cache_provenance or {}).get("verified", False)
+                    metrics.update(probe_report["metrics"])
 
         if metrics:
             logger.log(step, metrics)
@@ -814,6 +891,7 @@ def _train(
             save_checkpoint(
                 checkpoint_path, model, ema, optimizer, scheduler, rt, step, cfg,
                 benchmark=benchmark_state, dmd=dmd_state, exact_training=exact_checkpoint,
+                workbench_sha256=probes.report_digest(probe_report) if probe_report else None,
                 cache_provenance=cache_provenance, effective_action_dropout=effective_dropout,
                 **evidence,
                 distillation_identity=distillation.identity if distillation is not None else None, run_id=run_id,
@@ -823,6 +901,9 @@ def _train(
                     evaluation.write_reports(
                         checkpoint_path, step, benchmark_result, rt, m_cfg.quantization, cache_provenance=cache_provenance,
                     )
+                if probe_report is not None:
+                    write_json(checkpoint_path.with_suffix(".workbench.json"), probe_report)
+                    print(f"[Workbench] {probes.render_training_report(out_dir, verify_weights=False)}")
                 print(f"[Checkpoint] Saved step {step} -> {checkpoint_path}")
 
 

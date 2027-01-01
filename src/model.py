@@ -30,6 +30,7 @@ class DiTConfig:
     vsa_top_k: int | None = None
     vsa_backend: str = "gather"
     quantization: str = "none"
+    output_spatial_conv: bool = False
 
     @classmethod
     def from_mapping(cls, config: dict) -> "DiTConfig":
@@ -50,6 +51,8 @@ class DiTConfig:
             raise ValueError("model.action_dropout must be a probability between 0 and 1.")
         self.action_dropout = float(self.action_dropout)
         self.grad_checkpoint = bool(self.grad_checkpoint)
+        if not isinstance(self.output_spatial_conv, bool):
+            raise ValueError("model.output_spatial_conv must be a boolean.")
         assert self.hidden_dim % self.num_heads == 0, "hidden_dim must be divisible by num_heads"
         assert self.spatial_size % self.patch_size == 0, "spatial_size must be divisible by patch_size"
         if self.spatial_attention not in ("dense", "vsa"):
@@ -310,6 +313,11 @@ class CausalVideoDiT(nn.Module):
         self.unpatch = nn.Linear(cfg.hidden_dim, p * p * cfg.in_channels)
         nn.init.zeros_(self.unpatch.weight)
         nn.init.zeros_(self.unpatch.bias)
+        self.output_spatial_conv = None
+        if cfg.output_spatial_conv:
+            # A zero residual preserves the original velocity and its gradient at initialization.
+            self.output_spatial_conv = nn.Conv2d(cfg.in_channels, cfg.in_channels, 3, padding=1, bias=False)
+            nn.init.zeros_(self.output_spatial_conv.weight)
 
     def set_sequence_parallel(self, rt: RuntimeContext) -> None:
         if rt.sequence_parallel == "ulysses" and self.cfg.num_heads % rt.sequence_parallel_size:
@@ -344,7 +352,13 @@ class CausalVideoDiT(nn.Module):
         shift, scale = self.final_adaLN(c).unsqueeze(2).chunk(2, dim=-1)
         tokens = modulate(self.final_norm(tokens), shift, scale)
         out = self.unpatch(tokens).reshape(B, T, H // p, W // p, p, p, C)
-        return out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
+        out = out.permute(0, 6, 1, 2, 4, 3, 5).reshape(B, C, T, H, W)
+        if self.output_spatial_conv is not None:
+            # Mix neighboring patches only after restoring spatial order. Frames stay independent.
+            frames = out.transpose(1, 2).reshape(B * T, C, H, W)
+            residual = self.output_spatial_conv(frames)
+            out = out + residual.reshape(B, T, C, H, W).transpose(1, 2)
+        return out
 
     def _check_history_cache_mode(self) -> None:
         if self.training or self.sequence_parallel is not None:

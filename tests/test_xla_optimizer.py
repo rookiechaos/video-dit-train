@@ -62,6 +62,7 @@ class DeviceGradientCheckTest(unittest.TestCase):
 
         for step in range(1, 9):
             invalid = step in (1, 4, 8)
+            applied_lr = host.param_groups[0]["lr"]
             for p, q in zip(host_model.parameters(), device_model.parameters(), strict=True):
                 gradient = torch.full_like(p, float("nan") if step == 1 else float("inf")) if invalid else torch.randn_like(p)
                 p.grad = gradient.clone()
@@ -79,7 +80,8 @@ class DeviceGradientCheckTest(unittest.TestCase):
                 host.step()
                 host_lr.step()
                 host_ema.update(host_model, step, rt)
-            schedule.sync_host()
+            updates = schedule.sync_host()
+            self.assertEqual(schedule.rates[updates - int(not invalid)], applied_lr)
 
             self.assertEqual(device_lr.state_dict(), host_lr.state_dict())
             self.assertEqual(device.param_groups[0]["lr"], host.param_groups[0]["lr"])
@@ -91,7 +93,7 @@ class DeviceGradientCheckTest(unittest.TestCase):
                 }
                 torch.testing.assert_close(device.state[q], expected_state, rtol=1e-6, atol=1e-7)
 
-    def test_resume_uses_saved_lr_then_the_current_schedule(self):
+    def test_device_table_uses_the_prepared_optimizer_rate_without_an_extra_step(self):
         parameter = torch.nn.Parameter(torch.ones(2))
         host = torch.optim.AdamW([parameter], lr=3e-4, foreach=False)
         scheduler = build_warmup_cosine_scheduler(host, warmup_steps=1, max_steps=6)

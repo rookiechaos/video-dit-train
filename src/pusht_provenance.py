@@ -2,9 +2,10 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 
@@ -347,6 +348,39 @@ def validate_episode_files(
 
 
 @dataclass(frozen=True)
+class _FrameVAE:
+    """Framewise PushT transform, independent of the episode split and cache path."""
+
+    repo_id: str
+    revision: str | None
+    scaling_factor: float
+    weights_sha256: str | None
+
+    @classmethod
+    def read(cls, record: Mapping) -> "_FrameVAE | None":
+        if "vae" not in record:
+            return None
+        vae = record["vae"]
+        if not isinstance(vae, Mapping):
+            raise ValueError("Invalid framewise VAE record.")
+        repo, revision = vae.get("repo_id"), vae.get("revision")
+        scale, digest = vae.get("scaling_factor"), vae.get("weights_sha256")
+        if (not isinstance(repo, str) or not repo or (revision is not None and not isinstance(revision, str))
+                or type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0
+                or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)))):
+            raise ValueError("Invalid framewise VAE identity or scaling factor.")
+        return cls(repo, revision, scale, digest)
+
+    def matches(self, other: "_FrameVAE") -> bool:
+        if self.scaling_factor != other.scaling_factor:
+            return False
+        if self.weights_sha256 and other.weights_sha256:
+            return self.weights_sha256 == other.weights_sha256
+        # Caches made before tensor fingerprints were added identify the source by revision.
+        return (self.repo_id, self.revision) == (other.repo_id, other.revision)
+
+
+@dataclass(frozen=True)
 class CheckpointSources:
     """Keep the evidence associated with loaded weights after releasing their checkpoint."""
 
@@ -357,6 +391,7 @@ class CheckpointSources:
     training_windows: frozenset[tuple[int, str]] = frozenset()
     split_sha256s: tuple[tuple[str, str], ...] = ()
     training_sequences: frozenset[bytes] = frozenset()
+    frame_vae: _FrameVAE | None = None
 
     def sequences_for(self, contents: SplitContents) -> frozenset[bytes]:
         if len(self.training_sequences) == len(self.training_windows):
@@ -408,10 +443,12 @@ def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSo
     """Use the state already loaded for training, or the launcher record for legacy weights."""
     path = Path(path).resolve()
     windows, fingerprints, sequences = [], {}, frozenset()
+    frame_vae = None
     if "cache_provenance" in state:
         record = state["cache_provenance"]
         if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] not in (1, 2, 3):
             raise ValueError(f"Unsupported cache provenance in {path}.")
+        frame_vae = _FrameVAE.read(record)
         digests = record.get("manifest_sha256s")
         episodes = record.get("train_episode_ids")
         verified = record.get("verified")
@@ -466,7 +503,7 @@ def capture_checkpoint_sources(path: str | Path, state: Mapping) -> CheckpointSo
             or any(not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d) for d in digests)):
         raise ValueError(f"Invalid cache manifest digest in the training record for {path}.")
     return CheckpointSources(path, frozenset(digests), frozenset(episodes), verified,
-                             frozenset(map(tuple, windows)), tuple(fingerprints.items()), sequences)
+                             frozenset(map(tuple, windows)), tuple(fingerprints.items()), sequences, frame_vae)
 
 
 def _held_out(membership: dict[str, dict[int, dict]]) -> set[int]:
@@ -534,9 +571,9 @@ def validate_held_out(
 
 def _training_split(
     dataset: CachedVideoActionDataset, contents: SplitContents,
-) -> tuple[str | None, set[int], set[int]]:
+) -> tuple[str | None, set[int], set[int], _FrameVAE | None]:
     if not dataset.files:
-        return None, set(), set()
+        return None, set(), set(), None
     cache = dataset.files[0].parent.parent
     record = _split_manifest(cache)
     if record is None:
@@ -544,12 +581,12 @@ def _training_split(
         held_out = _observed_held_out(cache, contents)
         if overlap := episodes & held_out:
             raise ValueError(f"Training cache {cache} contains held-out episodes {sorted(overlap)}.")
-        return None, episodes, held_out
+        return None, episodes, held_out, None
     manifest, digest = record
     membership = manifest_episodes(manifest, require_test=False)
     episodes = validate_clip_windows(dataset.files, "train", manifest, membership["train"], contents=contents)
     validate_held_out(cache, manifest, membership, contents, require_clips=("val",))
-    return digest, episodes, _held_out(membership)
+    return digest, episodes, _held_out(membership), _FrameVAE.read(manifest)
 
 
 def training_cache_provenance(
@@ -568,13 +605,25 @@ def training_cache_provenance(
             sources.append(parent)
     # Euler, DMD and self-rollout recipes can supervise a prefix shorter than the model capacity.
     contents = SplitContents(training_frames if training_frames is not None else dataset.m_cfg.num_frames)
-    current_digest, episodes, held_out = _training_split(dataset, contents)
+    current_digest, episodes, held_out, frame_vae = _training_split(dataset, contents)
     contents.check(score_frames=score_frames)
     digests = {current_digest} if current_digest is not None else set()
     verified = current_digest is not None
     observed, inherited = contents.fingerprints(), {}
     # Even an intermediate run without a manifest must retain known conflicts from its parents.
+    current_vae = frame_vae
     for parent in sources:
+        if (current_vae is not None and parent.frame_vae is None and parent.manifest_sha256s
+                and current_digest not in parent.manifest_sha256s):
+            raise ValueError(
+                f"Cannot verify the framewise VAE of {parent.path} across different cache manifests. "
+                "Use the original cache for this legacy checkpoint."
+            )
+        if parent.frame_vae is not None:
+            if frame_vae is not None and not frame_vae.matches(parent.frame_vae):
+                raise ValueError(f"Checkpoint {parent.path} uses different framewise VAE weights or scaling.")
+            if frame_vae is None or frame_vae.weights_sha256 is None:
+                frame_vae = parent.frame_vae
         same_manifest = current_digest is not None and parent.manifest_sha256s == {current_digest}
         if benchmark_enabled or same_manifest:
             # Do not select a best checkpoint on trajectories already seen by a parent.
@@ -600,6 +649,7 @@ def training_cache_provenance(
     return {
         "version": 3,
         "current_manifest_sha256": current_digest,
+        **({"vae": asdict(frame_vae)} if frame_vae is not None else {}),
         "manifest_sha256s": sorted(digests),
         "train_episode_ids": sorted(episodes),
         "train_window_sha256s": [list(pair) for pair in sorted(contents.training)],

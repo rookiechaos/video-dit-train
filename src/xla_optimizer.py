@@ -65,8 +65,8 @@ class XlaLRSchedule:
     def advance(self, finite: torch.Tensor) -> None:
         self.updates.add_(finite.to(self.updates.dtype))
 
-    def sync_host(self) -> None:
-        """Publish the standard scheduler and optimizer LR state for logs and checkpoints."""
+    def sync_host(self) -> int:
+        """Publish scheduler state and return the successful updates since device setup."""
         updates = int(self.updates.item())
         if updates:
             rate = self.rates[updates]
@@ -77,3 +77,4 @@ class XlaLRSchedule:
                 "_step_count": self.start_state["_step_count"] + updates,
                 "_last_lr": [rate],
             })
+        return updates

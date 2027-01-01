@@ -16,7 +16,7 @@ from src.runtime import RuntimeContext, sync_device
 from src.training_resume import optimization_state_sha256
 
 
-_CHECKPOINT_ARTIFACT = re.compile(r"ckpt_(\d+)\.(pt|benchmark\.json)")
+_CHECKPOINT_ARTIFACT = re.compile(r"ckpt_(\d+)\.(pt|benchmark\.json|workbench\.json)")
 _RUN_RECORD = "training_run.json"
 
 
@@ -29,7 +29,7 @@ def validate_fresh_training_output(out_dir: Path) -> None:
     for path in out_dir.iterdir():
         if (
             path.name in {_RUN_RECORD, "metrics.jsonl", "best_benchmark.json", "archived_checkpoints",
-                          "inherited_best", "xla_profile.json"}
+                          "inherited_best", "xla_profile.json", "workbench.html"}
             or _CHECKPOINT_ARTIFACT.fullmatch(path.name)
         ):
             raise ValueError(
@@ -170,6 +170,9 @@ def archive_resume_tail(
         # Retain this directory after a failed rename so a retry rejoins weights and sidecars.
         pending.mkdir(parents=True, exist_ok=True)
         files = sorted(future, key=lambda path: (path.suffix != ".pt", path.name))
+        dashboard = out_dir / "workbench.html"
+        if future and dashboard.is_file():
+            files.append(dashboard)
         if best_path.is_file():
             files.insert(0, best_path)
         for path in files:
@@ -188,6 +191,9 @@ def archive_resume_tail(
 
 def _retire_benchmark_reports(path: Path) -> None:
     path.with_suffix(".benchmark.json").unlink(missing_ok=True)
+    if path.with_suffix(".workbench.json").exists():
+        path.with_suffix(".workbench.json").unlink()
+        (path.parent / "workbench.html").unlink(missing_ok=True)
     best_path = path.parent / "best_benchmark.json"
     try:
         best = json.loads(best_path.read_text(encoding="utf-8"))
@@ -214,6 +220,7 @@ def save_checkpoint(
     cfg: dict,
     *,
     benchmark: dict | None = None,
+    workbench_sha256: str | None = None,
     dmd: dict | None = None,
     exact_training: dict | None = None,
     cache_provenance: dict | None = None,
@@ -274,6 +281,8 @@ def save_checkpoint(
             state["ema_schedule"] = ema_schedule
         if benchmark is not None:
             state["benchmark"] = benchmark
+        if workbench_sha256 is not None:
+            state["workbench_sha256"] = workbench_sha256
         if dmd is not None:
             state["dmd"] = dmd
         if exact_training is not None:
@@ -323,8 +332,10 @@ def load_checkpoint(
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     rt: RuntimeContext,
+    *,
+    train_config: dict | None = None,
 ) -> int:
-    return restore_checkpoint(read_checkpoint(path), model, ema, optimizer, scheduler, rt)
+    return restore_checkpoint(read_checkpoint(path), model, ema, optimizer, scheduler, rt, train_config=train_config)
 
 
 def _optimizer_state_to_load(
@@ -387,6 +398,43 @@ def _optimizer_state_to_load(
     return {"state": state, "param_groups": groups}
 
 
+def _validate_optimizer_resume(
+    ckpt: dict, optimizer: torch.optim.Optimizer, train_config: dict,
+) -> None:
+    """Check the trainer's single AdamW group before restoring any mutable state."""
+    try:
+        saved, = ckpt["optimizer"]["param_groups"]
+        base_lr, = ckpt["scheduler"]["base_lrs"]
+        next_lr, = ckpt["scheduler"]["_last_lr"]
+        if not 0 <= next_lr <= base_lr or saved["lr"] != next_lr or saved["initial_lr"] != base_lr:
+            raise ValueError("Inconsistent learning rates.")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Resume requires matching AdamW and scheduler learning rates.") from exc
+
+    # The current rate may be anywhere on the warmup/cosine curve. Compare the
+    # requested peak to the scheduler base, even for an older run with stale YAML.
+    current, = optimizer.param_groups
+    conflicts = []
+    if base_lr != current["initial_lr"]:
+        conflicts.append(f"train.lr={current['initial_lr']} (checkpoint {base_lr})")
+    if saved.get("weight_decay") != current["weight_decay"]:
+        conflicts.append(f"train.weight_decay={current['weight_decay']} (checkpoint {saved.get('weight_decay')})")
+    for key in ("betas", "eps", "amsgrad", "maximize", "differentiable"):
+        # Older AdamW versions omitted flags that default to False.
+        if saved.get(key, False) != current[key]:
+            conflicts.append(f"AdamW {key}")
+    previous = ckpt["config"].get("train", {})
+    if previous and int(previous.get("warmup_steps", 100)) != int(train_config.get("warmup_steps", 100)):
+        conflicts.append("train.warmup_steps")
+    if conflicts:
+        if train_config.get("resume_mode") == "exact":
+            raise ValueError("Exact resume needs the original training settings apart from output_dir and max_steps.")
+        raise ValueError(
+            "Resume requires matching optimizer settings. Conflicts with " + ", ".join(conflicts)
+            + ". Restore the original settings or start a new optimizer with --init-from where supported."
+        )
+
+
 def restore_checkpoint(
     ckpt: dict,
     model: torch.nn.Module,
@@ -396,9 +444,17 @@ def restore_checkpoint(
     rt: RuntimeContext,
     *,
     inherit_ema_interval: bool = False,
+    train_config: dict | None = None,
 ) -> int:
     if type(ckpt.get("step")) is not int or ckpt["step"] < 1:
         raise ValueError("Resume requires a checkpoint with a positive integer training step.")
+    if not ckpt.get("ema"):
+        raise ValueError(
+            "Resume requires the saved EMA weights. To start a new run from model weights only, "
+            "use --init-from where supported."
+        )
+    if train_config is not None:
+        _validate_optimizer_resume(ckpt, optimizer, train_config)
     if inherit_ema_interval:
         # FSDP and replicated training have different default update intervals.
         saved_interval = ckpt.get("ema_update_every", (ckpt.get("ema_schedule") or {}).get("update_every"))
@@ -409,6 +465,17 @@ def restore_checkpoint(
     ema.load_schedule_state_dict(ckpt.get("ema_schedule"))
     raw_model = model.module if hasattr(model, "module") else model
     optim_state = _optimizer_state_to_load(ckpt, raw_model, optimizer, rt)
+    scheduler_state = ckpt["scheduler"]
+    if (train_config is not None and train_config.get("resume_mode") != "exact"
+            and isinstance(scheduler, torch.optim.lr_scheduler.LambdaLR)):
+        # The saved rate belongs to the old horizon. Apply the current curve at
+        # the successful-update count, without advancing either scheduler clock.
+        updates = scheduler_state.get("last_epoch")
+        if type(updates) is not int or not 0 <= updates <= ckpt["step"]:
+            raise ValueError("Resume requires a valid scheduler update count.")
+        rate = scheduler_state["base_lrs"][0] * scheduler.lr_lambdas[0](updates)
+        optim_state["param_groups"][0]["lr"] = rate
+        scheduler_state = {**scheduler_state, "_last_lr": [rate]}
     if rt.dist_strategy == "fsdp":
         from torch.distributed.fsdp import (
             FullStateDictConfig,
@@ -423,10 +490,9 @@ def restore_checkpoint(
         raw_model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(optim_state)
 
-    if ckpt.get("ema"):
-        ema.load_state_dict(ckpt["ema"])
-        ema.restore_history(ckpt)
-    scheduler.load_state_dict(ckpt["scheduler"])
+    ema.load_state_dict(ckpt["ema"])
+    ema.restore_history(ckpt)
+    scheduler.load_state_dict(scheduler_state)
     scaler_state = ckpt.get("scaler")
     if scaler_state:
         rt.scaler.load_state_dict(scaler_state)

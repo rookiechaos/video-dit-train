@@ -24,8 +24,9 @@ def temporal_delta_loss(
     frame_mask: torch.Tensor | None = None,
     *,
     lags: tuple[int, ...] = (1,),
+    totals: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Average supervised pair losses over each clip's active lags, then across clips."""
+    """Average each clip's active lags and optionally accumulate its loss and pair counts."""
     if xt.ndim != 5 or xt.shape != velocity.shape or xt.shape != x0.shape:
         raise ValueError("Noisy latents, velocities, and clean latents must share [B, C, T, H, W] shape.")
     if t.shape != (xt.shape[0], xt.shape[2]):
@@ -36,7 +37,7 @@ def temporal_delta_loss(
     clean_error = xt.float() - t[:, None, :, None, None].float() * velocity.float() - x0.float()
     clip_losses = clean_error.new_zeros(xt.shape[0])
     active_lags = torch.zeros_like(clip_losses)
-    for lag in lags:
+    for index, lag in enumerate(lags, start=1):
         delta_error = clean_error[:, :, lag:] - clean_error[:, :, :-lag]
         if frame_mask is None:
             pair_counts = active_lags.new_full(active_lags.shape, delta_error.shape[2])
@@ -44,11 +45,16 @@ def temporal_delta_loss(
             valid_pairs = frame_mask[:, lag:] & frame_mask[:, :-lag]
             delta_error = delta_error.masked_fill(~valid_pairs[:, None, :, None, None], 0.0)
             pair_counts = valid_pairs.sum(dim=1, dtype=delta_error.dtype)
+        if totals is not None:
+            totals[index].add_(pair_counts.sum())
         pair_losses = F.smooth_l1_loss(delta_error, torch.zeros_like(delta_error), reduction="none").mean(dim=(1, 3, 4))
         clip_losses = clip_losses + pair_losses.sum(dim=1) / pair_counts.clamp_min(1)
         active_lags = active_lags + (pair_counts > 0)
     clip_losses = clip_losses / active_lags.clamp_min(1)
-    return clip_losses.sum() / max(1, xt.shape[0])
+    loss_sum = clip_losses.sum()
+    if totals is not None:
+        totals[0].add_(loss_sum.detach())
+    return loss_sum / max(1, xt.shape[0])
 
 
 @dataclass(frozen=True)

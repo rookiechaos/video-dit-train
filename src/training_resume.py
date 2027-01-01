@@ -2,6 +2,7 @@ import hashlib
 import json
 import platform
 import random
+import re
 from collections.abc import Mapping
 
 import numpy as np
@@ -9,6 +10,7 @@ import torch
 
 from src.data import benchmark_data_identity
 from src.runtime import RuntimeContext
+from src.training_config import comparable_training_options
 
 
 _EXACT_VERSION = 3
@@ -66,8 +68,30 @@ def exact_training_identity(rt: RuntimeContext, datasets, teacher_sha256: str | 
 
 
 def _training_config(cfg: dict) -> dict:
-    train = {key: value for key, value in cfg["train"].items() if key not in ("max_steps", "output_dir")}
-    return {**cfg, "train": train}
+    train = comparable_training_options(cfg["train"])
+    data = cfg.get("data", {})
+    # Only content-addressed video caches may move. The launcher verifies the
+    # entire manifest, and exact resume separately hashes the actual split files.
+    if (data.get("data_dir") and isinstance(data.get("video_vae"), dict)
+            and re.fullmatch(r"[0-9a-f]{64}", str(data.get("latent_sha256", "")))
+            and re.fullmatch(r"[0-9a-f]{64}", str(data["video_vae"].get("vae_sha256", "")))):
+        data = {key: value for key, value in data.items() if key != "data_dir"}
+    return {**cfg, "data": data, "train": {
+        key: value for key, value in train.items() if key not in ("max_steps", "output_dir")
+    }}
+
+
+def same_training_recipe(saved: dict, current: dict) -> bool:
+    """Compare settings independently of the destination and extended budget."""
+    return _training_config(saved) == _training_config(current)
+
+
+def check_exact_identity(state: dict, identity: dict) -> None:
+    """Check every field recorded by v1, then save the full identity on the next step."""
+    if state["version"] == 1:
+        identity = {key: identity[key] for key in _LEGACY_IDENTITY_KEYS}
+    if state["identity"] != identity:
+        raise ValueError("Exact resume requires the same inputs, synthetic trajectories, and numerical runtime settings.")
 
 
 def optimization_state_sha256(state: dict) -> str:
@@ -184,13 +208,9 @@ def restore_exact_training(
     identity: dict,
     consumed_batches: int,
 ) -> None:
-    if _training_config(saved_config) != _training_config(current_config):
-        raise ValueError("Exact resume needs the original training settings apart from output_dir and max_steps.")
-    # Check every field recorded by v1, then save the full identity on the next step.
-    if state["version"] == 1:
-        identity = {key: identity[key] for key in _LEGACY_IDENTITY_KEYS}
-    if state["identity"] != identity:
-        raise ValueError("Exact resume requires the same inputs, synthetic trajectories, and numerical runtime settings.")
+    if not same_training_recipe(saved_config, current_config):
+        raise ValueError("Exact resume needs the original training settings and input identities.")
+    check_exact_identity(state, identity)
     if state["consumed_batches"] != consumed_batches or state["generators"].keys() != generators.keys():
         raise ValueError("The exact training cursor or random streams do not match this checkpoint.")
 

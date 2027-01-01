@@ -88,6 +88,43 @@ class PushTProvenanceTest(TestCase):
                 item.update(latent=episode["latent"][:, offsets], action=episode["action"][offsets])
                 torch.save(item, clip)
 
+    def test_framewise_vae_must_match_even_without_selection(self):
+        cache = self.make_cache("frame_vae")
+        train = CachedVideoActionDataset(str(cache), "train", 0, DiTConfig.from_mapping(self.config["model"]))
+        manifest = cache / "cache_manifest.json"
+        original = json.loads(manifest.read_bytes())
+
+        def write(**changes):
+            entry = {**original["vae"], **changes}
+            manifest.write_text(json.dumps({**original, "vae": entry}))
+
+        legacy = training_cache_provenance(train)
+        old = capture_checkpoint_sources(self.root / "old.pt", {"cache_provenance": legacy})
+        unbound = capture_checkpoint_sources(self.root / "unbound.pt", {
+            "cache_provenance": {key: value for key, value in legacy.items() if key != "vae"},
+        })
+        self.assertTrue(training_cache_provenance(train, parents=(unbound,))["verified"])
+        write(weights_sha256="1" * 64)
+        with self.assertRaisesRegex(ValueError, "original cache"):
+            training_cache_provenance(train, parents=(unbound,), allow_unverified=True)
+        pinned = training_cache_provenance(train, parents=(old,))
+        self.assertEqual(pinned["vae"]["weights_sha256"], "1" * 64)
+        teacher = self.root / "teacher.pt"
+        torch.save({"cache_provenance": pinned}, teacher)
+        for parent, changes in (
+            (old, {"revision": "b" * 40}),
+            (teacher, {"weights_sha256": "2" * 64}),
+            (teacher, {"weights_sha256": "1" * 64, "scaling_factor": 0.25}),
+        ):
+            write(**changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "framewise VAE"):
+                training_cache_provenance(train, parents=(parent,), benchmark_enabled=False, allow_unverified=True)
+        write(repo_id="local-copy", weights_sha256="1" * 64)
+        self.assertEqual(training_cache_provenance(train, parents=(teacher,))["vae"]["repo_id"], "local-copy")
+        write(weights_sha256="invalid")
+        with self.assertRaisesRegex(ValueError, "framewise VAE"):
+            training_cache_provenance(train)
+
     def test_held_out_clips_and_episodes_must_agree_at_the_same_frame(self):
         cache = self.make_cache("representations")
         model = DiTConfig.from_mapping(self.config["model"])

@@ -8,7 +8,7 @@ from src.runtime import RuntimeContext, all_reduce_sum
 
 
 def branch_counts(state: Mapping, weights: str) -> tuple[int, int] | None:
-    """Read primary-objective clip counts. Legacy exports have no such evidence."""
+    """Read supervised clip counts, including paired actions. Legacy exports may lack evidence."""
     if "action_branch_counts" not in state:
         return None
     counts = state["action_branch_counts"]
@@ -88,7 +88,7 @@ class ActionBranchCounts:
             source = key
             if key == "ema" and not checkpoint.get("ema"):
                 if not warm_start:
-                    continue  # Resume leaves a missing EMA at its random initialization.
+                    continue
                 source = "model"
             counts = branch_counts(checkpoint, source)
             if counts is not None and self.rt.is_main:

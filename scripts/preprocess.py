@@ -13,6 +13,7 @@ import torch
 from torchvision import transforms
 from datasets import load_dataset
 from diffusers import AutoencoderKL
+from src.benchmark_results import weights_sha256
 from src.runtime import setup_runtime
 
 
@@ -132,7 +133,9 @@ def main():
     print(f"[3/4] Loading frozen VAE {args.vae_id} (revision {args.vae_revision or 'default'})...")
     vae = AutoencoderKL.from_pretrained(
         args.vae_id, revision=args.vae_revision, use_safetensors=True if args.vae_safetensors else None,
-    ).to(rt.device).eval()
+    ).eval()
+    vae_digest = weights_sha256(vae.state_dict())
+    vae.to(rt.device)
     scaling = float(getattr(vae.config, "scaling_factor", 0.18215))
     if not np.isfinite(scaling) or scaling <= 0:
         raise ValueError("The VAE scaling factor must be finite and positive.")
@@ -245,6 +248,7 @@ def main():
             "vae": {
                 "repo_id": args.vae_id,
                 "revision": args.vae_revision,
+                "weights_sha256": vae_digest,
                 "scaling_factor": scaling,
                 "use_safetensors": args.vae_safetensors,
             },

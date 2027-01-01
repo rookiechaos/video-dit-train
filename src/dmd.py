@@ -124,6 +124,7 @@ def build_dmd(
     rt: RuntimeContext,
     *,
     guidance_scale: float | None,
+    student_data: Mapping | None = None,
 ) -> DMD | None:
     """Load the frozen real score and initialize an independent fake score model."""
     if config is None:
@@ -154,7 +155,8 @@ def build_dmd(
         raise ValueError("DMD requires 0 <= distillation.t_min < distillation.t_max <= 1.")
 
     real, state, digest = load_frozen_teacher(
-        checkpoint, weights_key, student.cfg, require_conditional=scale != 0.0, require_null=scale != 1.0,
+        checkpoint, weights_key, student.cfg, student_data=student_data,
+        require_conditional=scale != 0.0, require_null=scale != 1.0,
     )
     if not is_standard_teacher(state):
         raise ValueError("DMD requires a standard flow-matching teacher without baked guidance or Euler distillation.")

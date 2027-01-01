@@ -13,7 +13,7 @@ import yaml
 from src.distillation import distilled_sampling_steps, load_velocity_distillation
 from src.logger import MetricLogger
 from src.model import DiTConfig
-from src.runtime import NoOpScaler, RuntimeContext
+from src.runtime import NoOpScaler, RuntimeContext, optimizer_step
 from train import main
 
 
@@ -42,6 +42,40 @@ def _tiny_config(output_dir: Path) -> dict:
 
 
 class TrainingResumeTest(TestCase):
+    def test_validation_frequency_preserves_training_and_logs_the_applied_rate(self):
+        with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
+            root = Path(directory)
+            recipe = root / "train.yaml"
+            states, losses = [], []
+            for every in (1, 3):
+                run = root / str(every)
+                cfg = _tiny_config(run)
+                cfg["benchmark"]["enabled"] = False
+                cfg["train"].update(max_steps=5, seed=23, val_every=every, log_every=1, warmup_steps=3)
+                recipe.write_text(yaml.safe_dump(cfg))
+                applied = []
+
+                def step(optimizer, runtime):
+                    applied.append(optimizer.param_groups[0]["lr"])
+                    optimizer_step(optimizer, runtime)
+
+                with patch("train.optimizer_step", side_effect=step), torch.random.fork_rng(devices=[]):
+                    # The mocked CPU runtime normally seeds the training stream on startup.
+                    torch.default_generator.manual_seed(cfg["train"]["seed"])
+                    main(["--config", str(recipe)])
+                records = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+                self.assertEqual([r["lr"] for r in records], applied)
+                self.assertAlmostEqual(applied[0], 0.001 / 3)
+                self.assertLess(applied[-1], applied[-2])
+                states.append(torch.load(run / "ckpt_000005.pt", map_location="cpu", weights_only=True))
+                losses.append([r["train_loss"] for r in records])
+            self.assertEqual(*losses)
+            for field in ("model", "ema"):
+                torch.testing.assert_close(states[0][field], states[1][field], rtol=0, atol=0)
+            first, second = (state["optimizer"] for state in states)
+            self.assertEqual(first["param_groups"], second["param_groups"])
+            torch.testing.assert_close(first["state"], second["state"], rtol=0, atol=0)
+
     def test_empty_fork_is_rejected_before_creating_run_artifacts_and_can_retry(self):
         with TemporaryDirectory() as directory, patch("train.setup_runtime", return_value=_cpu_runtime()), redirect_stdout(StringIO()):
             root = Path(directory)

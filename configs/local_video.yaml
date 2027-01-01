@@ -1,0 +1,51 @@
+# Train both stages from scratch on one MPS, CUDA or CPU device.
+video:
+  size: 128
+  resize: pad              # Preserve widescreen content. Use crop for a filled square.
+  frames: 16
+  fps: 8
+  max_clips: 4             # Non-overlapping windows per video
+  seed: 42
+  val_ratio: 0.1
+  test_ratio: 0.1
+
+vae:
+  channels: 32
+  latent_channels: 4
+  spatial_compression: 8   # Set to 4 for a finer latent grid in a separate run.
+  temporal_compression: 2  # Set to 1 to keep one latent step per RGB frame.
+  batch_size: 2
+  max_steps: 5000
+  lr: 0.0002
+  # Optional absolute-step cosine schedule. The default is constant LR.
+  # lr_schedule: {type: cosine, start_step: 2500, end_step: 5000, min_lr: 0.00002}
+  kl_weight: 0.001
+  temporal_weight: 0.2
+  gradient_weight: 0.0     # Set to 0.2 to train with spatial gradient matching.
+  val_every: 250
+  val_batches: null        # Validate every clip. A positive integer caps the number of batches.
+  seed: 42
+
+# The launcher derives the latent grid, time length and channels from the VAE.
+dit:
+  hidden_dim: 192
+  depth: 4
+  num_heads: 4
+  patch_size: 2
+  mlp_ratio: 4.0
+  output_spatial_conv: false  # Add a 3x3 residual convolution after spatial unpatching.
+
+train:
+  batch_size: 4
+  grad_accum: 1
+  max_steps: 10000
+  warmup_steps: 500
+  lr: 0.0001
+  weight_decay: 0.01
+  ema_decay: 0.999
+  ema_update_every: 1
+  log_every: 25
+  val_every: 250
+  val_batches: null        # Use the full split, or set a positive integer for an evenly spaced subset.
+  save_every: 1000
+  seed: 42

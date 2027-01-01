@@ -14,6 +14,7 @@ from src.noise import euler_timesteps
 from src.pusht_provenance import CheckpointSources, capture_checkpoint_sources
 from src.runtime import RuntimeContext
 from src.teacher_evidence import require_observed_branches, validate_sampler_evidence
+from src.video_cache import require_matching_video_space
 
 
 DEFAULT_TEACHER_SAMPLING_STEPS = 8
@@ -374,6 +375,7 @@ def euler_distillation_target(
 def load_frozen_teacher(
     checkpoint: Path, weights_key: str, student_cfg: DiTConfig, *,
     require_conditional: bool = True, require_null: bool = False,
+    student_data: Mapping | None = None,
 ) -> tuple[CausalVideoDiT, Mapping, str]:
     """Load and fingerprint the same checkpoint for velocity, CFG, Euler and DMD supervision."""
     # Checkpoints also hold optimizer state. Map their storage without eagerly reading it.
@@ -387,6 +389,7 @@ def load_frozen_teacher(
     model_config = saved_config.get("model") if isinstance(saved_config, Mapping) else None
     if not isinstance(model_config, Mapping):
         raise ValueError(f"Teacher checkpoint {checkpoint} must contain config.model from train.py.")
+    require_matching_video_space(student_data, saved_config, source="Teacher checkpoint")
     validate_distillation_resume(state, None)
 
     teacher_weights = _teacher_weights(state, weights_key, f"Teacher checkpoint {checkpoint}")
@@ -445,6 +448,7 @@ def load_velocity_distillation(
     config: dict | None,
     student_cfg: DiTConfig,
     rt: RuntimeContext,
+    *, student_data: Mapping | None = None,
 ) -> VelocityDistillation | None:
     """Load a frozen teacher from a full training checkpoint when enabled."""
     if config is None:
@@ -478,7 +482,7 @@ def load_velocity_distillation(
         raise ValueError("distillation.teacher_weights must be 'ema' or 'model'.")
 
     teacher, state, digest = load_frozen_teacher(
-        checkpoint, weights_key, student_cfg,
+        checkpoint, weights_key, student_cfg, student_data=student_data,
         require_conditional=student_cfg.action_dropout < 1.0 if mode == "velocity" else guidance_scale != 0.0,
         require_null=student_cfg.action_dropout > 0.0 if mode == "velocity" else guidance_scale != 1.0,
     )

@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 import hashlib
 from itertools import islice
+import json
 import math
 import os
 from pathlib import Path
@@ -303,6 +304,19 @@ def benchmark_data_identity(dataset: Dataset, indices: Sequence[int], frames: in
     return identity
 
 
+def uses_video_vae(data: dict) -> bool:
+    """Recognize full-clip video encodings in either the recipe or the selected cache."""
+    if "video_vae" in data or "latent_sha256" in data:
+        return True
+    if not data.get("data_dir"):
+        return False
+    path = Path(data["data_dir"]) / "cache_manifest.json"
+    if not path.is_file():
+        return False
+    manifest = json.loads(path.read_bytes())
+    return isinstance(manifest, dict) and "video_vae" in manifest
+
+
 def build_benchmark_dataset(
     cfg: dict, model_cfg: DiTConfig, split: str, rollout_horizon: int, context_frames: int,
 ) -> CachedVideoActionDataset | CachedEpisodeDataset:
@@ -314,6 +328,11 @@ def build_benchmark_dataset(
         raise ValueError("benchmark.context_frames must be a positive integer.")
 
     data_dir = cfg["data"].get("data_dir", "")
+    if data_dir and uses_video_vae(cfg["data"]):
+        raise ValueError(
+            "Causal prediction cannot use full-clip Video VAE latents. Their history may contain future frames. "
+            "Use paired denoising in the Workbench or encode the observed prefix separately."
+        )
     frames = context_frames + rollout_horizon
     if data_dir and rollout_horizon:
         return CachedEpisodeDataset(data_dir, split, frames, model_cfg)
@@ -335,6 +354,37 @@ class _EpochPrefix(Sampler[int]):
 
     def __len__(self):
         return self.length
+
+
+class ValidationSampler(DistributedSampler):
+    """Spread capped validation batches across the split before sharding by data replica."""
+
+    def __init__(self, dataset: CachedVideoActionDataset, rt: RuntimeContext, batch_size: int, limit: int | None):
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("train.val_batches must be a positive integer or null for the full split.")
+        super().__init__(dataset, num_replicas=rt.data_world_size, rank=rt.data_rank, shuffle=False)
+        if limit is not None:
+            self.set_samples(min(self.num_samples, batch_size * limit))
+
+    def set_samples(self, samples: int) -> None:
+        self.num_samples = samples
+        self.total_size = samples * self.num_replicas
+
+    @property
+    def count(self) -> int:
+        return min(len(self.dataset), self.total_size)
+
+    def _index(self, position: int) -> int:
+        # Padded positions repeat the first cases, as in DistributedSampler.
+        slot = (position * self.num_replicas + self.rank) % self.count
+        return (2 * slot + 1) * len(self.dataset) // (2 * self.count)
+
+    def __iter__(self):
+        return (self._index(i) for i in range(self.num_samples))
+
+    def noise_seed(self, position: int) -> int:
+        case = self.dataset.case_id(self._index(position))
+        return int.from_bytes(hashlib.sha256(f"validation/2026/{case}".encode()).digest()[:8], "little")
 
 
 def build_dataloader(
@@ -368,18 +418,21 @@ def build_dataloader(
     if "loader_seed" in data and type(data["loader_seed"]) is not int:
         raise ValueError("data.loader_seed must be an integer.")
     seed = int(data.get("loader_seed", train.get("seed", 42)))
+    batch_size = train["batch_size"] if is_train else train.get("val_batch_size", train["batch_size"])
     sampler = None
     if is_train and sampler_mode == "episode_balanced":
         sampler = EpisodeBalancedSampler(
             ds, num_replicas=rt.data_world_size, rank=rt.data_rank, seed=seed,
             motion_sample_fraction=motion_sample_fraction,
         )
+    elif split == "val":
+        # Keep dataset indices and file hashes intact for the Workbench and exact resume.
+        sampler = ValidationSampler(ds, rt, batch_size, train.get("val_batches", 8))
     elif rt.is_dist or (is_train and independent_loader):
         sampler = DistributedSampler(
             ds, num_replicas=rt.data_world_size, rank=rt.data_rank, shuffle=is_train,
             seed=seed % (1 << 64) if independent_loader else 0,
         )
-    batch_size = train["batch_size"] if is_train else train.get("val_batch_size", train["batch_size"])
     # Keep setting the epoch on the original sampler so each epoch gets a fresh permutation.
     if multiple > 1 and len(sampler) < multiple:
         raise ValueError(f"Training needs at least {multiple} clips per replica for data.epoch_clip_multiple.")
@@ -391,8 +444,9 @@ def build_dataloader(
             "Reduce train.batch_size or add training samples."
         )
     loader_generator = None
-    if independent_loader:
-        # Separate iterator startup from model initialization, noise and dropout draws.
+    if independent_loader or not is_train:
+        # Even with zero workers, starting a validation iterator draws a base seed.
+        # Never let validation frequency change the training RNG stream.
         split_offset = {"train": 0, "val": 1, "test": 2}[split]
         loader_seed = (seed + 7_924 * split_offset + rt.data_rank) % (1 << 64)
         loader_generator = torch.Generator().manual_seed(loader_seed)
@@ -406,4 +460,4 @@ def build_dataloader(
         drop_last=is_train,
         generator=loader_generator,
     )
-    return loader, sampler
+    return loader, sampler if is_train or rt.is_dist else None

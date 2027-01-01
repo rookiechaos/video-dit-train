@@ -19,6 +19,15 @@ def _runtime(rank=0, world_size=1, sequence_size=1):
 
 
 class EpisodeBalancedSamplingTest(unittest.TestCase):
+    def test_default_evaluation_iterators_leave_training_rng_untouched(self):
+        cfg = {"data": {}, "train": {"batch_size": 2}}
+        before = torch.get_rng_state()
+        for split in ("val", "test"):
+            loader, _ = build_dataloader(cfg, self.model, _runtime(), split=split)
+            next(iter(loader))
+            next(iter(loader))
+            self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
